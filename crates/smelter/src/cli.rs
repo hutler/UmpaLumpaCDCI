@@ -93,6 +93,15 @@ enum Action {
     },
     /// Show saved pipelines.
     Pipelines,
+    /// Inspect a local Lode workspace, history, locks and optionally a shelf.
+    LodeInspect {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        shelf: Option<u64>,
+    },
     /// Show the snapshot and all job attempts for a pipeline.
     Details { id: Uuid },
     /// Start a new pipeline with exactly the original snapshot.
@@ -130,6 +139,15 @@ pub async fn execute() -> Result<()> {
         }
         Action::Serve { listen } => return crate::server::serve(&args.data_dir, *listen).await,
         Action::Mcp => return mcp::serve(&args.data_dir, args.server).await,
+        Action::LodeInspect {
+            workspace,
+            url,
+            shelf,
+        } => {
+            let result = smelter_protocol::lode::inspect(workspace, url, *shelf)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            return Ok(());
+        }
         Action::Pipeline {
             file,
             name,
@@ -239,7 +257,11 @@ pub async fn execute() -> Result<()> {
             }
             return Ok(());
         }
-        Action::Init { .. } | Action::Serve { .. } | Action::Pipeline { .. } | Action::Mcp => {
+        Action::Init { .. }
+        | Action::Serve { .. }
+        | Action::Pipeline { .. }
+        | Action::LodeInspect { .. }
+        | Action::Mcp => {
             unreachable!()
         }
     };

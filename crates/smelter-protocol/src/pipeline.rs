@@ -13,6 +13,38 @@ pub struct Plan {
     #[serde(default)]
     pub parameters: BTreeMap<String, String>,
     pub jobs: BTreeMap<String, Job>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<Engine>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Engine {
+    pub pipeline: String,
+    pub job: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shelf {
+    pub id: u64,
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullRequest {
+    pub number: u64,
+    pub base: String,
+    pub head: String,
+    pub tree: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +57,25 @@ pub struct Source {
     pub path: String,
     #[serde(default)]
     pub revision: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lfs: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub submodules: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sparse: Vec<String>,
+    /// Ordered, inline unified diffs, fixed at plan creation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PullRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf: Option<Shelf>,
 }
 
 fn main_branch() -> String {
@@ -84,10 +135,16 @@ pub struct Capabilities {
     pub gpu: bool,
     /// URLs with warm local checkouts.
     pub cache: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub m2: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub isolation: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Assignment {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
     pub sources: Vec<Source>,
     pub timeout_secs: u64,
     pub artifacts: Vec<String>,
@@ -98,6 +155,8 @@ pub struct Assignment {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ArtifactInput {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
     pub run_id: String,
     pub path: String,
 }

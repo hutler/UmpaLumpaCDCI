@@ -27,6 +27,27 @@ fn supports(agent: &Capabilities, r: &Requirements) -> bool {
         })
 }
 
+fn compatible(agent: &Capabilities, plan: &Plan) -> bool {
+    if agent.isolation != plan.isolated {
+        return false;
+    }
+    // M1 silently ignores newer fields, including isolation and checkout options.
+    agent.m2
+        || (!plan.isolated
+            && plan.engine.is_none()
+            && plan.sources.iter().all(|s| {
+                !s.lfs
+                    && !s.submodules
+                    && s.sparse.is_empty()
+                    && s.patches.is_empty()
+                    && s.include.is_empty()
+                    && s.exclude.is_empty()
+                    && s.stream.is_none()
+                    && s.pr.is_none()
+                    && s.shelf.is_none()
+            }))
+}
+
 fn score(agent: &Capabilities, plan: &Plan) -> usize {
     plan.sources
         .iter()
@@ -46,9 +67,34 @@ fn status(runs: &[Run]) -> Status {
 
 impl Store {
     pub(in crate::server) async fn submit(&self, plan: Plan) -> Result<Pipeline> {
+        let mut tx = self.pool.begin().await?;
+        let pipeline = Self::submit_tx(&mut tx, plan).await?;
+        tx.commit().await?;
+        Ok(pipeline)
+    }
+
+    pub(in crate::server) async fn submit_tx(
+        tx: &mut SqliteConnection,
+        mut plan: Plan,
+    ) -> Result<Pipeline> {
         let pipeline_id = id();
         let created_at = now_ms();
-        let mut tx = self.pool.begin().await?;
+        if let Some(engine) = &mut plan.engine {
+            // A retry supplies both values. Never fall through to a newer producer.
+            let (run_id, sha256) = sqlx::query_as::<_, (String,String)>(
+                "SELECT r.run_id,a.sha256 FROM green g JOIN pipelines p USING(pipeline_id)
+                 JOIN runs r USING(pipeline_id) JOIN artifacts a ON a.run_id=r.run_id AND a.attempt_id=r.attempt_id
+                 WHERE json_extract(p.plan,'$.config_hash')=? AND coalesce(json_extract(p.plan,'$.isolated'),0)=0
+                   AND r.current=1 AND r.status='succeeded' AND r.name=? AND a.path=?
+                   AND ((?='' AND ?='') OR (r.run_id=? AND a.sha256=?))
+                 ORDER BY g.seq DESC LIMIT 1")
+                .bind(&engine.pipeline).bind(&engine.job).bind(&engine.path)
+                .bind(&engine.run_id).bind(&engine.sha256)
+                .bind(&engine.run_id).bind(&engine.sha256)
+                .fetch_optional(&mut *tx).await?.context("no matching successful engine build")?;
+            engine.run_id = run_id;
+            engine.sha256 = sha256;
+        }
         sqlx::query("INSERT INTO pipelines(pipeline_id,plan,created_at) VALUES (?,?,?)")
             .bind(&pipeline_id)
             .bind(serde_json::to_string(&plan)?)
@@ -80,7 +126,6 @@ impl Store {
                     .await?;
             }
         }
-        tx.commit().await?;
         Ok(Pipeline {
             pipeline_id,
             plan,
@@ -146,15 +191,24 @@ impl Store {
         let mut plan: Plan = serde_json::from_str(&json)?;
         let job = plan.jobs.remove(&name).context("invalid stored snapshot")?;
         let mut inputs = Vec::new();
+        if let Some(engine) = plan.engine {
+            inputs.push(ArtifactInput {
+                run_id: engine.run_id,
+                path: engine.path,
+                sha256: engine.sha256,
+            });
+        }
         for input in job.inputs {
             let run_id=sqlx::query_scalar("SELECT run_id FROM runs WHERE pipeline_id=? AND name=? AND current=1 AND status='succeeded'")
                 .bind(&pipeline_id).bind(input.from).fetch_one(&self.pool).await?;
             inputs.push(ArtifactInput {
                 run_id,
                 path: input.path,
+                sha256: String::new(),
             });
         }
         Ok(Some(Box::new(Assignment {
+            isolated: plan.isolated,
             name,
             pipeline_id,
             sources: plan.sources,
@@ -220,16 +274,19 @@ impl Store {
                     }
                 };
                 let requirements = &plan.jobs[&name].requires;
-                if !supports(me, requirements) {
+                if !compatible(me, plan) || !supports(me, requirements) {
                     continue;
                 }
                 let mine = score(me, plan);
-                if available
-                    .values()
-                    .any(|other| supports(other, requirements) && score(other, plan) > mine)
-                {
+                if available.values().any(|other| {
+                    compatible(other, plan)
+                        && supports(other, requirements)
+                        && score(other, plan) > mine
+                }) {
                     continue;
                 }
+            } else if available.get(agent).is_some_and(|c| c.isolation) {
+                continue;
             }
             let assigned = sqlx::query(
                 "UPDATE runs SET status='running',attempt_id=?,agent_id=?,capabilities=?

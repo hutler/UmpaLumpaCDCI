@@ -58,3 +58,9 @@ jobs:
           Join-Path $env:RUNNER_TEMP $base | Out-File $env:GITHUB_PATH -Append
       - run: node tests/lode.mjs
       - run: node tests/m1.mjs --vcs lode
+      - name: Prepare offline container for isolated review jobs
+        if: runner.os == 'Linux'
+        run: |
+          docker pull alpine:3.22
+          echo "SMELTER_TEST_IMAGE=$(docker image inspect -f '{{.Id}}' alpine:3.22)" >> "$GITHUB_ENV"
+      - run: node tests/m2.mjs

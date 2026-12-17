@@ -10,7 +10,71 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_yaml_ng::{self as yaml, Mapping, Value};
 use sha2::{Digest, Sha256};
-use smelter_protocol::{Job, Plan, Source, git, lode};
+use smelter_protocol::{Engine, Job, Plan, PullRequest, Shelf, Source, git, lode};
+
+/// A trigger may pin exactly one mount of an operator-owned project.
+pub enum Pin {
+    Git {
+        path: String,
+        url: String,
+        revision: String,
+        pr: Option<PullRequest>,
+    },
+    Lode {
+        path: String,
+        url: String,
+        revision: u64,
+        shelf: Option<Shelf>,
+    },
+    Schedule,
+}
+
+impl Pin {
+    fn apply(self, sources: &mut [Source]) -> Result<()> {
+        let mount = |path: &str| {
+            sources
+                .iter()
+                .position(|src| src.path == path)
+                .context("trigger source is not mounted")
+        };
+        match self {
+            Self::Git {
+                path,
+                url,
+                revision,
+                pr,
+            } => {
+                let src = &mut sources[mount(&path)?];
+                ensure!(
+                    src.kind == "git"
+                        && src.url.trim_end_matches(".git") == url.trim_end_matches(".git")
+                        && src.pr.is_none(),
+                    "unexpected Git target"
+                );
+                src.revision = revision;
+                src.pr = pr;
+            }
+            Self::Lode {
+                path,
+                url,
+                revision,
+                shelf,
+            } => {
+                let src = &mut sources[mount(&path)?];
+                ensure!(
+                    src.kind == "lode"
+                        && src.url.trim_end_matches('/') == url.trim_end_matches('/')
+                        && src.shelf.is_none(),
+                    "unexpected Lode target"
+                );
+                src.revision = revision.to_string();
+                src.shelf = shelf;
+            }
+            Self::Schedule => {}
+        }
+        Ok(())
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +84,9 @@ struct Project {
     parameters: BTreeMap<String, String>,
     #[serde(default)]
     sources: Vec<Source>,
+    engine: Option<Engine>,
+    #[serde(default)]
+    isolated: bool,
     jobs: Option<BTreeMap<String, Mapping>>,
 }
 
@@ -73,6 +140,10 @@ fn expand(value: &str, params: &BTreeMap<String, String>) -> Result<String> {
 }
 
 pub fn load(file: &Path, name: Option<&str>, params: &[String]) -> Result<Plan> {
+    triggered(file, name, params, Pin::Schedule)
+}
+
+pub fn triggered(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -> Result<Plan> {
     let file = file
         .canonicalize()
         .with_context(|| format!("cannot open {}", file.display()))?;
@@ -80,9 +151,23 @@ pub fn load(file: &Path, name: Option<&str>, params: &[String]) -> Result<Plan> 
     let Project {
         version,
         mut parameters,
-        sources,
+        mut sources,
+        engine,
+        isolated,
         jobs,
     } = read(&file)?;
+    ensure!(
+        sources.iter().all(|s| s.revision.is_empty()),
+        "revision is assigned by the resolver"
+    );
+    ensure!(
+        engine
+            .as_ref()
+            .is_none_or(|e| e.run_id.is_empty() && e.sha256.is_empty()),
+        "engine run and digest are assigned by the server"
+    );
+    pin.apply(&mut sources)?;
+    let isolated = isolated || sources.iter().any(|s| s.shelf.is_some() || s.pr.is_some());
     ensure!(version == 1, "unsupported project version {version}");
     let mut overridden = BTreeSet::new();
     for param in params {
@@ -125,6 +210,8 @@ pub fn load(file: &Path, name: Option<&str>, params: &[String]) -> Result<Plan> 
     }
     let mut plan = Plan {
         version,
+        engine,
+        isolated,
         sources,
         jobs,
         parameters,
@@ -133,10 +220,9 @@ pub fn load(file: &Path, name: Option<&str>, params: &[String]) -> Result<Plan> 
     validate_schema(&plan)?;
     // Reject malformed graphs, paths and source addresses before touching a VCS.
     for source in &mut plan.sources {
-        ensure!(
-            source.revision.is_empty(),
-            "revision is assigned by the resolver"
-        );
+        if !source.revision.is_empty() {
+            continue;
+        }
         source.revision = match source.kind.as_str() {
             "git" => git::resolve(source)?,
             "lode" => lode::resolve(source)?,
@@ -153,6 +239,10 @@ fn hash(plan: &Plan) -> Result<String> {
     // not change the configuration hash. Its resolved revision lives separately.
     let mut normalized = plan.clone();
     normalized.config_hash.clear();
+    if let Some(engine) = &mut normalized.engine {
+        engine.run_id.clear();
+        engine.sha256.clear();
+    }
     for src in &mut normalized.sources {
         src.revision.clear();
     }
@@ -166,6 +256,9 @@ pub fn validate(plan: &Plan) -> Result<()> {
     validate_schema(plan)?;
     for src in &plan.sources {
         let r = &src.revision;
+        if let Some(pr) = &src.pr {
+            ensure!(*r == pr.head, "PR checkout must match its head");
+        }
         match src.kind.as_str() {
             "git" => ensure!(
                 matches!(r.len(), 40 | 64) && r.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -238,9 +331,30 @@ fn validate_schema(plan: &Plan) -> Result<()> {
         plan.parameters.keys().all(|k| identifier(k)),
         "invalid parameter name"
     );
-    let mounts = || plan.sources.iter().map(|src| src.path.as_str());
+    if let Some(e) = &plan.engine {
+        ensure!(
+            identifier(&e.job)
+                && e.pipeline.len() == 64
+                && e.pipeline.bytes().all(|b| b.is_ascii_hexdigit()),
+            "engine requires producer config hash and job"
+        );
+    }
+    let mounts = || {
+        plan.sources
+            .iter()
+            .map(|src| src.path.as_str())
+            .chain(plan.engine.iter().map(|e| e.path.as_str()))
+    };
     disjoint(mounts())?;
     for src in &plan.sources {
+        ensure!(
+            plan.isolated || (src.pr.is_none() && src.shelf.is_none()),
+            "reviews require isolation"
+        );
+        ensure!(
+            !plan.isolated || (!src.lfs && !src.submodules),
+            "isolated jobs cannot use LFS or submodules"
+        );
         match src.kind.as_str() {
             "git" => git::validate(src)?,
             "lode" => lode::validate(src)?,
@@ -252,6 +366,15 @@ fn validate_schema(plan: &Plan) -> Result<()> {
     let mut pending = BTreeMap::new();
     let mut ready = Vec::new();
     for (id, job) in &plan.jobs {
+        ensure!(
+            !plan.isolated || !job.publish,
+            "isolated jobs cannot publish"
+        );
+        if let Some(e) = &plan.engine {
+            disjoint(
+                std::iter::once(e.path.as_str()).chain(job.artifacts.iter().map(String::as_str)),
+            )?;
+        }
         ensure!(identifier(id), "invalid job identifier {id}");
         ensure!(
             job.command.first().is_some_and(|s| !s.trim().is_empty())
@@ -325,6 +448,40 @@ mod tests {
         let path = dir.path().join("smelter.yml");
         fs::write(&path, text)?;
         load(&path, None, &[])
+    }
+
+    #[test]
+    fn event_binding_is_exact_and_cannot_downgrade_isolation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("pipeline.yml");
+        let url = "https://example.org/game";
+        let config = format!(
+            "version: 1\nsources: [{{kind: lode, path: data, url: {url}}}]\njobs: {{test: {{command: [test]}}}}"
+        );
+        fs::write(&file, &config)?;
+        let run = |endpoint: &str| {
+            triggered(
+                &file,
+                None,
+                &[],
+                Pin::Lode {
+                    path: "data".into(),
+                    url: endpoint.into(),
+                    revision: 123,
+                    shelf: Some(Shelf { id: 17, version: 2 }),
+                },
+            )
+        };
+        assert!(run("https://example.org/other").is_err());
+        let mut plan = run(url)?;
+        assert!(plan.isolated);
+        assert_eq!(plan.sources[0].revision, "123");
+        plan.isolated = false;
+        plan.config_hash = hash(&plan)?;
+        assert!(validate(&plan).is_err());
+        fs::write(&file, config.replace("command:", "publish: true, command:"))?;
+        assert!(run(url).is_err());
+        Ok(())
     }
 
     #[test]

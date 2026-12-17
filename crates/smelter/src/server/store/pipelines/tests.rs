@@ -2,6 +2,53 @@ use super::*;
 use smelter_protocol::{Job, Source};
 use sqlx::{Connection, sqlite::SqliteConnectOptions};
 
+#[tokio::test]
+async fn isolation_is_a_hard_constraint_in_both_directions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let trusted = agent(
+        &db,
+        Capabilities {
+            m2: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let isolated = agent(
+        &db,
+        Capabilities {
+            m2: true,
+            isolation: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let old = agent(&db, Capabilities::default()).await?;
+    let mut spec = plan(&[("check", &[])]);
+    spec.isolated = true;
+    db.submit(spec).await?;
+    assert!(db.assign(&old).await?.is_none());
+    assert!(db.assign(&trusted).await?.is_none());
+    let task = db.assign(&isolated).await?.unwrap();
+    assert!(db.assignment(&task.run_id).await?.unwrap().isolated);
+    db.finish(&task.attempt_id.unwrap(), Some(0), None).await?;
+    let mut patched = plan(&[("build", &[])]);
+    patched.sources.push(Source {
+        lfs: true,
+        ..Default::default()
+    });
+    db.submit(patched).await?;
+    assert!(db.assign(&old).await?.is_none());
+    db.enqueue(&["cmd".into()]).await?;
+    assert!(db.assign(&isolated).await?.is_none());
+    assert_eq!(
+        db.assign(&trusted).await?.unwrap().name.as_deref(),
+        Some("build")
+    );
+    db.pool.close().await;
+    Ok(())
+}
+
 fn plan(names: &[(&str, &[&str])]) -> Plan {
     Plan {
         version: 1,

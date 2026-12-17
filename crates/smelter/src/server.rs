@@ -1,4 +1,6 @@
 mod artifacts;
+mod checks;
+mod events;
 mod session;
 mod store;
 
@@ -127,7 +129,9 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .route("/pipelines/{id}", get(details))
         .route("/pipelines/{id}/retry", post(retry))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_admin));
+    checks::spawn(app.store.pool.clone(), dir).await?;
     let api = admin
+        .merge(events::start(app.clone(), dir).await?)
         .merge(artifacts::routes())
         .route("/register", post(register))
         .route("/agent", get(connect));
@@ -242,9 +246,29 @@ async fn submit(
     State(app): State<Shared>,
     Json(plan): Json<Plan>,
 ) -> Result<Json<Pipeline>, Error> {
+    if plan
+        .engine
+        .as_ref()
+        .is_some_and(|e| !e.run_id.is_empty() || !e.sha256.is_empty())
+    {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "engine pin is server-managed",
+        ));
+    }
+    queue(app, plan).await
+}
+
+async fn queue(app: Shared, plan: Plan) -> Result<Json<Pipeline>, Error> {
     crate::config::validate(&plan)
         .map_err(|_| Error(StatusCode::BAD_REQUEST, "invalid pipeline snapshot"))?;
-    let pipeline = app.store.submit(plan).await?;
+    let pipeline = app.store.submit(plan).await.map_err(|err| {
+        if err.to_string() == "no matching successful engine build" {
+            Error(StatusCode::CONFLICT, "no matching successful engine build")
+        } else {
+            Error::from(err)
+        }
+    })?;
     app.changes.send_replace(());
     Ok(Json(pipeline))
 }
@@ -270,7 +294,7 @@ async fn retry(
             "verify external publication status before retrying with --confirm-publish",
         ));
     }
-    submit(State(app), Json(saved.plan)).await
+    queue(app, saved.plan).await
 }
 
 async fn issue(State(app): State<Shared>) -> Result<Json<Token>, Error> {

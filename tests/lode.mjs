@@ -54,7 +54,7 @@ export async function setupLode(dir, prepare = () => {}) {
     if (init.status !== 0) throw Error('loded init failed');
     const token = init.stdout.trim().split(/\r?\n/).at(-1);
     writeFileSync(env.LODE_TOKEN_FILE, token, { mode: 0o600, flag: 'wx' });
-    writeFileSync(config, 'listen = "' + address + '"\ndata_dir = "."\n');
+    writeFileSync(config, 'listen = "' + address + '"\ndata_dir = "."\n[modules]\nchecks = true\n');
     daemon = spawn(bin, ['serve', '--config', config], { ...options, stdio: 'ignore' });
     await once(daemon, 'spawn');
     const end = Date.now() + 15000;
@@ -85,8 +85,11 @@ export async function setupLode(dir, prepare = () => {}) {
       return path;
     }
     const reader = identity('smelter-reader', 'read', 'read');
-    function checkShelf() {
+    function useShelfWriter() {
       env.LODE_TOKEN_FILE = identity('smelter-shelf', 'write', 'read,shelve');
+    }
+    function checkShelf() {
+      useShelfWriter();
       writeFileSync(marker, 'three');
       const { shelf } = cli(writer, 'shelve', '-m', 'v1');
       for (const version of [2, 3]) {
@@ -100,7 +103,7 @@ export async function setupLode(dir, prepare = () => {}) {
       assert.equal(readFileSync(marker, 'utf8'), 'test-3');
     }
     return { url, branch: 'main', env: { ...env, LODE_TOKEN_FILE: reader },
-      advance, cleanup, cli, writer, checkShelf };
+      advance, cleanup, cli, writer, checkShelf, identity, useShelfWriter };
   } catch (e) {
     await cleanup();
     throw e;

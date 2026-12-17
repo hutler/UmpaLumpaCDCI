@@ -1,6 +1,7 @@
 mod artifacts;
 mod credentials;
 mod executor;
+mod isolation;
 mod process_tree;
 mod session;
 mod workspace;
@@ -9,7 +10,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use std::{path::PathBuf, time::Duration};
 
-/// Run one trusted Smelter job at a time over an outgoing TLS connection.
+/// Run one Smelter job at a time over an outgoing TLS connection.
 #[derive(Parser)]
 #[command(version)]
 struct Options {
@@ -37,6 +38,9 @@ struct Options {
     /// Cap advertised RAM in MiB.
     #[arg(long)]
     memory_mb: Option<u64>,
+    /// Dedicated isolated agent. Use a preloaded Linux image pinned by digest.
+    #[arg(long, value_parser = isolation::image)]
+    isolation_image: Option<String>,
 }
 
 fn parse_tool(value: &str) -> Result<(String, String), String> {

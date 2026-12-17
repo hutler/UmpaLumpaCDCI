@@ -1,6 +1,5 @@
-//! M1 executes trusted jobs only. Never reuse an attempt directory. Only the
-//! VCS helper writes to the trusted source cache, outside the build tree.
-use crate::{Options, artifacts, credentials::Transfers, executor, process_tree};
+//! Never reuse an attempt directory. Only trusted jobs can warm a VCS cache.
+use crate::{Options, artifacts, credentials::Transfers, executor, isolation, process_tree};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use smelter_protocol::{Assignment, Capabilities, Source, git, lode};
@@ -18,6 +17,7 @@ pub struct Worker {
     pub work: PathBuf,
     capabilities: Capabilities,
     transfers: Arc<Transfers>,
+    isolation_image: Option<String>,
 }
 
 impl Worker {
@@ -29,6 +29,8 @@ impl Worker {
         let memory_mb =
             (system.total_memory() / 1_048_576).min(options.memory_mb.unwrap_or(u64::MAX));
         let capabilities = Capabilities {
+            m2: true,
+            isolation: options.isolation_image.is_some(),
             os: std::env::consts::OS.into(),
             memory_mb,
             labels: options.label.clone(),
@@ -40,6 +42,7 @@ impl Worker {
             work,
             capabilities,
             transfers,
+            isolation_image: options.isolation_image.clone(),
         })
     }
 
@@ -51,7 +54,8 @@ impl Worker {
             .filter(|d| self.work.starts_with(d.mount_point()))
             .max_by_key(|d| d.mount_point().components().count())
             .map_or(0, |d| d.available_space() / 1_048_576);
-        if let Some(root) = self.work.parent()
+        if !caps.isolation
+            && let Some(root) = self.work.parent()
             && let Ok(entries) = fs::read_dir(root.join("cache/trusted"))
         {
             for item in entries.flatten().take(256) {
@@ -72,16 +76,34 @@ impl Worker {
         job: Option<&Assignment>,
         log: mpsc::Sender<String>,
     ) -> Result<Option<i32>> {
+        let isolated = job.is_some_and(|job| job.isolated);
+        ensure!(
+            isolated == self.isolation_image.is_some(),
+            "agent trust level mismatch"
+        );
+        ensure!(
+            isolated
+                || job.is_none_or(|job| job
+                    .sources
+                    .iter()
+                    .all(|s| s.pr.is_none() && s.shelf.is_none())),
+            "PRs and shelves require an isolated agent"
+        );
         let cwd = self.work.join(id);
         fs::create_dir(&cwd).context("could not create fresh attempt directory")?;
+        let _scratch = isolated.then(|| isolation::Scratch(cwd.clone()));
         let t = &self.transfers;
         if let Some(job) = job {
             if !job.sources.is_empty() {
-                sync_sources(&cwd, &job.sources).await?;
+                sync_sources(&cwd, &job.sources, isolated).await?;
             }
             artifacts::download(&t.client, &t.server, &t.token, id, job, &cwd).await?;
         }
-        let code = executor::execute(argv, &cwd, log.clone()).await?;
+        let code = if let Some(image) = &self.isolation_image {
+            isolation::run(image, argv, &cwd, log.clone()).await?
+        } else {
+            executor::execute(argv, &cwd, log.clone()).await?
+        };
         if code == Some(0)
             && let Some(job) = job
         {
@@ -93,7 +115,7 @@ impl Worker {
 
 // Running blocking Git/Lode calls in a separate process gives timeout, cancel
 // and lost-session handling the same process-tree semantics as a compiler.
-async fn sync_sources(cwd: &Path, sources: &[Source]) -> Result<()> {
+async fn sync_sources(cwd: &Path, sources: &[Source], isolated: bool) -> Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     // Resolve these before changing directories. Lode also runs its update
     // and status commands with yet another working directory.
@@ -111,7 +133,7 @@ async fn sync_sources(cwd: &Path, sources: &[Source]) -> Result<()> {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let (mut child, _tree) = process_tree::spawn(&mut command)?;
-    let bytes = serde_json::to_vec(sources)?;
+    let bytes = serde_json::to_vec(&(sources, isolated))?;
     child
         .stdin
         .take()
@@ -128,20 +150,32 @@ async fn sync_sources(cwd: &Path, sources: &[Source]) -> Result<()> {
 }
 
 pub fn sync_worker() -> Result<()> {
-    let sources: Vec<Source> = serde_json::from_reader(std::io::stdin().lock())?;
+    let (sources, isolated): (Vec<Source>, bool) =
+        serde_json::from_reader(std::io::stdin().lock())?;
     let cwd = std::env::current_dir()?;
     let work = cwd.parent().context("no work root")?;
     ensure!(
         work.file_name().is_some_and(|s| s == "work"),
         "expected an agent work directory"
     );
-    let cache = work
-        .parent()
-        .context("no agent directory")?
-        .join("cache/trusted");
+    let cache = if isolated {
+        cwd.join(".smelter-sync")
+    } else {
+        work.parent()
+            .context("no agent directory")?
+            .join("cache/trusted")
+    };
     fs::create_dir_all(&cache)?;
     ensure!(cache.symlink_metadata()?.is_dir(), "invalid cache");
     for source in sources {
+        ensure!(
+            isolated || (source.shelf.is_none() && source.pr.is_none()),
+            "PRs and shelves require an isolated checkout"
+        );
+        ensure!(
+            !isolated || (!source.submodules && !source.lfs),
+            "isolated jobs forbid Git LFS and submodules"
+        );
         ensure!(
             source.path.split('/').all(|part| !part.is_empty()
                 && !part.contains(['\\', ':', '\0'])
@@ -149,6 +183,14 @@ pub fn sync_worker() -> Result<()> {
             "invalid source destination"
         );
         let dest = cwd.join(&source.path);
+        ensure!(
+            !source
+                .path
+                .split('/')
+                .next()
+                .is_some_and(|p| p.eq_ignore_ascii_case(".smelter-sync")),
+            "reserved source destination"
+        );
         let mut ancestor = cwd.clone();
         for part in source.path.split('/') {
             ancestor.push(part);
@@ -164,7 +206,9 @@ pub fn sync_worker() -> Result<()> {
             Sha256::digest(serde_json::to_vec(&(
                 &source.kind,
                 &source.url,
-                &source.branch
+                &source.branch,
+                &source.include,
+                &source.exclude
             ))?)
         );
         let dir = cache.join(&key);
@@ -178,11 +222,24 @@ pub fn sync_worker() -> Result<()> {
             fs::remove_dir_all(&dir)?;
         }
         match source.kind.as_str() {
-            "git" => git::sync(&source, &dir, &dest)?,
+            "git" => {
+                git::sync(&source, &dir, &dest)?;
+                if isolated {
+                    fs::remove_dir_all(dest.join(".git"))?;
+                }
+            }
             "lode" => lode::sync(&source, &dir, &dest)?,
             _ => bail!("unsupported source type"),
         }
-        fs::write(marker, &source.url)?;
+        if isolated {
+            fs::remove_dir_all(dir)?;
+        } else {
+            fs::write(marker, &source.url)?;
+        }
+    }
+    if isolated {
+        fs::remove_dir(cache)?;
+        isolation::check_tree(&cwd)?;
     }
     Ok(())
 }

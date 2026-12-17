@@ -2,8 +2,9 @@
 //! workspaces. Copy only tracked, clean files into each disposable job directory.
 use crate::Source;
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Component, Path},
     process::{Command, Stdio},
@@ -40,7 +41,37 @@ fn target(source: &Source) -> Result<(String, String)> {
 }
 
 pub fn validate(source: &Source) -> Result<()> {
-    target(source).map(|_| ())
+    target(source)?;
+    ensure!(
+        source.pr.is_none()
+            && !source.lfs
+            && !source.submodules
+            && source.sparse.is_empty()
+            && source.patches.is_empty(),
+        "Git options on Lode source"
+    );
+    ensure!(
+        source
+            .stream
+            .as_deref()
+            .is_none_or(|s| matches!(s, "mainline" | "development" | "release")),
+        "invalid Lode stream type"
+    );
+    ensure!(
+        source
+            .include
+            .iter()
+            .chain(&source.exclude)
+            .all(|s| !s.is_empty() && !s.starts_with('-') && !s.chars().any(char::is_control)),
+        "invalid Lode view"
+    );
+    if let Some(shelf) = &source.shelf {
+        ensure!(
+            shelf.id > 0 && shelf.version > 0,
+            "invalid Lode shelf or version"
+        );
+    }
+    Ok(())
 }
 
 fn call(server: &str, cwd: Option<&Path>, args: &[&str]) -> Result<Value> {
@@ -76,7 +107,59 @@ fn call(server: &str, cwd: Option<&Path>, args: &[&str]) -> Result<Value> {
     Ok(json)
 }
 
+/// Read-only inspection of an operator's workspace, never of the agent's cache.
+pub fn inspect(workspace: &Path, url: &str, shelf: Option<u64>) -> Result<Value> {
+    let (server, depot) = target(&Source {
+        url: url.into(),
+        branch: "main".into(),
+        ..Default::default()
+    })?;
+    let read = |args: &[&str]| call(&server, Some(workspace), args);
+    let log = read(&["log", "-v"])?;
+    ensure!(log["depot"] == depot, "workspace depot mismatch");
+    let mut result = json!({
+        "history": log,
+        "changelists": read(&["changelist", "list"])?["changelists"],
+        "locks": read(&["locks"])?["locks"],
+        "diff": read(&["diff"])?["files"],
+        "streams": read(&["branch", "tree"])?["tree"],
+        "view": read(&["view", "show"])?["view"],
+    });
+    if let Some(id) = shelf {
+        result["shelf"] = read(&["shelf", "diff", &id.to_string()])?;
+    }
+    Ok(result)
+}
+
+fn shelf_info(source: &Source) -> Result<Value> {
+    let (server, depot) = target(source)?;
+    let shelf = source.shelf.as_ref().context("missing Lode shelf")?;
+    let data = call(
+        &server,
+        None,
+        &["shelf", "show", "--depot", &depot, &shelf.id.to_string()],
+    )?;
+    ensure!(
+        data["id"] == shelf.id
+            && data["version"] == shelf.version
+            && data["branch"] == source.branch
+            && data["state"] == "open",
+        "Lode shelf {}@{} no longer available on requested branch",
+        shelf.id,
+        shelf.version
+    );
+    Ok(data)
+}
+
 pub fn resolve(source: &Source) -> Result<String> {
+    validate(source)?;
+    if source.shelf.is_some() {
+        let base = shelf_info(source)?["base_rev"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("missing Lode shelf base revision")?;
+        return Ok(base.to_string());
+    }
     let (server, depot) = target(source)?;
     let data = call(
         &server,
@@ -137,7 +220,39 @@ fn export_file(src: &Path, dest: &Path, path: &str) -> Result<()> {
     Ok(())
 }
 
+fn verify_application(source: &Source, info: &Value, applied: &Value) -> Result<BTreeSet<String>> {
+    let shelf = source.shelf.as_ref().context("missing Lode shelf")?;
+    ensure!(
+        applied["shelf"] == shelf.id && applied["version"] == shelf.version,
+        "unshelve returned another shelf version"
+    );
+    let paths = |value: &Value| -> Result<BTreeSet<String>> {
+        value
+            .as_array()
+            .context("missing Lode shelf paths")?
+            .iter()
+            .map(|file| {
+                file["path"]
+                    .as_str()
+                    .map(String::from)
+                    .context("missing Lode shelf path")
+            })
+            .collect()
+    };
+    let expected = paths(&info["changes"])?;
+    ensure!(
+        !expected.is_empty()
+            && expected == paths(&applied["files"])?
+            && applied["files"]
+                .as_array()
+                .is_some_and(|files| files.iter().all(|file| file["outcome"] == "applied")),
+        "Lode shelf only partially applied, check workspace view"
+    );
+    Ok(expected)
+}
+
 pub fn sync(source: &Source, cache_dir: &Path, dest: &Path) -> Result<()> {
+    validate(source)?;
     let (server, depot) = target(source)?;
     let rev = source
         .revision
@@ -154,14 +269,33 @@ pub fn sync(source: &Source, cache_dir: &Path, dest: &Path) -> Result<()> {
     } else {
         fs::create_dir_all(cache_dir.parent().context("cache path")?)?;
         let path = cache_dir.to_str().context("invalid Lode cache path")?;
-        let data = call(
-            &server,
-            None,
-            &["checkout", "--branch", &source.branch, &depot, path],
-        )?;
+        let mut args = vec!["checkout", "--branch", &source.branch];
+        for pattern in &source.include {
+            args.extend(["--include", pattern]);
+        }
+        for pattern in &source.exclude {
+            args.extend(["--exclude", pattern]);
+        }
+        args.extend([&depot, path]);
+        let data = call(&server, None, &args)?;
         ensure!(
             data["branch"] == source.branch && data["depot"] == depot,
             "unexpected Lode checkout"
+        );
+    }
+    let view = call(&server, Some(cache_dir), &["view", "show"])?;
+    ensure!(
+        view["view"]["include"] == json!(source.include)
+            && view["view"]["exclude"] == json!(source.exclude),
+        "unexpected Lode workspace view"
+    );
+    if let Some(stream) = &source.stream {
+        let list = call(&server, Some(cache_dir), &["branch", "list"])?;
+        ensure!(
+            list["branches"].as_array().is_some_and(|branches| branches
+                .iter()
+                .any(|b| b["name"] == source.branch && b["stream"] == *stream)),
+            "unexpected Lode stream type"
         );
     }
     // checkout always follows HEAD. Even the first checkout must explicitly pin
@@ -178,29 +312,78 @@ pub fn sync(source: &Source, cache_dir: &Path, dest: &Path) -> Result<()> {
             && update["obliterated"].as_array().is_some_and(Vec::is_empty),
         "incomplete Lode revision {rev}"
     );
-    let status = call(&server, Some(cache_dir), &["status", "--unchanged"])?;
+    let mut status = call(&server, Some(cache_dir), &["status", "--unchanged"])?;
     ensure!(
         status["rev"] == rev && clean(&status, &source.branch),
         "Lode checkout not clean at revision {rev}"
     );
+    let mut changes = BTreeSet::new();
+    if let Some(shelf) = &source.shelf {
+        let info = shelf_info(source)?;
+        ensure!(info["base_rev"] == rev, "Lode shelf base revision mismatch");
+        // Even after verifying the server metadata a new version can race
+        // unshelve. The CLI reports the actual version it materialized.
+        let applied = call(
+            &server,
+            Some(cache_dir),
+            &["unshelve", &shelf.id.to_string()],
+        )?;
+        changes = verify_application(source, &info, &applied)?;
+        status = call(&server, Some(cache_dir), &["status", "--unchanged"])?;
+        ensure!(
+            status["rev"] == rev
+                && status["branch"] == source.branch
+                && status["summary"]["untracked"] == 0
+                && status["summary"]["conflicted"] == 0
+                && status["invalid"].as_array().is_some_and(Vec::is_empty),
+            "invalid Lode shelf checkout"
+        );
+    }
     fs::create_dir_all(dest)?;
     for item in status["files"]
         .as_array()
         .context("missing Lode file list")?
     {
-        ensure!(item["status"] == "unchanged", "dirty Lode file");
-        export_file(
-            cache_dir,
-            dest,
-            item["path"].as_str().context("missing Lode path")?,
-        )?;
+        let path = item["path"].as_str().context("missing Lode path")?;
+        if item["status"] != "unchanged" {
+            ensure!(changes.remove(path), "unexpected dirty Lode file");
+            if item["status"] == "deleted" {
+                continue;
+            }
+            ensure!(
+                matches!(item["status"].as_str(), Some("added" | "modified")),
+                "unsupported Lode change"
+            );
+        }
+        export_file(cache_dir, dest, path)?;
     }
+    ensure!(changes.is_empty(), "missing Lode shelf changes");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refuses_changed_or_partially_applied_shelf() -> Result<()> {
+        let source = Source {
+            shelf: Some(crate::Shelf { id: 17, version: 2 }),
+            ..Default::default()
+        };
+        let info = json!({"changes":[{"path":"game"}]});
+        let mut applied =
+            json!({"shelf":17,"version":2,"files":[{"path":"game","outcome":"applied"}]});
+        assert!(verify_application(&source, &info, &applied)?.contains("game"));
+        applied["version"] = json!(3);
+        assert!(verify_application(&source, &info, &applied).is_err());
+        applied["version"] = json!(2);
+        applied["files"][0]["outcome"] = json!("skipped");
+        assert!(verify_application(&source, &info, &applied).is_err());
+        applied["files"] = json!([]);
+        assert!(verify_application(&source, &info, &applied).is_err());
+        Ok(())
+    }
+
     #[test]
     fn rejects_credentials_and_invalid_depots() {
         for url in [

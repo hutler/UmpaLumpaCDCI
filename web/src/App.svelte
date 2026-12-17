@@ -221,9 +221,29 @@
                     title={sibling.run_id} onclick={() => navigate(sibling.run_id)}>{sibling.name} · {sibling.status}</button>
                 {/each}
               </div>
+              {#if snapshot.isolated}<p>Isolated execution · No network</p>{/if}
               {#each snapshot.sources as source}
-                <p>{source.path} · {source.kind} / {source.branch} · <code>{source.revision}</code></p>
+                <p>{source.path} · {source.kind} / {source.branch}
+                  {#if source.shelf} · Shelf {source.shelf.id}@{source.shelf.version} · Base{/if}
+                  {#if source.pr} · PR #{source.pr.number} · Head{/if}
+                  · <code>{source.revision}</code>
+                </p>
+                {#if source.pr}
+                  <details>
+                    <summary>Pull request snapshot</summary>
+                    <p>Base <code>{source.pr.base}</code></p>
+                    <p>Tree <code>{source.pr.tree}</code></p>
+                  </details>
+                {/if}
               {/each}
+              {#if snapshot.engine}
+                {@const engine = snapshot.engine}
+                <details>
+                  <summary>Engine · {engine.path}</summary>
+                  <button onclick={() => navigate(engine.run_id)}>Producer {engine.run_id.slice(0, 8)}</button>
+                  <code>SHA-256 {engine.sha256}</code>
+                </details>
+              {/if}
               {#each artifacts as artifact}
                 <details>
                   <summary>{artifact.path} · {artifact.size.toLocaleString()} bytes</summary>

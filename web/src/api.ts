@@ -20,7 +20,13 @@ export interface Artifact {
 
 export interface Snapshot {
   config_hash: string;
-  sources: {kind: string, branch: string, revision: string, path: string}[];
+  isolated?: boolean;
+  engine?: {run_id: string, path: string, sha256: string};
+  sources: {
+    kind: string, branch: string, revision: string, path: string,
+    pr?: {number: number, base: string, head: string, tree: string},
+    shelf?: {id: number, version: number},
+  }[];
 }
 
 export interface LogChunk {

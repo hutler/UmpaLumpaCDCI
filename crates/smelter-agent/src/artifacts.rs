@@ -76,6 +76,10 @@ pub async fn download(
             .context("missing artifact digest")?
             .to_str()?
             .to_owned();
+        ensure!(
+            input.sha256.is_empty() || input.sha256 == hash,
+            "artifact digest differs from the frozen plan"
+        );
         let size = response.content_length().context("missing artifact size")?;
         let mut out = File::create_new(&dest)
             .await

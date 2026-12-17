@@ -69,7 +69,7 @@ impl Store {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        ensure!(version <= 2, "unsupported server schema {version}");
+        ensure!(version <= 5, "unsupported server schema {version}");
         if version == 0 {
             sqlx::raw_sql(include_str!("001_initial.sql"))
                 .execute(&mut *tx)
@@ -77,6 +77,16 @@ impl Store {
         }
         if version < 2 {
             sqlx::raw_sql(include_str!("002_pipelines.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 3 {
+            sqlx::raw_sql(include_str!("003_green.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 5 {
+            sqlx::raw_sql(include_str!("005_checks.sql"))
                 .execute(&mut *tx)
                 .await?;
         }
