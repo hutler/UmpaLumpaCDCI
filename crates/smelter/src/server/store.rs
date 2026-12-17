@@ -1,0 +1,286 @@
+use std::{
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Result, ensure};
+use sha2::{Digest, Sha256};
+use smelter_protocol::{Registered, Run, Token};
+use sqlx::{
+    Row, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
+};
+use uuid::Uuid;
+
+pub(super) struct Store {
+    pool: SqlitePool,
+    logs: PathBuf,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+pub(super) fn secret() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+pub(super) fn digest(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn run(row: SqliteRow) -> Result<Run> {
+    Ok(Run {
+        run_id: row.try_get("run_id")?,
+        job_id: row.try_get("job_id")?,
+        attempt_id: row.try_get("attempt_id")?,
+        command: serde_json::from_str(row.try_get("command")?)?,
+        status: serde_json::from_value(serde_json::Value::String(row.try_get("status")?))?,
+        exit_code: row.try_get("exit_code")?,
+        reason: row.try_get("reason")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+impl Store {
+    pub(super) async fn open(dir: &Path) -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("smelter.db"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal);
+        // Keep one writer for M0. SQLite operations are short and the log
+        // stream never holds a database connection.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let mut tx = pool.begin().await?;
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut *tx)
+            .await?;
+        ensure!(version <= 1, "unsupported server schema {version}");
+        if version == 0 {
+            sqlx::raw_sql(include_str!("001_initial.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        // Only a live socket can finish a job. Never retry a command whose
+        // side effects are unknown.
+        sqlx::query("UPDATE runs SET status='lost', reason='server restarted' WHERE status IN ('running','cancelling')")
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        let logs = dir.join("logs");
+        tokio::fs::create_dir_all(&logs).await?;
+        Ok(Self { pool, logs })
+    }
+
+    pub(super) fn log_path(&self, run_id: &str) -> PathBuf {
+        self.logs.join(format!("{run_id}.log"))
+    }
+
+    pub(super) async fn issue(&self) -> Result<Token> {
+        let token = secret();
+        let now = now_ms();
+        sqlx::query("DELETE FROM enrollments WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("INSERT INTO enrollments VALUES (?, ?)")
+            .bind(digest(&token))
+            .bind(now + 600_000)
+            .execute(&self.pool)
+            .await?;
+        Ok(Token { token })
+    }
+
+    pub(super) async fn register(&self, token: &str) -> Result<Option<Registered>> {
+        let mut tx = self.pool.begin().await?;
+        let deleted = sqlx::query("DELETE FROM enrollments WHERE digest=? AND expires_at > ?")
+            .bind(digest(token))
+            .bind(now_ms())
+            .execute(&mut *tx)
+            .await?;
+        if deleted.rows_affected() != 1 {
+            return Ok(None);
+        }
+        let agent_id = Uuid::new_v4().to_string();
+        let token = secret();
+        sqlx::query("INSERT INTO agents VALUES (?, ?)")
+            .bind(&agent_id)
+            .bind(digest(&token))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(Registered { agent_id, token }))
+    }
+
+    pub(super) async fn agent(&self, token: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT id FROM agents WHERE digest=?")
+            .bind(digest(token))
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub(super) async fn enqueue(&self, command: &[String]) -> Result<Run> {
+        run(sqlx::query("INSERT INTO runs (run_id,job_id,command,created_at,status) VALUES (?,?,?,?,'queued') RETURNING *")
+            .bind(Uuid::new_v4().to_string())
+            .bind(Uuid::new_v4().to_string())
+            .bind(serde_json::to_string(command)?)
+            .bind(now_ms())
+            .fetch_one(&self.pool).await?)
+    }
+
+    pub(super) async fn list(&self) -> Result<Vec<Run>> {
+        sqlx::query("SELECT * FROM runs ORDER BY rowid DESC")
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(run)
+            .collect()
+    }
+
+    pub(super) async fn get(&self, id: &str) -> Result<Option<Run>> {
+        sqlx::query("SELECT * FROM runs WHERE run_id=?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(run)
+            .transpose()
+    }
+
+    pub(super) async fn cancel(&self, id: &str) -> Result<Option<Run>> {
+        sqlx::query("UPDATE runs SET status=CASE status WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END, reason='cancel requested' WHERE run_id=? AND status IN ('queued','running')")
+            .bind(id).execute(&self.pool).await?;
+        self.get(id).await
+    }
+
+    pub(super) async fn assign(&self, agent: &str) -> Result<Option<Run>> {
+        sqlx::query("UPDATE runs SET status='running', attempt_id=?, agent_id=?
+            WHERE rowid=(SELECT rowid FROM runs WHERE status='queued' ORDER BY rowid LIMIT 1)
+            AND NOT EXISTS (SELECT 1 FROM runs WHERE agent_id=? AND status IN ('running','cancelling'))
+            RETURNING *")
+            .bind(Uuid::new_v4().to_string()).bind(agent).bind(agent)
+            .fetch_optional(&self.pool).await?.map(run).transpose()
+    }
+
+    pub(super) async fn finish(
+        &self,
+        attempt: &str,
+        code: Option<i32>,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE runs SET status=CASE
+            WHEN status='cancelling' THEN 'cancelled'
+            WHEN ?=0 AND ? IS NULL THEN 'succeeded' ELSE 'failed' END,
+            exit_code=?, reason=COALESCE(?,reason)
+            WHERE attempt_id=? AND status IN ('running','cancelling')",
+        )
+        .bind(code)
+        .bind(reason)
+        .bind(code)
+        .bind(reason)
+        .bind(attempt)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn lost(&self, attempt: &str) -> Result<()> {
+        sqlx::query("UPDATE runs SET status='lost', reason='agent session lost' WHERE attempt_id=? AND status IN ('running','cancelling')")
+            .bind(attempt).execute(&self.pool).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smelter_protocol::Status;
+
+    async fn enroll(store: &Store) -> Result<String> {
+        let issued = store.issue().await?;
+        let agent = store.register(&issued.token).await?.unwrap();
+        Ok(agent.agent_id)
+    }
+
+    #[tokio::test]
+    async fn registration_is_single_use_and_expires() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path()).await?;
+        let expired = db.issue().await?;
+        sqlx::query("UPDATE enrollments SET expires_at=0")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.register(&expired.token).await?.is_none());
+
+        let issued = db.issue().await?;
+        let (one, two) = tokio::try_join!(db.register(&issued.token), db.register(&issued.token))?;
+        let agent = one.xor(two).expect("exactly one enrollment must succeed");
+        assert!(db.agent(&issued.token).await?.is_none());
+        assert_eq!(db.agent(&agent.token).await?, Some(agent.agent_id));
+        db.pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_assignment_per_run_and_per_agent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path()).await?;
+        let a = enroll(&db).await?;
+        let b = enroll(&db).await?;
+        let run = db.enqueue(&["echo".into()]).await?;
+        let (one, two) = tokio::try_join!(db.assign(&a), db.assign(&b))?;
+        let busy = if one.is_some() { &a } else { &b };
+        let assigned = one.xor(two).expect("one assignment");
+        assert_eq!(assigned.run_id, run.run_id);
+        let another = db.enqueue(&["other".into()]).await?;
+        assert!(db.assign(busy).await?.is_none());
+
+        assert_eq!(
+            db.cancel(&run.run_id).await?.unwrap().status,
+            Status::Cancelling
+        );
+        let attempt = assigned.attempt_id.unwrap();
+        db.finish(&attempt, Some(0), None).await?;
+        assert_eq!(
+            db.get(&run.run_id).await?.unwrap().status,
+            Status::Cancelled
+        );
+        let next = db.assign(busy).await?.unwrap();
+        assert_eq!(next.run_id, another.run_id);
+        db.finish(&attempt, Some(7), None).await?;
+        assert_eq!(
+            db.get(&another.run_id).await?.unwrap().status,
+            Status::Running
+        );
+        let second = next.attempt_id.unwrap();
+        db.finish(&second, Some(12), None).await?;
+        db.finish(&second, Some(0), None).await?;
+        let failed = db.cancel(&another.run_id).await?.unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(failed.exit_code, Some(12));
+        db.pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_never_reissues_lost_attempts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path()).await?;
+        let agent = enroll(&db).await?;
+        db.enqueue(&["build".into()]).await?;
+        let run = db.assign(&agent).await?.unwrap();
+        let pending = db.enqueue(&["next".into()]).await?;
+        db.pool.close().await;
+        let db = Store::open(dir.path()).await?;
+        db.finish(&run.attempt_id.unwrap(), Some(0), None).await?;
+        assert_eq!(db.get(&run.run_id).await?.unwrap().status, Status::Lost);
+        assert_eq!(db.assign(&agent).await?.unwrap().run_id, pending.run_id);
+        db.pool.close().await;
+        Ok(())
+    }
+}

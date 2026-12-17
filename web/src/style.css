@@ -1,0 +1,78 @@
+:root {
+  font: 15px/1.5 "Segoe UI", system-ui, sans-serif;
+  background: #101318;
+  color: #f1f3f6;
+  --line: #2c333c;
+  --panel: #181d24;
+  --accent: #ff9a57;
+  --muted: #a4afbd;
+}
+* { box-sizing: border-box }
+body, h1, h2, p, pre { margin: 0 }
+h1 { font-size: 1.65rem; letter-spacing: -.035em; font-weight: 630 }
+h2 { font-size: 1rem; font-weight: 600 }
+p, small, .meta { color: var(--muted) }
+code, input, pre, .ellipsis { font: .9rem/1.65 ui-monospace, "Cascadia Mono", Consolas, monospace }
+button, input { border-radius: 7px; padding: 9px 16px; border: 1px solid var(--line); color: inherit; background: #0c0f13 }
+button { font-family: inherit; font-weight: 600; cursor: pointer; min-height: 38px }
+button:hover:not(:disabled) { filter: brightness(1.13) }
+button:disabled { opacity: .58; cursor: default }
+button.primary { background: var(--accent); color: #2b1506; border-color: transparent }
+button.plain { background: transparent; color: var(--muted); border-color: transparent }
+button.danger { margin-left: auto; background: #341d20; border-color: #783e46; color: #ffaaaa }
+input { width: 100%; min-width: 0 }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+header, .brand, .detail, .meta, .summary, .compose div { display: flex; align-items: center; gap: 12px }
+header { height: 74px; padding: 0 max(4%, (100% - 1420px)/2); border-bottom: 1px solid var(--line); background: #14181e }
+.brand { font-size: 1.4rem; letter-spacing: -.04em; font-weight: 700; margin-right: auto }
+.brand svg { color: var(--accent) }
+main { width: min(92%, 1420px); margin: 36px auto }
+.login { width: min(92%, 456px); margin-top: clamp(40px, 12vh, 185px); padding: clamp(24px, 5vw, 36px) }
+.eyebrow, .live { text-transform: uppercase; letter-spacing: .13em; font-weight: 650; font-size: .73rem; color: var(--accent) }
+.login h1 { margin: 8px 0 12px }
+.login label { margin-top: 24px }
+.login button { width: 100%; margin-top: 20px; font-size: 1rem; height: 44px }
+label { font-weight: 550; font-size: .9rem; display: block; margin-bottom: 8px }
+[role=alert] { color: #ff9e9e; margin: 12px 0; overflow-wrap: anywhere }
+.compose { padding: 20px; margin-bottom: 22px }
+.compose button { flex-shrink: 0; min-height: 42px }
+.login, .compose, aside, .terminal { background: var(--panel); border: 1px solid var(--line); border-radius: 12px }
+.workspace { display: grid; grid-template-columns: minmax(255px, 25%) minmax(0, 1fr); align-items: start; gap: clamp(24px, 3.5vw, 52px) }
+aside { overflow: hidden }
+aside h2, nav p, .terminal > .summary { padding: 14px 18px }
+nav { overflow-y: auto; max-height: 72vh }
+nav a { display: grid; gap: 6px; border-top: 1px solid var(--line); padding: 14px 18px; color: inherit; text-decoration: none }
+nav a:hover { background: #1c232b }
+nav a[aria-current] { background: #262628; box-shadow: inset 3px 0 var(--accent) }
+nav a:focus-visible { outline-offset: -3px }
+.summary { justify-content: space-between }
+.summary code { color: var(--muted); font-size: .8rem }
+.ellipsis { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.detail, .meta { flex-wrap: wrap }
+.detail h1 code { font-size: 1.34rem; font-weight: 500; letter-spacing: 0 }
+.command { display: block; overflow-wrap: anywhere; margin: 14px 0 8px; color: #e2e7ec }
+.meta { gap: 6px 22px; font-size: .88rem; overflow-wrap: anywhere }
+.meta strong { color: #ecedf2; font-weight: 500 }
+.badge { color: #c7d1dc; background: #303842; padding: 2px 9px; font-size: .78rem; font-weight: 600; border-radius: 6px; text-transform: capitalize }
+.succeeded { background: #14392e; color: #72dfb7 }
+.failed, .lost { background: #442528; color: #ffaaaa }
+.running { background: #183657; color: #94cfff }
+.queued, .cancelling { background: #443620; color: #ffd48a }
+.terminal { margin-top: 26px; overflow: hidden }
+.terminal small { display: block; padding: 0 18px 10px }
+.live { color: #72dfb7 }
+pre { background: #0a0d11; padding: 18px; height: clamp(250px, 56vh, 800px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #d3dae4 }
+.empty { padding-top: 46px; text-align: center }
+.empty p { margin-top: 10px }
+@media (max-width: 760px) {
+  header { gap: 5px; height: 62px }
+  button { padding: 7px 10px }
+  .brand { gap: 6px; font-size: 1.1rem }
+  .brand svg { width: 23px }
+  main { margin-top: 22px }
+  .workspace { grid-template-columns: minmax(0, 1fr); gap: 16px }
+  aside { order: 2 }
+  pre { height: 40vh }
+  .terminal { margin-top: 14px }
+  .compose div { flex-wrap: wrap }
+}

@@ -5,3 +5,22 @@
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Local builds and frontend tools
+/target/
+/web/node_modules/
+/web/dist/
+/web/.vite/
+*.tsbuildinfo
+
+# Local Smelter data and credentials
+.smelter/
+.smelter-agent/
+*.token
+*.pem
+agent.json
+*.db-wal
+*.db-shm
+*.sqlite*
+.env
+.env.*
