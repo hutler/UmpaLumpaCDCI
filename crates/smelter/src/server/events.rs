@@ -225,6 +225,7 @@ pub(super) async fn start(app: Shared, dir: &Path) -> Result<Router<Shared>> {
     let publishers = checks::load(dir)?;
     let mut ids = HashSet::new();
     let mut scopes = HashSet::new();
+    let mut destinations = HashSet::new();
     let mut hooks = HashMap::new();
     let client = reqwest::Client::builder()
         .user_agent("Smelter")
@@ -236,6 +237,19 @@ pub(super) async fn start(app: Shared, dir: &Path) -> Result<Router<Shared>> {
             .validate(&publishers)
             .with_context(|| format!("trigger {}", config.id))?;
         ensure!(ids.insert(config.id.clone()), "duplicate trigger id");
+        // A provider associates the result with a commit/shelf and check
+        // name, irrespective of branch or local YAML file.
+        if let Some(check) = &config.check {
+            let repo = if config.github() {
+                config.repository.to_ascii_lowercase()
+            } else {
+                config.repository.clone()
+            };
+            ensure!(
+                destinations.insert((config.github(), config.api.clone(), repo, check.clone())),
+                "multiple triggers would overwrite the same external check {check}"
+            );
+        }
         config.file = dir.join(&config.file).canonicalize()?;
         config.params.sort();
         let scope = config.scope()?;
@@ -458,11 +472,18 @@ async fn enqueue(
 ) -> Result<bool> {
     let key = serde_json::to_string(target)?;
     let mut tx = pool.begin().await?;
-    sqlx::query("INSERT INTO event_targets(scope,target) VALUES(?,?) ON CONFLICT DO NOTHING")
-        .bind(scope)
-        .bind(&key)
-        .execute(&mut *tx)
-        .await?;
+    // A force-push or reopen can make an unbuilt, skipped PR current again.
+    // Already submitted pipelines remain immutable.
+    sqlx::query(
+        "INSERT INTO event_targets(scope,target) VALUES(?,?)
+        ON CONFLICT(scope,target) DO UPDATE SET skipped=0
+        WHERE ? AND skipped=1 AND pipeline_id IS NULL",
+    )
+    .bind(scope)
+    .bind(&key)
+    .bind(matches!(target, Target::Pr { .. }))
+    .execute(&mut *tx)
+    .await?;
     if let Some(id) = delivery {
         sqlx::query("INSERT INTO event_deliveries(scope,delivery_id,target) VALUES(?,?,?) ON CONFLICT DO NOTHING")
             .bind(scope).bind(id).bind(&key).execute(&mut *tx).await?;

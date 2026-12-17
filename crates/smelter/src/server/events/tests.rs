@@ -244,6 +244,62 @@ async fn github_pr_pins_live_head_and_tree_rejects_stale_and_queues_check_atomic
 }
 
 #[tokio::test]
+async fn skipped_pr_can_return_but_published_target_is_never_reopened() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let server = app(dir.path()).await?;
+    let pool = &server.store.pool;
+    let target = Target::Pr {
+        number: 10,
+        head: "a".repeat(40),
+        base: "b".repeat(40),
+    };
+    enqueue(pool, "scope", &target, Some("first")).await?;
+    sqlx::query("UPDATE event_targets SET skipped=1")
+        .execute(pool)
+        .await?;
+    enqueue(pool, "scope", &target, None).await?;
+    let pending = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM event_targets WHERE skipped=0 AND pipeline_id IS NULL",
+        )
+        .fetch_one(pool)
+    };
+    assert_eq!(pending().await?, 1);
+    sqlx::query("INSERT INTO pipelines VALUES('p','{}',1)")
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE event_targets SET pipeline_id='p'")
+        .execute(pool)
+        .await?;
+    enqueue(pool, "scope", &target, Some("second")).await?;
+    assert_eq!(pending().await?, 0);
+    server.store.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_report_destinations_are_rejected_across_projects() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let server = app(dir.path()).await?;
+    fs::write(dir.path().join("write.token"), "dedicated-token")?;
+    fs::write(dir.path().join("publishers.json"),json!([{"id":"ci","provider":"github","api":"https://api.github.com","token_file":"write.token"}]).to_string())?;
+    let rule = |id: &str, repo: &str| {
+        json!({"file":id, "kind":"github_pr","branch":"main",
+       "source":"game","poll_secs":30,"repository":repo,"id":id,"check":"ci/test","publisher":"ci"})
+    };
+    fs::write(dir.path().join("a"), "")?;
+    fs::write(dir.path().join("b"), "")?;
+    fs::write(
+        dir.path().join("events.json"),
+        json!({"triggers":[rule("a","Acme/Test"),rule("b","acme/test")]}).to_string(),
+    )?;
+    let err = start(server.clone(), dir.path()).await.unwrap_err();
+    assert!(err.to_string().contains("overwrite"));
+    server.store.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn schedule_is_idempotent_per_slot_and_server_owns_authorization() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let server = app(dir.path()).await?;

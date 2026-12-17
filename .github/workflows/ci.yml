@@ -58,6 +58,7 @@ jobs:
           Join-Path $env:RUNNER_TEMP $base | Out-File $env:GITHUB_PATH -Append
       - run: node tests/lode.mjs
       - run: node tests/m1.mjs --vcs lode
+      - run: node tests/sources.mjs
       - name: Prepare offline container for isolated review jobs
         if: runner.os == 'Linux'
         run: |

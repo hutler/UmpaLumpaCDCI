@@ -2,18 +2,18 @@
 // With SMELTER_TEST_IMAGE set, execute the review inside a Linux Docker container.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
 import { join } from 'node:path';
 import { setup, until } from './harness.mjs';
 import { setupLode } from './lode.mjs';
+import { cmake } from './fixtures/probe.mjs';
 
 const h = await setup();
 const { dir, serverDir, cli } = h;
 const image = process.env.SMELTER_TEST_IMAGE;
 const secret = randomBytes(32).toString('hex');
-const digest = text => createHash('sha256').update(text).digest('hex');
 const save = (name, value) => {
   const file = join(serverDir, name);
   writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
@@ -50,9 +50,25 @@ try {
   git('init', '-b', 'main');
   function commit(value) {
     writeFileSync(join(repo,'version'), value);
-    writeFileSync(join(repo,'build.cjs'), `const fs = require('node:fs');
-      const data = fs.readFileSync('assets/marker.txt','utf8');
-      fs.writeFileSync('engine.bin', fs.readFileSync('game/version','utf8') + '-' + data);`);
+    writeFileSync(join(repo,'main.c.in'), '#include <stdio.h>\nint main(void) {puts("@CODE@-@DATA@"); return 0;}\n');
+    writeFileSync(join(repo,'CMakeLists.txt'), [
+      'cmake_minimum_required(VERSION 3.16)',
+      'project(engine C)',
+      'file(READ version CODE)',
+      'file(READ ../assets/marker.txt DATA)',
+      'configure_file(main.c.in main.c @ONLY)',
+      'add_executable(engine "${CMAKE_CURRENT_BINARY_DIR}/main.c")',
+      'if(CMAKE_SYSTEM_NAME STREQUAL "Linux")',
+      '  target_link_options(engine PRIVATE -static)',
+      'endif()',
+    ].join('\n') + '\n');
+    writeFileSync(join(repo,'build.cjs'), `const {execFileSync: run} = require('node:child_process');
+      const tool = process.argv[2];
+      run(tool, ['-S','game','-B','out'], {stdio:'inherit'});
+      run(tool, ['--build','out','--config','Release'], {stdio:'inherit'});
+      const exe = process.platform==='win32' ? 'out/Release/engine.exe' : 'out/engine';
+      console.log('Engine output=' + run(exe,{encoding:'utf8'}).trim());
+      require('node:fs').copyFileSync(exe,'engine.bin');`);
     git('add', '.');
     git('commit','-m',value);
     return git('rev-parse','HEAD');
@@ -69,20 +85,22 @@ try {
     {kind:'lode', url:depot.url, path:'assets'},
   ];
   const buildFile = save('engine.yml', {version:1, sources, jobs:{
-    build:{ command:[process.execPath,'game/build.cjs'], artifacts:['engine.bin'] }
+    build:{ command:[process.execPath,'game/build.cjs',cmake()], artifacts:['engine.bin'] }
   }});
   const first = await success(cli('pipeline',buildFile));
   assert.equal(first.plan.sources[0].revision, firstSha);
   const artifact = p => cli('artifacts',p.runs[0].run_id)[0].sha256;
-  assert.equal(artifact(first),digest('one-one'));
+  const output = p => cli('logs',p.runs[0].run_id).text.match(/Engine output=([a-z-]+)/)?.[1];
+  assert.equal(output(first),'one-one');
   const sha = commit('two');
   const rev = depot.advance().rev;
   const replay = await success(cli('retry',first.pipeline_id));
   assert.deepEqual(replay.plan,first.plan);
-  assert.equal(artifact(replay),artifact(first));
+  assert.equal(output(replay),output(first));
   const second = await success(cli('pipeline',buildFile));
   assert.equal(second.plan.config_hash,first.plan.config_hash);
-  assert.equal(artifact(second), digest('two-two'));
+  assert.equal(output(second),'two-two');
+  assert.notEqual(artifact(first),artifact(second));
   console.log('Replayed both revisions after moving both branches. Engine SHA-256',artifact(second));
   await h.stop(server);
   const engine = {pipeline:first.plan.config_hash,job:'build',path:'engine.bin'};
@@ -94,7 +112,7 @@ try {
     branch:'main',api,file:'review.yml',publisher:'report',check,read_token_file,
     secret_file:'hook.secret',poll_secs:1}]});
   const review = {version:1,sources,engine,jobs:{inspect:{command:['/bin/sh','-ec',
-    'test "$(cat engine.bin)" = two-two; test "$(cat game/version)" = two; ' +
+    'chmod +x engine.bin; echo "Engine $(./engine.bin) shelf $(cat assets/marker.txt)"; test "$(cat game/version)" = two; ' +
     'test "$(cat assets/marker.txt)" = reviewed; test ! -e game/.git; test ! -e .smelter-sync; ' +
     'test ! -e /var/run/docker.sock; test ! -e /sys/class/net/eth0; test "$(id -u)" != 0; ' +
     'test -z "$LODE_TOKEN_FILE$SMELTER_SECRET_CANARY$GITHUB_TOKEN"; echo verified']}}};
@@ -131,10 +149,15 @@ try {
   server = await h.startServer();
   assert.equal(await send(event,'c'),202);
   assert.equal(reviews().length,1);
+  // A later successful build cannot change the engine of a queued review.
+  const newer = await success(cli('retry',first.pipeline_id));
+  assert.equal(output(newer),'one-one');
+  assert.deepEqual(cli('details',p.pipeline_id).plan,p.plan);
   if (image) {
     process.env.SMELTER_SECRET_CANARY = secret;
     h.startAgent('isolated',['--isolation-image', image]);
-    await success(p);
+    const checked = await success(p);
+    assert.match(cli('logs',checked.runs[0].run_id).text,/Engine two-two shelf reviewed/);
     const report = await state(2,'success');
     assert.ok(report.summary.includes(p.pipeline_id));
     console.log('Isolated shelf', shelf+'@2', 'passed with pinned engine', p.plan.engine.sha256);
@@ -150,8 +173,11 @@ try {
   await until(() => reviews().length===2,30000);
   const [latest] = reviews();
   assert.equal(latest.plan.sources[1].shelf.version,3);
+  assert.equal(latest.plan.engine.sha256,artifact(newer));
   if (image) {
-    assert.equal((await terminal(latest)).status,'failed');
+    const changed = await terminal(latest);
+    assert.equal(changed.status,'failed');
+    assert.match(cli('logs',changed.runs[0].run_id).text,/Engine one-one shelf changed/);
     await state(3,'failure');
     assert.equal(checks(2)[0].state,'success');
     const old = cli('retry',p.pipeline_id);

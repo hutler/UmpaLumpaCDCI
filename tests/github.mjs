@@ -50,6 +50,7 @@ try {
       'test -f code/Cargo.toml; test ! -e code/.git; test ! -e /sys/class/net/eth0; ' +
       'test -z "$SMELTER_TEST_STATUS_TOKEN$GITHUB_TOKEN"; sha256sum code/Cargo.lock']}}});
   await h.startServer();
+  const rawRun = h.cli('run','--','whoami');
   assert.equal(await deliver(),202);
   assert.equal(await deliver(),202);
   const p = await until(()=>h.cli('pipelines')[0],60000);
@@ -74,5 +75,7 @@ try {
   const success = await until(()=>status(p.pipeline_id,'success'));
   assert.equal(success.creator.id,pending.creator.id);
   assert.equal(h.cli('pipelines').length,1);
+  assert.equal(h.cli('status',rawRun.run_id).status,'queued');
+  h.cli('cancel',rawRun.run_id);
   console.log('Verified GitHub status target',pin.pr,'pipeline',p.pipeline_id,log);
 } finally { await h.cleanup(); }

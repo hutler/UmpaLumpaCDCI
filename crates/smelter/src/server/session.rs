@@ -70,9 +70,12 @@ async fn session(
 ) -> Result<()> {
     let mut changes = app.changes.subscribe();
     let mut deadline = Instant::now() + LEASE;
-    let mut refresh = true;
+    // Until the first frame a dedicated review worker is indistinguishable
+    // from an M0 worker. Never hand it a trusted command during registration.
+    let mut ready = false;
+    let mut refresh = false;
     loop {
-        if refresh {
+        if ready && refresh {
             refresh = false;
             if let Some(job) = active {
                 if !job.cancelling
@@ -153,9 +156,16 @@ async fn session(
         match serde_json::from_str(&text)? {
             AgentMessage::Hello { capabilities } => {
                 app.store.report(agent, Some(&capabilities)).await?;
+                ready = true;
+                refresh = true;
                 app.changes.send_replace(());
             }
             AgentMessage::Heartbeat => {
+                if !ready {
+                    // Legacy M0 workers start with a heartbeat and have no Hello.
+                    ready = true;
+                    refresh = true;
+                }
                 deadline = Instant::now() + LEASE;
                 send(socket, ServerMessage::Heartbeat).await?;
             }
