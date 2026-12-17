@@ -27,12 +27,14 @@ async function freePort() {
 }
 
 export async function setup() {
-  const { values } = parseArgs({ options: { 'bin-dir': { type: 'string' } } });
+  const { values } = parseArgs({ options: {
+    'bin-dir': { type: 'string' }, vcs: { type: 'string', default: 'git' },
+  } });
   const dirBin = resolve(values['bin-dir'] ?? join(import.meta.dirname, '..', 'target', 'debug'));
   const bin = name => join(dirBin, name + (process.platform === 'win32' ? '.exe' : ''));
   const listen = '127.0.0.1:' + await freePort();
   const serverUrl = 'https://' + listen;
-  const dir = mkdtempSync(join(tmpdir(), 'smelter m0 '));
+  const dir = mkdtempSync(join(tmpdir(), 'smelter test '));
   const serverDir = join(dir, 'server');
   const agentDir = join(dir, 'agent');
   const children = new Set();
@@ -62,10 +64,12 @@ export async function setup() {
     return child;
   }
 
-  function startAgent() {
-    const args = ['--server', serverUrl, '--data-dir', agentDir, '--ca', join(serverDir, 'cert.pem')];
-    if (!existsSync(agentDir)) {
-      const file = join(dir, 'enrollment.token');
+  function startAgent(label, extra = []) {
+    const data = label ? join(dir, 'agent-' + label) : agentDir;
+    const args = ['--server', serverUrl, '--data-dir', data, '--ca', join(serverDir, 'cert.pem'), ...extra];
+    if (label) args.push('--label', label);
+    if (!existsSync(join(data, 'agent.json'))) {
+      const file = join(dir, (label || 'enrollment') + '.token');
       cli('token', '--out', file);
       args.push('--token-file', file);
     }
@@ -90,7 +94,7 @@ export async function setup() {
 
   try {
     cli('init');
-    return { dir, serverDir, agentDir, serverUrl, bin, cli, startServer, startAgent, stop, cleanup };
+    return { dir, serverDir, agentDir, serverUrl, bin, cli, startServer, startAgent, stop, cleanup, vcs: values.vcs };
   } catch (error) {
     await cleanup();
     throw error;

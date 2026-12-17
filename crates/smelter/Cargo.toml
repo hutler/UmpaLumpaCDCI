@@ -14,11 +14,14 @@ rcgen = "0.14"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2.workspace = true
+serde_yaml_ng = "0.10"
+tokio-util.workspace = true
+url.workspace = true
+futures-util.workspace = true
 smelter-protocol.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
-[dev-dependencies]
 tempfile.workspace = true

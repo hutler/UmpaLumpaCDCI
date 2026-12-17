@@ -1,7 +1,9 @@
+mod artifacts;
 mod credentials;
 mod executor;
 mod process_tree;
 mod session;
+mod workspace;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -23,18 +25,52 @@ struct Options {
     /// File containing a one-time registration token. Required on first startup.
     #[arg(long)]
     token_file: Option<PathBuf>,
+    /// Scheduling label, such as build or test. Repeat for multiple labels.
+    #[arg(long)]
+    label: Vec<String>,
+    /// Installed tool or SDK and its exact version, e.g. --tool unreal=5.6.
+    #[arg(long, value_parser = parse_tool)]
+    tool: Vec<(String, String)>,
+    /// Advertise a usable GPU to the scheduler.
+    #[arg(long)]
+    gpu: bool,
+    /// Cap advertised RAM in MiB.
+    #[arg(long)]
+    memory_mb: Option<u64>,
+}
+
+fn parse_tool(value: &str) -> Result<(String, String), String> {
+    let (name, version) = value.split_once('=').ok_or("expected NAME=VERSION")?;
+    if name.trim().is_empty() || version.trim().is_empty() {
+        return Err("expected NAME=VERSION".into());
+    }
+    Ok((name.into(), version.into()))
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "__smelter-sync")
+    {
+        return workspace::sync_worker();
+    }
     let options = Options::parse();
+    std::fs::create_dir_all(&options.data_dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(options.data_dir.join("agent.lock"))?;
+    lock.try_lock()
+        .context("agent data directory already in use")?;
     let agent = credentials::Agent::load(&options).await?;
-    let work = options.data_dir.join("work");
-    std::fs::create_dir_all(&work).context("cannot create agent workspace")?;
+    let worker = workspace::Worker::new(&options, agent.transfers.clone())?;
     tokio::select! {
         _ = async {
             loop {
-                if let Err(err) = session::connect(&agent, &work).await {
+                if let Err(err) = session::connect(&agent, &worker).await {
                     eprintln!("Session lost: {err:#}. Reconnecting in 1s.");
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;

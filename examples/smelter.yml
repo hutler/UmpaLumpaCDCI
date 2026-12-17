@@ -1,0 +1,24 @@
+# Requires Node.js on the worker. No VCS or network access required.
+version: 1
+parameters:
+  mode: Debug
+jobs:
+  build:
+    command:
+      - node
+      - -e
+      - 'require("node:fs").writeFileSync("build.txt", process.argv[1])'
+      - '${mode}'
+    artifacts: [build.txt]
+    safe_retry: true
+    timeout_secs: 30
+  verify:
+    needs: [build]
+    inputs:
+      - from: build
+        path: build.txt
+    command:
+      - node
+      - -e
+      - 'const s = require("node:fs").readFileSync("build.txt", "utf8"); require("node:assert").equal(s, process.argv[1]); console.log("Verified", s)'
+      - '${mode}'

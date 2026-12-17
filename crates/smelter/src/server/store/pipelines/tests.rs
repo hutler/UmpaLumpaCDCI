@@ -1,0 +1,237 @@
+use super::*;
+use smelter_protocol::{Job, Source};
+use sqlx::{Connection, sqlite::SqliteConnectOptions};
+
+fn plan(names: &[(&str, &[&str])]) -> Plan {
+    Plan {
+        version: 1,
+        jobs: names
+            .iter()
+            .map(|(name, needs)| {
+                (
+                    name.to_string(),
+                    Job {
+                        needs: needs.iter().map(|n| n.to_string()).collect(),
+                        command: vec!["test".into()],
+                        timeout_secs: 10,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+async fn agent(store: &Store, caps: Capabilities) -> Result<String> {
+    let id = store
+        .register(&store.issue().await?.token)
+        .await?
+        .unwrap()
+        .agent_id;
+    store.report(&id, Some(&caps)).await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn migration_preserves_legacy_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut conn = sqlx::SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(dir.path().join("smelter.db"))
+            .create_if_missing(true),
+    )
+    .await?;
+    sqlx::raw_sql(include_str!("../../001_initial.sql"))
+        .execute(&mut conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO runs (run_id,job_id,command,created_at,status,exit_code)
+        VALUES ('old','job','[\"old command\"]',123,'succeeded',0)",
+    )
+    .execute(&mut conn)
+    .await?;
+    conn.close().await?;
+    let db = Store::open(dir.path()).await?;
+    let legacy = db.get("old").await?.unwrap();
+    assert_eq!(legacy.status, Status::Succeeded);
+    assert_eq!(legacy.command, ["old command"]);
+    assert_eq!(legacy.created_at, 123);
+    assert!(legacy.pipeline_id.is_none());
+    db.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_jobs_release_dependent_only_after_all_succeed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let a = agent(&db, Capabilities::default()).await?;
+    let b = agent(&db, Capabilities::default()).await?;
+    let p = db
+        .submit(plan(&[("a", &["b", "c"]), ("b", &[]), ("c", &[])]))
+        .await?;
+    let (b_run, c_run) = tokio::try_join!(db.assign(&a), db.assign(&b))?;
+    let (b_run, c_run) = (b_run.unwrap(), c_run.unwrap());
+    assert_ne!(b_run.name, c_run.name);
+    assert_ne!(b_run.name.as_deref(), Some("a"));
+    assert_ne!(c_run.name.as_deref(), Some("a"));
+    db.finish(&b_run.attempt_id.unwrap(), Some(0), None).await?;
+    assert!(db.assign(&a).await?.is_none());
+    db.finish(&c_run.attempt_id.unwrap(), Some(0), None).await?;
+    let last = db.assign(&a).await?.unwrap();
+    assert_eq!(last.name.as_deref(), Some("a"));
+    db.finish(&last.attempt_id.unwrap(), Some(0), None).await?;
+    let saved = db.pipeline(&p.pipeline_id).await?.unwrap();
+    assert_eq!(saved.status, Status::Succeeded);
+    let again = db.submit(saved.plan).await?;
+    assert_eq!(p.plan, again.plan);
+    assert_ne!(p.pipeline_id, again.pipeline_id);
+    assert_ne!(p.runs[0].job_id, again.runs[0].job_id);
+    db.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn safe_job_gets_one_new_attempt_and_ignores_stale_success() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let a = agent(&db, Capabilities::default()).await?;
+    let mut spec = plan(&[("a", &[]), ("b", &["a"]), ("c", &["b"])]);
+    spec.jobs.get_mut("a").unwrap().safe_retry = true;
+    let p = db.submit(spec).await?;
+    let first = db.assign(&a).await?.unwrap();
+    let old = first.attempt_id.unwrap();
+    db.lost(&old).await?;
+    let next = db.assign(&a).await?.unwrap();
+    assert_eq!(first.job_id, next.job_id);
+    assert_ne!(first.run_id, next.run_id);
+    let attempt = next.attempt_id.unwrap();
+    assert_ne!(old, attempt);
+    db.finish(&old, Some(0), None).await?;
+    assert_eq!(db.get(&next.run_id).await?.unwrap().status, Status::Running);
+    db.lost(&attempt).await?;
+    let result = db.pipeline(&p.pipeline_id).await?.unwrap();
+    assert_eq!(result.status, Status::Lost);
+    assert_eq!(
+        result
+            .runs
+            .iter()
+            .filter(|r| r.status == Status::Lost)
+            .count(),
+        2
+    );
+    assert_eq!(
+        result
+            .runs
+            .iter()
+            .filter(|r| r.status == Status::Cancelled)
+            .count(),
+        2
+    );
+    assert!(db.assign(&a).await?.is_none());
+    db.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn timeout_fails_and_publication_never_automatically_repeats() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let a = agent(&db, Capabilities::default()).await?;
+    let mut spec = plan(&[("a", &[]), ("publish", &[])]);
+    spec.jobs.get_mut("publish").unwrap().publish = true;
+    db.submit(spec).await?;
+    let first = db.assign(&a).await?.unwrap();
+    let attempt = first.attempt_id.unwrap();
+    db.timeout(&attempt).await?;
+    db.finish(&attempt, Some(0), None).await?;
+    let timed_out = db.get(&first.run_id).await?.unwrap();
+    assert_eq!(timed_out.status, Status::Failed);
+    assert_eq!(timed_out.reason.as_deref(), Some("timeout"));
+    let publication = db.assign(&a).await?.unwrap();
+    db.lost(&publication.attempt_id.unwrap()).await?;
+    assert!(
+        db.get(&publication.run_id)
+            .await?
+            .unwrap()
+            .reason
+            .unwrap()
+            .contains("verify")
+    );
+    assert!(db.assign(&a).await?.is_none());
+    db.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn constraints_and_warm_cache_preference_respect_free_slots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let src = "test.git".to_owned();
+    let mut caps = Capabilities {
+        os: "linux".into(),
+        labels: vec!["dev".into()],
+        memory_mb: 32,
+        disk_mb: 512,
+        gpu: true,
+        tools: BTreeMap::from([("sdk".into(), "9".into())]),
+        ..Default::default()
+    };
+    let cold = agent(&db, caps.clone()).await?;
+    caps.cache.push(src.clone());
+    let warm = agent(&db, caps.clone()).await?;
+    let req = Requirements {
+        os: Some("linux".into()),
+        labels: caps.labels.clone(),
+        memory_mb: 32,
+        disk_mb: 512,
+        gpu: true,
+        tools: caps.tools.clone(),
+    };
+    let mut spec = plan(&[("a", &[]), ("b", &[])]);
+    for job in spec.jobs.values_mut() {
+        job.requires = req.clone()
+    }
+    spec.sources.push(Source {
+        url: src,
+        ..Default::default()
+    });
+    db.submit(spec).await?;
+    assert!(db.assign(&cold).await?.is_none());
+    assert_eq!(
+        db.assign(&warm).await?.unwrap().capabilities.as_ref(),
+        Some(&caps)
+    );
+    assert!(db.assign(&cold).await?.is_some());
+    for bad in [
+        Capabilities {
+            memory_mb: 31,
+            ..caps.clone()
+        },
+        Capabilities {
+            disk_mb: 511,
+            ..caps.clone()
+        },
+        Capabilities {
+            os: "windows".into(),
+            ..caps.clone()
+        },
+        Capabilities {
+            gpu: false,
+            ..caps.clone()
+        },
+        Capabilities {
+            labels: vec![],
+            ..caps.clone()
+        },
+        Capabilities {
+            tools: BTreeMap::from([("sdk".into(), "8".into())]),
+            ..caps.clone()
+        },
+    ] {
+        assert!(!supports(&bad, &req));
+    }
+    db.pool.close().await;
+    Ok(())
+}

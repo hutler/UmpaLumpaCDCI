@@ -1,0 +1,409 @@
+//! Compile local YAML into a self-contained, validated plan before queueing.
+//! The server only validates the resolved plan. Retries never re-read YAML.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_yaml_ng::{self as yaml, Mapping, Value};
+use sha2::{Digest, Sha256};
+use smelter_protocol::{Job, Plan, Source, git, lode};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    version: u32,
+    #[serde(default)]
+    parameters: BTreeMap<String, String>,
+    #[serde(default)]
+    sources: Vec<Source>,
+    jobs: Option<BTreeMap<String, Mapping>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pipeline {
+    jobs: BTreeMap<String, Mapping>,
+}
+
+fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T> {
+    let text = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    // Value rejects duplicate mapping keys before conversion to BTreeMap.
+    let value: Value =
+        yaml::from_str(&text).with_context(|| format!("reading {}", file.display()))?;
+    yaml::from_value(value).with_context(|| format!("invalid schema in {}", file.display()))
+}
+
+fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
+fn include<T: serde::de::DeserializeOwned>(root: &Path, folder: &str, name: &str) -> Result<T> {
+    ensure!(identifier(name), "invalid {folder} name");
+    let file = root.join(folder).join(format!("{name}.yml"));
+    let path = file
+        .canonicalize()
+        .with_context(|| format!("cannot open {folder}/{name}.yml"))?;
+    ensure!(path.starts_with(root), "include outside project directory");
+    read(&path)
+}
+
+fn expand(value: &str, params: &BTreeMap<String, String>) -> Result<String> {
+    // One pass over each argument. Never split, shell-evaluate or re-expand values.
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some((prefix, placeholder)) = rest.split_once("${") {
+        let (key, tail) = placeholder.split_once('}').context("unclosed parameter")?;
+        out.push_str(prefix);
+        out.push_str(
+            params
+                .get(key)
+                .with_context(|| format!("unknown parameter {key}"))?,
+        );
+        rest = tail;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+pub fn load(file: &Path, name: Option<&str>, params: &[String]) -> Result<Plan> {
+    let file = file
+        .canonicalize()
+        .with_context(|| format!("cannot open {}", file.display()))?;
+    let root = file.parent().context("missing project directory")?;
+    let Project {
+        version,
+        mut parameters,
+        sources,
+        jobs,
+    } = read(&file)?;
+    ensure!(version == 1, "unsupported project version {version}");
+    let mut overridden = BTreeSet::new();
+    for param in params {
+        let (key, value) = param
+            .split_once('=')
+            .context("expected --param NAME=VALUE")?;
+        ensure!(overridden.insert(key), "duplicate override {key}");
+        *parameters
+            .get_mut(key)
+            .with_context(|| format!("unknown parameter {key}"))? = value.to_owned();
+    }
+    let composite = jobs.is_none();
+    let definitions = if let Some(inline) = jobs {
+        ensure!(
+            name.is_none(),
+            "--name is only valid for a project with pipelines/"
+        );
+        inline
+    } else {
+        include::<Pipeline>(root, "pipelines", name.unwrap_or("default"))?.jobs
+    };
+    let mut jobs = BTreeMap::new();
+    for (id, mut fields) in definitions {
+        if let Some(template) = fields.remove("template") {
+            ensure!(composite, "templates require a project with pipelines/");
+            let mut defaults: Mapping = include(
+                root,
+                "templates",
+                template.as_str().context("expected template name")?,
+            )?;
+            defaults.extend(fields);
+            fields = defaults;
+        }
+        let mut job: Job = yaml::from_value(Value::Mapping(fields))
+            .with_context(|| format!("invalid job {id}"))?;
+        for argument in &mut job.command {
+            *argument = expand(argument, &parameters)?;
+        }
+        jobs.insert(id, job);
+    }
+    let mut plan = Plan {
+        version,
+        sources,
+        jobs,
+        parameters,
+        config_hash: String::new(),
+    };
+    validate_schema(&plan)?;
+    // Reject malformed graphs, paths and source addresses before touching a VCS.
+    for source in &mut plan.sources {
+        ensure!(
+            source.revision.is_empty(),
+            "revision is assigned by the resolver"
+        );
+        source.revision = match source.kind.as_str() {
+            "git" => git::resolve(source)?,
+            "lode" => lode::resolve(source)?,
+            _ => bail!("unknown source type"),
+        };
+    }
+    plan.config_hash = hash(&plan)?;
+    validate(&plan)?;
+    Ok(plan)
+}
+
+fn hash(plan: &Plan) -> Result<String> {
+    // Order-independent for named jobs and parameters. Moving a branch does
+    // not change the configuration hash. Its resolved revision lives separately.
+    let mut normalized = plan.clone();
+    normalized.config_hash.clear();
+    for src in &mut normalized.sources {
+        src.revision.clear();
+    }
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&normalized)?)
+    ))
+}
+
+pub fn validate(plan: &Plan) -> Result<()> {
+    validate_schema(plan)?;
+    for src in &plan.sources {
+        let r = &src.revision;
+        match src.kind.as_str() {
+            "git" => ensure!(
+                matches!(r.len(), 40 | 64) && r.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected full Git object ID"
+            ),
+            "lode" => ensure!(
+                r.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == *r),
+                "invalid Lode revision"
+            ),
+            _ => bail!("unknown source type"),
+        }
+    }
+    ensure!(
+        hash(plan)? == plan.config_hash,
+        "configuration hash mismatch"
+    );
+    Ok(())
+}
+
+fn relative(path: &str) -> Result<()> {
+    ensure!(
+        !path
+            .chars()
+            .any(|c| c.is_control() || "\\:*?\"<>|".contains(c)),
+        "invalid workspace path {path:?}"
+    );
+    for part in path.split('/') {
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "NUL" | "PRN" | "AUX")
+            || ["COM", "LPT"].iter().any(|prefix| {
+                stem.strip_prefix(prefix)
+                    .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
+            });
+        ensure!(
+            !device && !part.is_empty() && !part.ends_with(['.', ' ']),
+            "invalid workspace path {path:?}"
+        );
+    }
+    Ok(())
+}
+
+fn disjoint<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut keys = BTreeSet::new();
+    for path in paths {
+        relative(path)?;
+        ensure!(
+            keys.insert(format!("{}/", path.to_lowercase())),
+            "duplicate workspace path {path}"
+        );
+    }
+    // A descendant immediately follows its parent in the sorted set.
+    for (previous, next) in keys.iter().zip(keys.iter().skip(1)) {
+        ensure!(
+            !next.starts_with(previous),
+            "overlapping workspace paths {previous} and {next}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_schema(plan: &Plan) -> Result<()> {
+    ensure!(plan.version == 1, "unsupported project version");
+    ensure!(!plan.jobs.is_empty(), "empty pipeline");
+    ensure!(
+        plan.parameters.keys().all(|k| identifier(k)),
+        "invalid parameter name"
+    );
+    let mounts = || plan.sources.iter().map(|src| src.path.as_str());
+    disjoint(mounts())?;
+    for src in &plan.sources {
+        match src.kind.as_str() {
+            "git" => git::validate(src)?,
+            "lode" => lode::validate(src)?,
+            _ => bail!("unknown source type"),
+        }
+    }
+
+    let mut outgoing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    let mut ready = Vec::new();
+    for (id, job) in &plan.jobs {
+        ensure!(identifier(id), "invalid job identifier {id}");
+        ensure!(
+            job.command.first().is_some_and(|s| !s.trim().is_empty())
+                && !job.command.iter().any(|s| s.contains('\0')),
+            "invalid command in {id}"
+        );
+        ensure!(
+            job.timeout_secs > 0 && job.timeout_secs <= 31_536_000,
+            "invalid timeout in {id}"
+        );
+        ensure!(
+            !(job.publish && job.safe_retry),
+            "publishing job {id} cannot automatically retry"
+        );
+        ensure!(
+            job.requires.labels.iter().all(|l| !l.trim().is_empty())
+                && job
+                    .requires
+                    .tools
+                    .iter()
+                    .all(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty()),
+            "invalid requirements in {id}"
+        );
+        disjoint(job.artifacts.iter().map(String::as_str))?;
+        disjoint(mounts().chain(job.inputs.iter().map(|i| i.path.as_str())))?;
+        let mut edges = BTreeSet::new();
+        for dependency in &job.needs {
+            ensure!(
+                plan.jobs.contains_key(dependency),
+                "{id} needs unknown job {dependency}"
+            );
+            ensure!(
+                edges.insert(dependency),
+                "duplicate dependency {dependency}"
+            );
+            outgoing.entry(dependency).or_default().push(id);
+        }
+        for input in &job.inputs {
+            ensure!(
+                edges.contains(&input.from)
+                    && plan.jobs[&input.from].artifacts.contains(&input.path),
+                "{id} requires a declared artifact of a direct dependency"
+            );
+        }
+        pending.insert(id.as_str(), edges.len());
+        if edges.is_empty() {
+            ready.push(id.as_str());
+        }
+    }
+    let mut count = 0;
+    while let Some(id) = ready.pop() {
+        count += 1;
+        for child in outgoing.remove(id).unwrap_or_default() {
+            let degree = pending.get_mut(child).context("unknown job")?;
+            *degree -= 1;
+            if *degree == 0 {
+                ready.push(child);
+            }
+        }
+    }
+    ensure!(count == plan.jobs.len(), "dependency cycle");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Plan> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("smelter.yml");
+        fs::write(&path, text)?;
+        load(&path, None, &[])
+    }
+
+    #[test]
+    fn same_normalized_plan_from_both_forms() -> Result<()> {
+        let direct = parse(
+            "version: 1\nparameters: {mode: 'Debug & Test'}\njobs:\n  compile:\n    command: [tool, 'build=${mode}']\n    timeout_secs: 15",
+        )?;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join(".smelter");
+        fs::create_dir_all(root.join("templates"))?;
+        fs::create_dir(root.join("pipelines"))?;
+        let file = root.join("project.yml");
+        fs::write(&file, "version: 1\nparameters: {mode: Release}")?;
+        fs::write(
+            root.join("templates/base.yml"),
+            "command: [tool, 'build=${mode}']\ntimeout_secs: 1",
+        )?;
+        fs::write(
+            root.join("pipelines/ci.yml"),
+            "jobs: {compile: {template: base, timeout_secs: 15}}",
+        )?;
+        let mut compiled = load(&file, Some("ci"), &["mode=Debug & Test".into()])?;
+        assert_eq!(direct, compiled);
+        assert_eq!(
+            compiled.jobs["compile"].command,
+            ["tool", "build=Debug & Test"]
+        );
+        assert!(load(&file, Some("../templates/base"), &[]).is_err());
+        assert!(load(&file, Some("ci"), &["undeclared=value".into()]).is_err());
+        compiled.parameters.clear();
+        assert!(validate(&compiled).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn graph_and_schema_errors_fail_before_resolution() {
+        for jobs in [
+            "x: {command: [a], needs: [y]}, y: {command: [b], needs: [x]}",
+            "x: {command: [a], needs: [missing]}",
+            "x: {command: [a], needs: [x]}",
+            "x: {command: [a], inputs: [{from: missing, path: file}]}",
+            "x: {command: [a], artifacts: ['../out']}",
+            "x: {command: [a], safe_retry: true, publish: true}",
+            "x: {command: [a], undeclared: hello}",
+            "x: {command: [a], command: [b]}",
+            "x: {command: ['${undeclared}']}",
+            "x: {command: []}",
+        ] {
+            assert!(
+                parse(&format!("version: 1\njobs: {{{jobs}}}")).is_err(),
+                "{jobs}"
+            );
+        }
+        assert!(parse("version: 2\njobs: {x: {command: [a]}}").is_err());
+        let graph = "version: 1\njobs: {x: {command: [a], artifacts: [out]}, y: {command: [b], needs: [x], inputs: [{from: x, path: out}]}}";
+        assert!(parse(graph).is_ok());
+        assert!(parse(&graph.replace("path: out", "path: wrong")).is_err());
+    }
+
+    #[test]
+    fn mounts_and_artifacts_are_portable_and_disjoint() {
+        for bad in [
+            "",
+            "/",
+            "./src",
+            "dir//src",
+            "dir/..",
+            "dir/../src",
+            "C:/src",
+            r"..\src",
+            "foo:bar",
+            "path/aux.txt",
+            "nul",
+            "folder.",
+        ] {
+            assert!(relative(bad).is_err(), "{bad}");
+        }
+        assert!(disjoint(["assets", "ASSETS/ui"]).is_err());
+        assert!(disjoint(["assets", "assets"]).is_err());
+        assert!(disjoint(["assets", "assets2/ui", "src"]).is_ok());
+    }
+}

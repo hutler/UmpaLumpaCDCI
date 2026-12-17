@@ -6,6 +6,7 @@ use std::{
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use smelter_protocol::{Registered, Run, Token};
+mod pipelines;
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -13,8 +14,8 @@ use sqlx::{
 use uuid::Uuid;
 
 pub(super) struct Store {
-    pool: SqlitePool,
-    logs: PathBuf,
+    pub(super) pool: SqlitePool,
+    pub(super) logs: PathBuf,
 }
 
 fn now_ms() -> i64 {
@@ -34,6 +35,13 @@ pub(super) fn digest(token: &str) -> String {
 
 fn run(row: SqliteRow) -> Result<Run> {
     Ok(Run {
+        pipeline_id: row.try_get("pipeline_id")?,
+        name: row.try_get("name")?,
+        agent_id: row.try_get("agent_id")?,
+        capabilities: row
+            .try_get::<Option<&str>, _>("capabilities")?
+            .map(serde_json::from_str)
+            .transpose()?,
         run_id: row.try_get("run_id")?,
         job_id: row.try_get("job_id")?,
         attempt_id: row.try_get("attempt_id")?,
@@ -61,17 +69,30 @@ impl Store {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        ensure!(version <= 1, "unsupported server schema {version}");
+        ensure!(version <= 2, "unsupported server schema {version}");
         if version == 0 {
             sqlx::raw_sql(include_str!("001_initial.sql"))
                 .execute(&mut *tx)
                 .await?;
         }
-        // Only a live socket can finish a job. Never retry a command whose
-        // side effects are unknown.
-        sqlx::query("UPDATE runs SET status='lost', reason='server restarted' WHERE status IN ('running','cancelling')")
-            .execute(&mut *tx).await?;
+        if version < 2 {
+            sqlx::raw_sql(include_str!("002_pipelines.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("UPDATE agents SET capabilities=NULL")
+            .execute(&mut *tx)
+            .await?;
+        let attempts = sqlx::query_scalar::<_, String>(
+            "SELECT attempt_id FROM runs WHERE status IN ('running','cancelling')",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in attempts {
+            pipelines::lost(&mut tx, &id, "server restarted").await?;
+        }
         tx.commit().await?;
+        super::artifacts::init(&pool).await?;
         let logs = dir.join("logs");
         tokio::fs::create_dir_all(&logs).await?;
         Ok(Self { pool, logs })
@@ -108,7 +129,7 @@ impl Store {
         }
         let agent_id = Uuid::new_v4().to_string();
         let token = secret();
-        sqlx::query("INSERT INTO agents VALUES (?, ?)")
+        sqlx::query("INSERT INTO agents(id,digest) VALUES (?, ?)")
             .bind(&agent_id)
             .bind(digest(&token))
             .execute(&mut *tx)
@@ -152,18 +173,12 @@ impl Store {
     }
 
     pub(super) async fn cancel(&self, id: &str) -> Result<Option<Run>> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE runs SET status=CASE status WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END, reason='cancel requested' WHERE run_id=? AND status IN ('queued','running')")
-            .bind(id).execute(&self.pool).await?;
+            .bind(id).execute(&mut *tx).await?;
+        pipelines::propagate(&mut tx).await?;
+        tx.commit().await?;
         self.get(id).await
-    }
-
-    pub(super) async fn assign(&self, agent: &str) -> Result<Option<Run>> {
-        sqlx::query("UPDATE runs SET status='running', attempt_id=?, agent_id=?
-            WHERE rowid=(SELECT rowid FROM runs WHERE status='queued' ORDER BY rowid LIMIT 1)
-            AND NOT EXISTS (SELECT 1 FROM runs WHERE agent_id=? AND status IN ('running','cancelling'))
-            RETURNING *")
-            .bind(Uuid::new_v4().to_string()).bind(agent).bind(agent)
-            .fetch_optional(&self.pool).await?.map(run).transpose()
     }
 
     pub(super) async fn finish(
@@ -172,11 +187,13 @@ impl Store {
         code: Option<i32>,
         reason: Option<&str>,
     ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "UPDATE runs SET status=CASE
+            WHEN reason='timeout' THEN 'failed'
             WHEN status='cancelling' THEN 'cancelled'
             WHEN ?=0 AND ? IS NULL THEN 'succeeded' ELSE 'failed' END,
-            exit_code=?, reason=COALESCE(?,reason)
+            exit_code=?, reason=COALESCE(reason,?)
             WHERE attempt_id=? AND status IN ('running','cancelling')",
         )
         .bind(code)
@@ -184,14 +201,17 @@ impl Store {
         .bind(code)
         .bind(reason)
         .bind(attempt)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        pipelines::propagate(&mut tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub(super) async fn lost(&self, attempt: &str) -> Result<()> {
-        sqlx::query("UPDATE runs SET status='lost', reason='agent session lost' WHERE attempt_id=? AND status IN ('running','cancelling')")
-            .bind(attempt).execute(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        pipelines::lost(&mut tx, attempt, "agent session lost").await?;
+        tx.commit().await?;
         Ok(())
     }
 }

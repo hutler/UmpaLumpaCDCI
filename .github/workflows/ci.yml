@@ -1,0 +1,60 @@
+name: Smelter CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup default stable
+      - run: node tests/fixtures/check.mjs
+      - run: npm --prefix web ci
+      - run: npm --prefix web run check
+      - run: npm --prefix web test
+      - run: npm --prefix web run build
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --workspace
+      - run: node tests/e2e.mjs
+      - run: node tests/recovery.mjs
+      - run: node tests/scheduler.mjs
+      - run: node tests/artifacts.mjs
+      - run: node tests/m1.mjs
+      - name: Fetch and verify isolated Lode binaries
+        shell: pwsh
+        run: |
+          if ($IsWindows) {
+            $base = 'lode-0.5.3-x86_64-pc-windows-msvc'
+            $file = "$base.zip"
+            $hash = '133986e3cc08bad71924afb0a9a294344d8e0daaa935e141e2b0ff1f448db75f'
+            $suffix = '.exe'
+          } else {
+            $base = 'lode-0.5.3-x86_64-unknown-linux-musl'
+            $file = "$base.tar.gz"
+            $hash = '5155e8aeb537b736be58348424ee87c5fc06336c41158fa7f8a656145448eb54'
+            $suffix = ''
+          }
+          $archive = Join-Path $env:RUNNER_TEMP $file
+          Invoke-WebRequest "https://github.com/hutler/Lode/releases/download/lode-v0.5.3/$file" -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Lode checksum mismatch' }
+          tar -xf $archive -C $env:RUNNER_TEMP "$base/lode$suffix" "$base/loded$suffix"
+          if ($LASTEXITCODE) { throw 'Lode extraction failed' }
+          Join-Path $env:RUNNER_TEMP $base | Out-File $env:GITHUB_PATH -Append
+      - run: node tests/lode.mjs
+      - run: node tests/m1.mjs --vcs lode

@@ -49,6 +49,14 @@ nav a:focus-visible { outline-offset: -3px }
 .summary code { color: var(--muted); font-size: .8rem }
 .ellipsis { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .detail, .meta { flex-wrap: wrap }
+.detail h1, .pipeline { overflow-wrap: anywhere }
+.pipeline { margin-top: 20px; border-block: 1px solid var(--line); padding-block: 14px; font-size: .88rem }
+.pipeline .summary, .siblings { flex-wrap: wrap }
+.siblings { display: flex; gap: 8px; margin: 10px 0 }
+.siblings button { text-transform: none; font-size: .85rem; min-height: 32px }
+.siblings button[aria-current] { border-color: currentColor }
+.pipeline details { margin-top: 10px; color: var(--muted) }
+.pipeline summary { cursor: pointer; color: var(--accent) }
 .detail h1 code { font-size: 1.34rem; font-weight: 500; letter-spacing: 0 }
 .command { display: block; overflow-wrap: anywhere; margin: 14px 0 8px; color: #e2e7ec }
 .meta { gap: 6px 22px; font-size: .88rem; overflow-wrap: anywhere }

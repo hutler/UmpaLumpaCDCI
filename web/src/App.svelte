@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick, onDestroy } from 'svelte';
-  import { active, client, commandText, parseCommand, type Run } from './api.ts';
+  import { active, client, commandText, parseCommand, type Artifact, type Run, type Snapshot } from './api.ts';
 
   let password = $state('');
   let api = $state<ReturnType<typeof client>>();
@@ -9,6 +9,8 @@
   let disconnected = $state('');
   let runs = $state<Run[]>([]);
   let selected = $state<Run>();
+  let snapshot = $state<Snapshot>();
+  let artifacts = $state<Artifact[]>([]);
   let log = $state('');
   let loading = $state(false);
   let shortened = $state(false);
@@ -44,6 +46,8 @@
     clearTimeout(timer);
     generation++;
     log = '';
+    snapshot = undefined;
+    artifacts = [];
     loading = true;
     shortened = done = false;
     offset = 0;
@@ -80,6 +84,16 @@
           await tick();
           if (generation !== epoch) return;
           if (stick && output) output.scrollTop = output.scrollHeight;
+        }
+        if (run.pipeline_id && !snapshot) {
+          const plan = await api.snapshot(run.pipeline_id);
+          if (generation !== epoch) return;
+          snapshot = plan;
+        }
+        if (run.pipeline_id && run.status === 'succeeded' && chunk.eof) {
+          const files = await api.artifacts(id);
+          if (generation !== epoch) return;
+          artifacts = files;
         }
         done = chunk.eof && !active(run.status);
         if (!done) delay = chunk.eof ? 150 : 0;
@@ -168,7 +182,8 @@
                 navigate(run.run_id);
               }}>
               <span class="summary"><span class="badge {run.status}">{run.status}</span><code>{run.run_id.slice(0, 8)}</code></span>
-              <span class="ellipsis" title={commandText(run)}>{commandText(run)}</span>
+              <span class="ellipsis" title={commandText(run)}>{run.name ?? commandText(run)}</span>
+              {#if run.pipeline_id}<small>Pipeline {run.pipeline_id.slice(0, 8)}</small>{/if}
               <small>{new Date(run.created_at).toLocaleString()}</small>
             </a>
           {:else}
@@ -180,7 +195,7 @@
       {#if selected}
         <section>
           <div class="detail">
-            <h1>Run <code>{selected.run_id.slice(0, 8)}</code></h1>
+            <h1>{selected.name ?? 'Run'} <code>{selected.run_id.slice(0, 8)}</code></h1>
             <span class="badge {selected.status}">{selected.status}</span>
             {#if selected.status === 'running' || selected.status === 'queued'}
               <button disabled={busy} class="danger" onclick={() => cancel(selected!.run_id)}>Cancel run</button>
@@ -189,9 +204,34 @@
           <code class="command">{commandText(selected)}</code>
           <div class="meta">
             <span>{new Date(selected.created_at).toLocaleString()}</span>
+            {#if selected.agent_id}<span title={selected.agent_id}>Agent {selected.agent_id.slice(0, 8)}</span>{/if}
             {#if selected.exit_code !== null}<strong>Exit code {selected.exit_code}</strong>{/if}
             {#if selected.reason}<span>{selected.reason}</span>{/if}
           </div>
+          {#if selected.pipeline_id && snapshot}
+            {@const pipeline = selected.pipeline_id}
+            <div class="pipeline">
+              <div class="summary">
+                <h2 title={pipeline}>Pipeline {pipeline.slice(0, 8)}</h2>
+                <code title={snapshot.config_hash}>Config {snapshot.config_hash.slice(0, 10)}</code>
+              </div>
+              <div class="siblings">
+                {#each runs.filter(r => r.pipeline_id === pipeline).reverse() as sibling (sibling.run_id)}
+                  <button class="badge {sibling.status}" aria-current={sibling.run_id === selected.run_id ? 'step' : undefined}
+                    title={sibling.run_id} onclick={() => navigate(sibling.run_id)}>{sibling.name} · {sibling.status}</button>
+                {/each}
+              </div>
+              {#each snapshot.sources as source}
+                <p>{source.path} · {source.kind} / {source.branch} · <code>{source.revision}</code></p>
+              {/each}
+              {#each artifacts as artifact}
+                <details>
+                  <summary>{artifact.path} · {artifact.size.toLocaleString()} bytes</summary>
+                  <code>SHA-256 {artifact.sha256}</code>
+                </details>
+              {/each}
+            </div>
+          {/if}
           <div class="terminal">
             <div class="summary">
               <h2>Console output</h2>

@@ -1,8 +1,8 @@
-use crate::{credentials::Agent, executor};
+use crate::{credentials::Agent, workspace::Worker};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
-use smelter_protocol::{AgentMessage, ServerMessage};
-use std::{io, path::Path, time::Duration};
+use smelter_protocol::{AgentMessage, Assignment, ServerMessage};
+use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, oneshot},
@@ -16,7 +16,7 @@ use tokio_tungstenite::{
 
 const LEASE: Duration = Duration::from_secs(15);
 
-pub async fn connect(agent: &Agent, work: &Path) -> Result<()> {
+pub async fn connect(agent: &Agent, worker: &Worker) -> Result<()> {
     let mut request = agent.endpoint.as_str().into_client_request()?;
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", agent.credentials.token))?;
     auth.set_sensitive(true);
@@ -28,7 +28,7 @@ pub async fn connect(agent: &Agent, work: &Path) -> Result<()> {
     )
     .await??;
     eprintln!("Agent {} connected", agent.credentials.agent_id);
-    serve(ws, work).await
+    serve(ws, worker).await
 }
 
 /// Session owns the attempt; losing the connection immediately drops its tree.
@@ -39,7 +39,7 @@ struct Attempt {
     seq: u64,
     cancel: Option<oneshot::Sender<()>>,
     log: mpsc::Receiver<String>,
-    task: JoinHandle<io::Result<Option<i32>>>,
+    task: JoinHandle<Result<Option<i32>>>,
 }
 
 impl Drop for Attempt {
@@ -49,7 +49,12 @@ impl Drop for Attempt {
 }
 
 impl Attempt {
-    fn start(work: &Path, id: String, argv: Vec<String>) -> Result<Self> {
+    fn start(
+        worker: &Worker,
+        id: String,
+        argv: Vec<String>,
+        job: Option<Box<Assignment>>,
+    ) -> Result<Self> {
         ensure!(
             !id.is_empty()
                 && id
@@ -57,12 +62,26 @@ impl Attempt {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
             "invalid attempt id"
         );
-        let cwd = work.join(&id);
+        let worker = worker.clone();
+        let attempt = id.clone();
         let (cancel, stop) = oneshot::channel();
         let (tx, log) = mpsc::channel(32);
         let task = tokio::spawn(async move {
-            std::fs::create_dir(&cwd)?;
-            executor::execute(&argv, &cwd, tx, stop).await
+            let timeout_secs = job.as_ref().map(|j| j.timeout_secs);
+            let run = worker.run(&attempt, &argv, job.as_deref(), tx);
+            let timed_run = async {
+                if let Some(seconds) = timeout_secs {
+                    timeout(Duration::from_secs(seconds), run)
+                        .await
+                        .context("job timed out")?
+                } else {
+                    run.await
+                }
+            };
+            tokio::select! {
+                _ = stop => Ok(None),
+                result = timed_run => result,
+            }
         });
         Ok(Self {
             id,
@@ -95,7 +114,7 @@ impl Attempt {
             _ if self.cancel.is_none() => (None, Some("cancelled".to_owned())),
             Ok(Some(code)) => (Some(code), None),
             Ok(None) => (None, Some("terminated by signal".to_owned())),
-            Err(error) => (None, Some(format!("command failed: {error}"))),
+            Err(error) => (None, Some(format!("command failed: {error:#}"))),
         };
         Ok(AgentMessage::Finished {
             attempt_id,
@@ -105,7 +124,7 @@ impl Attempt {
     }
 }
 
-async fn serve<S>(mut ws: WebSocketStream<S>, work: &Path) -> Result<()>
+async fn serve<S>(mut ws: WebSocketStream<S>, worker: &Worker) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -114,7 +133,19 @@ where
     let mut lease = LEASE;
     let mut deadline = Instant::now() + lease;
     let mut active: Option<Attempt> = None;
+    let mut announce = true;
     loop {
+        if announce {
+            let hello = AgentMessage::Hello {
+                capabilities: worker.capabilities(),
+            };
+            timeout_at(
+                deadline,
+                ws.send(Message::Text(serde_json::to_string(&hello)?.into())),
+            )
+            .await??;
+            announce = false;
+        }
         let reply = tokio::select! {
             _ = sleep_until(deadline) => bail!("lease expired"),
             _ = beat.tick() => AgentMessage::Heartbeat,
@@ -127,12 +158,12 @@ where
                 };
                 match serde_json::from_str(&text)? {
                     ServerMessage::Heartbeat => deadline = Instant::now() + lease,
-                    ServerMessage::Assign {attempt_id, command, lease_secs, ..} => {
+                    ServerMessage::Assign {attempt_id, command, lease_secs, job, ..} => {
                         ensure!(active.is_none(), "multiple concurrent assignments");
                         ensure!((1..=3600).contains(&lease_secs), "invalid lease duration");
                         lease = Duration::from_secs(lease_secs);
                         deadline = Instant::now() + lease;
-                        active = Some(Attempt::start(work, attempt_id, command)?);
+                        active = Some(Attempt::start(worker, attempt_id, command, job)?);
                     }
                     ServerMessage::Cancel {attempt_id} => {
                         if let Some(job) = active.as_mut().filter(|job| job.id == attempt_id) {
@@ -146,6 +177,7 @@ where
                 let message = message?;
                 if matches!(message, AgentMessage::Finished { .. }) {
                     active = None;
+                    announce = true;
                     lease = LEASE;
                     deadline = Instant::now() + lease;
                 }
@@ -164,12 +196,34 @@ mod tests {
     use std::fs::File;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
+    fn test_worker(work: &std::path::Path) -> Worker {
+        use clap::Parser;
+        let options = crate::Options::parse_from([
+            "agent",
+            "--ca",
+            "dummy",
+            "--data-dir",
+            work.to_str().unwrap(),
+        ]);
+        Worker::new(
+            &options,
+            crate::credentials::Transfers {
+                client: reqwest::Client::new(),
+                server: String::new(),
+                token: String::new(),
+            }
+            .into(),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn attempt_rejects_path_traversal_and_workspace_reuse() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(Attempt::start(dir.path(), "../oops".into(), vec![]).is_err());
-        std::fs::create_dir(dir.path().join("used")).unwrap();
-        let mut job = Attempt::start(dir.path(), "used".into(), fixture("nonzero")).unwrap();
+        let worker = test_worker(dir.path());
+        assert!(Attempt::start(&worker, "../oops".into(), vec![], None).is_err());
+        std::fs::create_dir(worker.work.join("used")).unwrap();
+        let mut job = Attempt::start(&worker, "used".into(), fixture("nonzero"), None).unwrap();
         assert!(matches!(
             job.output().await.unwrap(),
             AgentMessage::Finished {
@@ -192,7 +246,7 @@ mod tests {
 
     async fn assert_stopped(disconnect: bool) {
         let dir = tempfile::tempdir().unwrap();
-        let work = dir.path().to_owned();
+        let work = test_worker(dir.path());
         let (server, client) = tokio::io::duplex(8192);
         let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
@@ -204,6 +258,7 @@ mod tests {
                 attempt_id: "a".into(),
                 command: fixture("parent"),
                 lease_secs: if disconnect { 15 } else { 2 },
+                job: None,
             };
             server
                 .send(Message::Text(
@@ -227,7 +282,7 @@ mod tests {
             let lock = File::options()
                 .read(true)
                 .write(true)
-                .open(dir.path().join("a/child.lock"))
+                .open(dir.path().join("work/a/child.lock"))
                 .unwrap();
             assert!(matches!(
                 lock.try_lock(),

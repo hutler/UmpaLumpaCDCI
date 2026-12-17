@@ -3,15 +3,14 @@ use std::{io, path::Path, process::Stdio};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
-    sync::{mpsc, oneshot},
+    sync::mpsc,
 };
 
-/// A closed cancellation channel also stops the job (e.g. the session was lost).
+/// Cancelling the owning task drops the process tree, even during log transfer.
 pub async fn execute(
     argv: &[String],
     cwd: &Path,
     log: mpsc::Sender<String>,
-    cancel: oneshot::Receiver<()>,
 ) -> io::Result<Option<i32>> {
     let Some((program, args)) = argv.split_first() else {
         return Err(io::Error::other("missing executable"));
@@ -26,11 +25,8 @@ pub async fn execute(
         .kill_on_drop(true);
     // Keep toolchain configuration (e.g. Visual Studio's INCLUDE and LIB).
     for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("SMELTER_")
-        {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.starts_with("SMELTER_") || key.starts_with("LODE_") {
             command.env_remove(name);
         }
     }
@@ -39,19 +35,10 @@ pub async fn execute(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let wait = async move {
-        let result = tokio::select! {
-            _ = cancel => None,
-            result = child.wait() => Some(result?),
-        };
+        let result = child.wait().await?;
         // Even a successful command may leave descendants holding output pipes.
         drop(tree);
-        match result {
-            Some(status) => Ok(status.code()),
-            None => {
-                child.wait().await?;
-                Ok(None)
-            }
-        }
+        Ok(result.code())
     };
     let (code, (), ()) = tokio::try_join!(wait, pipe(stdout, &log), pipe(stderr, &log))?;
     Ok(code)
@@ -146,10 +133,7 @@ pub(crate) mod tests {
     async fn collects_output_and_nonzero_exit() {
         let dir = tempfile::tempdir().unwrap();
         let (log, mut rx) = mpsc::channel(32);
-        let (_cancel, stop) = oneshot::channel();
-        let code = execute(&fixture("nonzero"), dir.path(), log, stop)
-            .await
-            .unwrap();
+        let code = execute(&fixture("nonzero"), dir.path(), log).await.unwrap();
         assert_eq!(code, Some(42));
         let mut text = String::new();
         while let Some(part) = rx.recv().await {
@@ -163,11 +147,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_owned();
         let (log, mut rx) = mpsc::channel(32);
-        let (cancel, stop) = oneshot::channel();
         let task =
-            tokio::spawn(
-                async move { execute(&fixture("parent"), &cwd, log, stop).await.unwrap() },
-            );
+            tokio::spawn(async move { execute(&fixture("parent"), &cwd, log).await.unwrap() });
         timeout(Duration::from_secs(10), async {
             let mut text = String::new();
             while !text.contains("child ready") {
@@ -182,8 +163,8 @@ pub(crate) mod tests {
                 file.try_lock(),
                 Err(std::fs::TryLockError::WouldBlock)
             ));
-            cancel.send(()).unwrap();
-            assert_eq!(task.await.unwrap(), None);
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
             while file.try_lock().is_err() {
                 sleep(Duration::from_millis(10)).await;
             }

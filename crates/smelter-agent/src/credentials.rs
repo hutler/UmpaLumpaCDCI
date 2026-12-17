@@ -20,6 +20,13 @@ pub struct Agent {
     pub endpoint: String,
     pub credentials: Registered,
     pub tls: Arc<ClientConfig>,
+    pub transfers: Arc<Transfers>,
+}
+
+pub struct Transfers {
+    pub client: reqwest::Client,
+    pub server: String,
+    pub token: String,
 }
 
 impl Agent {
@@ -39,7 +46,7 @@ impl Agent {
         ensure!(!roots.is_empty(), "empty certificate file");
         #[expect(
             deprecated,
-            reason = "M0 uses ring on both peers for portable Windows builds"
+            reason = "Use ring on both peers for portable Windows builds"
         )]
         let provider = rustls::crypto::ring::default_provider();
         let tls = ClientConfig::builder_with_provider(provider.into())
@@ -47,7 +54,12 @@ impl Agent {
             .with_root_certificates(roots)
             .with_no_client_auth();
 
-        fs::create_dir_all(&options.data_dir)?;
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls.clone())
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(120))
+            .build()?;
         let path = options.data_dir.join("agent.json");
         let identity: Identity = if path.try_exists()? {
             let stored: Identity = serde_json::from_slice(&fs::read(path)?)?;
@@ -63,13 +75,9 @@ impl Agent {
                 .context("first startup requires --token-file")?;
             let token = fs::read_to_string(file)?.trim().to_owned();
             ensure!(!token.is_empty(), "empty registration token");
-            let credentials = reqwest::Client::builder()
-                .use_preconfigured_tls(tls.clone())
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(15))
-                .build()?
+            let credentials = client
                 .post(format!("{server}/api/v1/register"))
+                .timeout(Duration::from_secs(15))
                 .json(&Register { token })
                 .send()
                 .await?
@@ -93,6 +101,11 @@ impl Agent {
             identity
         };
         Ok(Self {
+            transfers: Arc::new(Transfers {
+                client,
+                server: identity.server.clone(),
+                token: identity.credentials.token.clone(),
+            }),
             endpoint: format!(
                 "wss://{}/api/v1/agent",
                 &identity.server["https://".len()..]

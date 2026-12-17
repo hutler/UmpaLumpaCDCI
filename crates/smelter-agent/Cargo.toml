@@ -13,6 +13,10 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+sysinfo = { version = "0.37", default-features = false, features = ["system","disk"] }
+url.workspace = true
+tokio-util.workspace = true
 smelter-protocol.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots", "connect"] }

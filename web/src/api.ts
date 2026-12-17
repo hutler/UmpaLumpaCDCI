@@ -2,11 +2,25 @@ export type Status = 'queued' | 'running' | 'cancelling' | 'succeeded' | 'failed
 
 export interface Run {
   run_id: string;
+  pipeline_id?: string;
+  name?: string;
+  agent_id?: string;
   command: string[];
   status: Status;
   exit_code: number | null;
   reason: string | null;
   created_at: number;
+}
+
+export interface Artifact {
+  path: string;
+  size: number;
+  sha256: string;
+}
+
+export interface Snapshot {
+  config_hash: string;
+  sources: {kind: string, branch: string, revision: string, path: string}[];
 }
 
 export interface LogChunk {
@@ -33,7 +47,7 @@ export function commandText(run: Run) {
 
 export function client(token: string) {
   async function request<T>(path: string, method = 'GET', body?: string): Promise<T> {
-    const response = await fetch('/api/v1/runs' + path, {
+    const response = await fetch('/api/v1/' + path, {
       method,
       body,
       headers: {
@@ -50,10 +64,12 @@ export function client(token: string) {
   }
 
   return {
-    list: () => request<Run[]>(''),
-    status: (id: string) => request<Run>('/' + id),
-    logs: (id: string, offset: number) => request<LogChunk>('/' + id + '/log?offset=' + offset),
-    cancel: (id: string) => request<Run>('/' + id + '/cancel', 'POST'),
-    start: (command: string[]) => request<Run>('', 'POST', JSON.stringify({ command })),
+    list: () => request<Run[]>('runs'),
+    status: (id: string) => request<Run>('runs/' + id),
+    logs: (id: string, offset: number) => request<LogChunk>('runs/' + id + '/log?offset=' + offset),
+    artifacts: (id: string) => request<Artifact[]>('runs/' + id + '/artifacts'),
+    snapshot: async (id: string) => (await request<{plan: Snapshot}>('pipelines/' + id)).plan,
+    cancel: (id: string) => request<Run>('runs/' + id + '/cancel', 'POST'),
+    start: (command: string[]) => request<Run>('runs', 'POST', JSON.stringify({ command })),
   };
 }

@@ -1,3 +1,4 @@
+mod artifacts;
 mod session;
 mod store;
 
@@ -20,7 +21,7 @@ use axum::{
 };
 use axum_server::tls_rustls::RustlsConfig;
 use serde::Deserialize;
-use smelter_protocol::{LogChunk, Register, Registered, Run, StartRun, Token};
+use smelter_protocol::{LogChunk, Pipeline, Plan, Register, Registered, Run, StartRun, Token};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt},
@@ -44,6 +45,7 @@ pub fn init(dir: &Path, host: &str) -> Result<()> {
     builder.recursive(true).create(dir)?;
     let files = [
         ("admin.token", secret()),
+        ("reader.token", secret()),
         ("key.pem", identity.signing_key.serialize_pem()),
         ("cert.pem", identity.cert.pem()),
     ];
@@ -55,18 +57,23 @@ pub fn init(dir: &Path, host: &str) -> Result<()> {
         );
     }
     for (name, text) in files {
-        let mut options = OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options
-            .write(true)
-            .create_new(true)
-            .open(dir.join(name))?
-            .write_all(text.as_bytes())?;
+        write_private(&dir.join(name), &text)?;
     }
+    Ok(())
+}
+
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(text.as_bytes())?;
     Ok(())
 }
 
@@ -75,6 +82,8 @@ type Shared = Arc<App>;
 struct App {
     store: Store,
     admin: String,
+    reader: String,
+    online: tokio::sync::Mutex<std::collections::HashSet<String>>,
     changes: watch::Sender<()>,
 }
 
@@ -91,9 +100,21 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .open(dir.join("server.lock"))?;
     lock.try_lock()
         .context("server data directory already in use")?;
+    // An M0 data directory predates the read-only credential.
+    let reader = dir.join("reader.token");
+    if !reader.try_exists()? {
+        write_private(&reader, &secret())?;
+    }
+    let reader = fs::read_to_string(reader)?;
+    ensure!(
+        reader.trim().len() >= 32 && reader.trim() != token.trim(),
+        "invalid read-only token"
+    );
     let app = Arc::new(App {
         store: Store::open(dir).await?,
         admin: digest(token.trim()),
+        reader: digest(reader.trim()),
+        online: Default::default(),
         changes: watch::channel(()).0,
     });
     let admin = Router::new()
@@ -102,8 +123,12 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .route("/runs/{id}", get(status))
         .route("/runs/{id}/cancel", post(cancel))
         .route("/runs/{id}/log", get(log))
+        .route("/pipelines", get(pipelines).post(submit))
+        .route("/pipelines/{id}", get(details))
+        .route("/pipelines/{id}/retry", post(retry))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_admin));
     let api = admin
+        .merge(artifacts::routes())
         .route("/register", post(register))
         .route("/agent", get(connect));
     let router = Router::new()
@@ -191,10 +216,61 @@ async fn require_admin(
     req: Request,
     next: Next,
 ) -> Result<Response, Error> {
-    if digest(bearer(req.headers())?) != app.admin {
+    let read = req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD;
+    if !(read && can_read(&app, req.headers())) && digest(bearer(req.headers())?) != app.admin {
         return Err(UNAUTHORIZED);
     }
     Ok(next.run(req).await)
+}
+
+fn can_read(app: &App, headers: &HeaderMap) -> bool {
+    bearer(headers).is_ok_and(|token| {
+        let token = digest(token);
+        token == app.reader || token == app.admin
+    })
+}
+
+async fn pipelines(State(app): State<Shared>) -> Result<Json<Vec<Pipeline>>, Error> {
+    Ok(Json(app.store.pipelines().await?))
+}
+
+async fn details(State(app): State<Shared>, Id(id): Id<String>) -> Result<Json<Pipeline>, Error> {
+    Ok(Json(app.store.pipeline(&id).await?.ok_or(MISSING)?))
+}
+
+async fn submit(
+    State(app): State<Shared>,
+    Json(plan): Json<Plan>,
+) -> Result<Json<Pipeline>, Error> {
+    crate::config::validate(&plan)
+        .map_err(|_| Error(StatusCode::BAD_REQUEST, "invalid pipeline snapshot"))?;
+    let pipeline = app.store.submit(plan).await?;
+    app.changes.send_replace(());
+    Ok(Json(pipeline))
+}
+
+#[derive(Deserialize)]
+struct RetryOptions {
+    #[serde(default)]
+    confirm_publish: bool,
+}
+
+async fn retry(
+    State(app): State<Shared>,
+    Id(id): Id<String>,
+    Query(opts): Query<RetryOptions>,
+) -> Result<Json<Pipeline>, Error> {
+    let saved = app.store.pipeline(&id).await?.ok_or(MISSING)?;
+    if !saved.status.is_terminal() {
+        return Err(Error(StatusCode::CONFLICT, "pipeline is still active"));
+    }
+    if !opts.confirm_publish && saved.plan.jobs.values().any(|job| job.publish) {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            "verify external publication status before retrying with --confirm-publish",
+        ));
+    }
+    submit(State(app), Json(saved.plan)).await
 }
 
 async fn issue(State(app): State<Shared>) -> Result<Json<Token>, Error> {

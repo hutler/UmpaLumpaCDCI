@@ -9,7 +9,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use super::{App, Shared};
+use super::{App, Shared, artifacts};
 
 const LEASE: Duration = Duration::from_secs(15);
 
@@ -19,6 +19,7 @@ struct Attempt {
     next: u64,
     log: Option<File>,
     cancelling: bool,
+    deadline: Option<Instant>,
 }
 
 impl Attempt {
@@ -36,16 +37,23 @@ impl Attempt {
 }
 
 pub(super) async fn handle(mut socket: WebSocket, app: Shared, agent: String) {
+    if !app.online.lock().await.insert(agent.clone()) {
+        return;
+    }
     let mut active = None;
     if let Err(error) = session(&mut socket, &app, &agent, &mut active).await {
         eprintln!("agent {agent} disconnected: {error:#}");
     }
-    if let Some(attempt) = active {
-        if let Err(error) = app.store.lost(&attempt.id).await {
-            eprintln!("cannot mark attempt {} lost: {error:#}", attempt.id);
-        }
-        app.changes.send_replace(());
+    if let Some(attempt) = active
+        && let Err(error) = app.store.lost(&attempt.id).await
+    {
+        eprintln!("cannot mark attempt {} lost: {error:#}", attempt.id);
     }
+    if let Err(error) = app.store.report(&agent, None).await {
+        eprintln!("cannot clear capabilities for agent {agent}: {error:#}");
+    }
+    app.online.lock().await.remove(&agent);
+    app.changes.send_replace(());
 }
 
 async fn send(socket: &mut WebSocket, message: ServerMessage) -> Result<()> {
@@ -84,6 +92,7 @@ async fn session(
                     )
                     .await?;
                     job.cancelling = true;
+                    job.deadline = Some(Instant::now() + LEASE);
                 }
             } else if let Some(run) = app.store.assign(agent).await? {
                 let attempt_id = run.attempt_id.context("missing attempt id")?;
@@ -94,7 +103,12 @@ async fn session(
                     log: None,
                     next: 0,
                     cancelling: false,
+                    deadline: None,
                 });
+                let assignment = app.store.assignment(&run.run_id).await?;
+                job.deadline = assignment
+                    .as_ref()
+                    .map(|plan| Instant::now() + Duration::from_secs(plan.timeout_secs));
                 job.log = Some(File::create_new(app.store.log_path(&run.run_id)).await?);
                 send(
                     socket,
@@ -104,13 +118,25 @@ async fn session(
                         attempt_id,
                         command: run.command,
                         lease_secs: LEASE.as_secs(),
+                        job: assignment,
                     },
                 )
                 .await?;
+                // Other agents may have deferred work to this now-busy slot.
+                app.changes.send_replace(());
             }
         }
+        let job_deadline = active.as_ref().and_then(|job| job.deadline);
         let frame = tokio::select! {
+            biased;
             _ = sleep_until(deadline) => bail!("heartbeat expired"),
+            _ = sleep_until(job_deadline.unwrap_or(deadline)), if job_deadline.is_some() => {
+                let job=active.as_mut().context("missing active job")?;
+                ensure!(!job.cancelling,"agent ignored cancellation");
+                app.store.timeout(&job.id).await?;
+                refresh=true;
+                continue;
+            }
             result = changes.changed() => {
                 result?;
                 refresh = true;
@@ -125,6 +151,10 @@ async fn session(
             Message::Binary(_) => bail!("expected a text frame"),
         };
         match serde_json::from_str(&text)? {
+            AgentMessage::Hello { capabilities } => {
+                app.store.report(agent, Some(&capabilities)).await?;
+                app.changes.send_replace(());
+            }
             AgentMessage::Heartbeat => {
                 deadline = Instant::now() + LEASE;
                 send(socket, ServerMessage::Heartbeat).await?;
@@ -143,12 +173,20 @@ async fn session(
                 exit_code,
                 reason,
             } => {
-                if active.as_ref().is_some_and(|job| job.id == attempt_id) {
-                    app.store
-                        .finish(&attempt_id, exit_code, reason.as_deref())
-                        .await?;
+                if let Some(job) = active.as_ref().filter(|job| job.id == attempt_id) {
+                    let complete = job.cancelling
+                        || exit_code != Some(0)
+                        || reason.is_some()
+                        || artifacts::complete(&app.store, &job.run_id).await?;
+                    let reason = if complete {
+                        reason.as_deref()
+                    } else {
+                        Some("incomplete artifacts")
+                    };
+                    app.store.finish(&attempt_id, exit_code, reason).await?;
                     *active = None;
                     refresh = true;
+                    app.changes.send_replace(());
                 }
             }
         }
@@ -169,6 +207,7 @@ mod tests {
             next: 0,
             log: Some(File::create_new(&path).await?),
             cancelling: false,
+            deadline: None,
         };
         job.append(0, "α").await?;
         job.append(0, "duplicate").await?;

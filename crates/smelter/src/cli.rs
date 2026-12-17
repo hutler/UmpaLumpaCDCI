@@ -1,3 +1,5 @@
+mod mcp;
+
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -10,13 +12,13 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use reqwest::{Certificate, Client, RequestBuilder, Url};
 use serde::de::DeserializeOwned;
-use smelter_protocol::{LogChunk, Run, StartRun, Token};
+use smelter_protocol::{LogChunk, Pipeline, Run, StartRun, Token};
 use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(version, about = "Smelter build server and command-line client")]
 struct Cli {
-    /// Server directory, or a client copy containing cert.pem and admin.token
+    /// Server directory, or a client copy containing cert.pem and a suitable token
     #[arg(
         long,
         global = true,
@@ -76,6 +78,42 @@ enum Action {
     },
     /// Cancel a queued or running command
     Cancel { id: Uuid },
+    /// Resolve all sources, freeze the plan, and enqueue its jobs.
+    Pipeline {
+        #[arg(default_value = "smelter.yml")]
+        file: PathBuf,
+        /// Pipeline file stem for a multi-pipeline project.
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_name = "NAME=VALUE")]
+        param: Vec<String>,
+        /// Show the resolved plan without contacting Smelter.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show saved pipelines.
+    Pipelines,
+    /// Show the snapshot and all job attempts for a pipeline.
+    Details { id: Uuid },
+    /// Start a new pipeline with exactly the original snapshot.
+    Retry {
+        id: Uuid,
+        /// Confirm that the state of external publications was checked.
+        #[arg(long)]
+        confirm_publish: bool,
+    },
+    /// List artifacts of a single run, including SHA-256 digests.
+    Artifacts { id: Uuid },
+    /// Download a verified artifact without overwriting an existing file.
+    Download {
+        #[arg(value_name = "RUN_ID")]
+        id: Uuid,
+        path: String,
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Run the read-only MCP server over standard I/O.
+    Mcp,
 }
 
 pub async fn execute() -> Result<()> {
@@ -91,9 +129,38 @@ pub async fn execute() -> Result<()> {
             return Ok(());
         }
         Action::Serve { listen } => return crate::server::serve(&args.data_dir, *listen).await,
+        Action::Mcp => return mcp::serve(&args.data_dir, args.server).await,
+        Action::Pipeline {
+            file,
+            name,
+            param,
+            dry_run,
+        } => {
+            let plan = crate::config::load(file, name.as_deref(), param)?;
+            if *dry_run {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+                return Ok(());
+            }
+            let api = Api::new(&args.data_dir, args.server)?;
+            let pipeline: Pipeline = response(api.post("pipelines").json(&plan)).await?;
+            return display_pipeline(&pipeline, args.json);
+        }
         _ => {}
     }
-    let api = Api::new(&args.data_dir, args.server)?;
+    let api = match &args.action {
+        Action::List
+        | Action::Status { .. }
+        | Action::Logs { .. }
+        | Action::Details { .. }
+        | Action::Pipelines
+        | Action::Artifacts { .. }
+        | Action::Download { .. }
+            if args.data_dir.join("reader.token").try_exists()? =>
+        {
+            Api::with_token(&args.data_dir, args.server, "reader.token")?
+        }
+        _ => Api::new(&args.data_dir, args.server)?,
+    };
     let run: Run = match args.action {
         Action::Token { out } => {
             let token: Token = response(api.post("tokens")).await?;
@@ -124,12 +191,78 @@ pub async fn execute() -> Result<()> {
             }
             return Ok(());
         }
-        Action::Init { .. } | Action::Serve { .. } => unreachable!(),
+        Action::Details { id } => {
+            let pipeline: Pipeline = response(api.get(&format!("pipelines/{id}"))).await?;
+            if args.json {
+                return display_pipeline(&pipeline, true);
+            }
+            println!("{}", serde_json::to_string_pretty(&pipeline.plan)?);
+            return display_pipeline(&pipeline, false);
+        }
+        Action::Retry {
+            id,
+            confirm_publish,
+        } => {
+            let pipeline: Pipeline = response(
+                api.post(&format!("pipelines/{id}/retry"))
+                    .query(&[("confirm_publish", confirm_publish)]),
+            )
+            .await?;
+            return display_pipeline(&pipeline, args.json);
+        }
+        Action::Pipelines => {
+            let pipelines: Vec<Pipeline> = response(api.get("pipelines")).await?;
+            if args.json {
+                println!("{}", serde_json::to_string(&pipelines)?);
+            } else {
+                for pipeline in pipelines {
+                    display_pipeline(&pipeline, false)?;
+                }
+            }
+            return Ok(());
+        }
+        Action::Artifacts { id } => {
+            let artifacts: serde_json::Value =
+                response(api.get(&format!("runs/{id}/artifacts"))).await?;
+            println!("{}", serde_json::to_string_pretty(&artifacts)?);
+            return Ok(());
+        }
+        Action::Download { id, path, out } => {
+            let (sha256, size) = api.download(id, &path, &out).await?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"run_id":id.to_string(),"path":path,"out":out,"sha256":sha256,"size":size})
+                );
+            } else {
+                println!("{}  {} bytes  {}", sha256, size, out.display());
+            }
+            return Ok(());
+        }
+        Action::Init { .. } | Action::Serve { .. } | Action::Pipeline { .. } | Action::Mcp => {
+            unreachable!()
+        }
     };
     if args.json {
         println!("{}", serde_json::to_string(&run)?);
     } else {
         display_run(&run);
+    }
+    Ok(())
+}
+
+fn display_pipeline(pipeline: &Pipeline, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(pipeline)?);
+    } else {
+        println!(
+            "{}  {:?}  {}",
+            pipeline.pipeline_id, pipeline.status, pipeline.plan.config_hash
+        );
+        for run in &pipeline.runs {
+            print!("  {}  ", run.name.as_deref().unwrap_or("-"));
+            display_run(run);
+        }
     }
     Ok(())
 }
@@ -169,6 +302,10 @@ struct Api {
 
 impl Api {
     fn new(dir: &Path, server: Url) -> Result<Self> {
+        Self::with_token(dir, server, "admin.token")
+    }
+
+    fn with_token(dir: &Path, server: Url, token_file: &str) -> Result<Self> {
         ensure!(
             server.scheme() == "https"
                 && server.path() == "/"
@@ -180,8 +317,8 @@ impl Api {
         );
         let cert = fs::read(dir.join("cert.pem"))
             .context("Cannot read cert.pem. Check --data-dir or run init.")?;
-        let bearer =
-            fs::read_to_string(dir.join("admin.token")).context("Cannot read admin.token")?;
+        let bearer = fs::read_to_string(dir.join(token_file))
+            .with_context(|| format!("Cannot read {token_file}"))?;
         let client = Client::builder()
             .https_only(true)
             .tls_built_in_root_certs(false)
@@ -210,6 +347,47 @@ impl Api {
 
     async fn status(&self, id: Uuid) -> Result<Run> {
         response(self.get(&format!("runs/{id}"))).await
+    }
+
+    async fn download(&self, id: Uuid, path: &str, out: &Path) -> Result<(String, u64)> {
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
+
+        ensure!(!out.try_exists()?, "destination already exists");
+        let out = std::path::absolute(out)?;
+        let parent = out.parent().context("missing output directory")?;
+        let mut response = self
+            .get(&format!("runs/{id}/artifact"))
+            .query(&[("path", path)])
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await?
+            .error_for_status()?;
+        let hash = response
+            .headers()
+            .get("x-smelter-sha256")
+            .context("missing artifact digest")?
+            .to_str()?
+            .to_owned();
+        let size = response.content_length().context("missing artifact size")?;
+        let (file, stage) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        let mut digest = Sha256::new();
+        let mut count = 0u64;
+        while let Some(chunk) = response.chunk().await? {
+            digest.update(&chunk);
+            count += chunk.len() as u64;
+            file.write_all(&chunk).await?;
+        }
+        ensure!(
+            count == size && format!("{:x}", digest.finalize()) == hash,
+            "artifact verification failed"
+        );
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        stage.persist_noclobber(out)?;
+        Ok((hash, size))
     }
 
     async fn logs(&self, id: Uuid, follow: bool, json: bool) -> Result<()> {

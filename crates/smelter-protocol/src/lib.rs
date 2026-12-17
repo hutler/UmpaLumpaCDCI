@@ -1,11 +1,16 @@
 //! Smelter protocol v1. REST endpoints live under /api/v1 and the agent uses
 //! JSON text frames over /api/v1/agent. An attempt belongs to one socket.
-//! A lost connection or lease terminates that attempt as Lost, never requeued.
+//! A lost connection or lease terminates that attempt as Lost. Only pipeline
+//! jobs explicitly marked safe may spawn one additional attempt.
 //! The first committed terminal transition wins. A preceding cancel request
 //! turns Finished into Cancelled. Log seq starts at zero per attempt, repeats
 //! are ignored, and gaps fail the session. Stale IDs never update another job.
 
 use serde::{Deserialize, Serialize};
+pub mod git;
+pub mod lode;
+mod pipeline;
+pub use pipeline::*;
 
 #[derive(Serialize, Deserialize)]
 pub struct Token {
@@ -48,6 +53,14 @@ impl Status {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
     pub run_id: String,
     pub job_id: String,
     pub attempt_id: Option<String>,
@@ -71,6 +84,9 @@ pub struct LogChunk {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMessage {
+    Hello {
+        capabilities: Capabilities,
+    },
     Heartbeat,
     Log {
         attempt_id: String,
@@ -94,6 +110,8 @@ pub enum ServerMessage {
         attempt_id: String,
         command: Vec<String>,
         lease_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<Box<Assignment>>,
     },
     Cancel {
         attempt_id: String,

@@ -14,7 +14,10 @@
 *.tsbuildinfo
 
 # Local Smelter data and credentials
-.smelter/
+.smelter/*
+!.smelter/project.yml
+!.smelter/pipelines/
+!.smelter/templates/
 .smelter-agent/
 *.token
 *.pem
@@ -24,3 +27,6 @@ agent.json
 *.sqlite*
 .env
 .env.*
+
+# Keep published packages out of source commits
+/releases/

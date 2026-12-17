@@ -9,7 +9,7 @@ function command(file, args) {
   if (status !== 0) process.exit(status ?? 1);
 }
 
-function cmake() {
+export function cmake() {
   if (spawnSync('cmake', ['--version']).status === 0) return 'cmake';
   if (process.platform !== 'win32') throw Error('CMake not found on PATH');
   const vswhere = join(process.env['ProgramFiles(x86)'], 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
@@ -22,7 +22,7 @@ function cmake() {
 }
 
 const [mode, timeout = '120000'] = process.argv.slice(2);
-switch (mode) {
+if (import.meta.main) switch (mode) {
   case 'build': {
     const tool = cmake();
     command(tool, ['-S', import.meta.dirname, '-B', 'build']);
