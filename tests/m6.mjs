@@ -62,7 +62,7 @@ function assign(run_id,sha256) {
 
 let depot;
 try {
-  assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.0');
+  assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.1');
   const begin=performance.now();
   const repo=join(dir,'git');
   mkdirSync(repo);
