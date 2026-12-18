@@ -50,6 +50,11 @@ node tests/load.mjs --bin-dir target/release
 нельзя. Результат повторного запуска для Linux приводится отдельно
 в [описании выпуска](https://github.com/hutler/UmpaLumpaCDCI/releases/tag/v1.0.0).
 
+В одном из прогонов 1.0.0 на Windows Server 2025 задержка семи строк
+из тысячи превысила 250 мс. [Разбор задержек журнала](log-latency.md)
+содержит повторные замеры, проверку блокировки записи SQLite и сравнение
+двух способов чтения.
+
 ## Исходные замеры до потоковой выдачи истории
 
 Один прогон предварительной сборки Smelter 1.0.0 в режиме release на каждом стенде. Первый запуск
@@ -144,13 +149,15 @@ GitHub Actions](https://github.com/hutler/UmpaLumpaCDCI/actions/runs/50400096112
 
 ```sh
 node tests/e2e.mjs --bin-dir target/release
+node tests/log-contention.mjs --bin-dir target/release
 node tests/recovery.mjs --bin-dir target/release
 node tests/scheduler.mjs --bin-dir target/release
 node tests/install.mjs --bin-dir target/release
 node tests/operations.mjs --bin-dir target/release
 ```
 
-Первые три проверки охватывают отмену дерева процессов, потерю связи, очередь,
+Первые четыре проверки охватывают отмену дерева процессов, чтение при
+заблокированной записи, потерю связи, очередь,
 безопасные повторы и запрет автоматического повтора публикации. Проверка
 [установки](install.md) воспроизводит смену подписанной версии, отказ при
 повреждении пакета, блокировку обновления во время работы и откат.

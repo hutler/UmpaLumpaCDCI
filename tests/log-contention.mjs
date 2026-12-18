@@ -106,6 +106,25 @@ try {
   writeFileSync(done,'ok');
   await until(async()=>(await api(run)).status==='succeeded');
   assert.equal((await api(log)).text,readFileSync(file,'utf8'));
+
+  // An old cursor falls back to the file. The 256 KiB response boundary
+  // splits a UTF-8 character just before the buffered end of this run.
+  const prefix=256*1024-1;
+  const large=await api('runs',[process.execPath,'-e',
+    "process.stdout.write('a'.repeat(262143)+'βz')"]);
+  const largeRun='runs/'+large.run_id;
+  await until(async()=>(await api(largeRun)).status==='succeeded');
+  const part=await api(largeRun+'/log');
+  assert.equal(part.next,prefix);
+  assert.equal(part.eof,false);
+  assert.equal(part.text,'a'.repeat(prefix));
+  const from=offset=>api(largeRun+'/log?offset='+offset);
+  assert.deepEqual(await from(part.next),{text:'βz',next:prefix+3,eof:true});
+  await assert.rejects(from(prefix+1),/HTTP 400/);
+  assert.deepEqual(await from(prefix+2),{text:'z',next:prefix+3,eof:true});
+  assert.deepEqual(await from(prefix+3),{text:'',next:prefix+3,eof:true});
+  await assert.rejects(from(prefix+4),/HTTP 400/);
+  await assert.rejects(api('runs/00000000-0000-4000-8000-000000000000/log'),/HTTP 404/);
 } finally {
   release();
   db?.close();
