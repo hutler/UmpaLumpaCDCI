@@ -26,17 +26,19 @@ async function freePort() {
   return port;
 }
 
-export async function setup() {
+export async function setup(provision) {
   const { values } = parseArgs({ options: {
     'bin-dir': { type: 'string' }, vcs: { type: 'string', default: 'git' },
   } });
   const dirBin = resolve(values['bin-dir'] ?? join(import.meta.dirname, '..', 'target', 'debug'));
-  const bin = name => join(dirBin, name + (process.platform === 'win32' ? '.exe' : ''));
+  const file = name => name + (process.platform === 'win32' ? '.exe' : '');
   const listen = '127.0.0.1:' + await freePort();
   const serverUrl = 'https://' + listen;
   const dir = mkdtempSync(join(tmpdir(), 'smelter test '));
-  const serverDir = join(dir, 'server');
-  const agentDir = join(dir, 'agent');
+  let installation;
+  const bin = name => installation?.programs[name] ?? join(dirBin, file(name));
+  let serverDir = join(dir, 'server');
+  let agentDir = join(dir, 'agent');
   const children = new Set();
 
   function cli(...args) {
@@ -47,8 +49,8 @@ export async function setup() {
     return output.trim() ? JSON.parse(output) : null;
   }
 
-  function start(name, args) {
-    const child = spawn(bin(name), args, { cwd: dir, stdio: 'inherit', windowsHide: true });
+  function start(name, args, executable = bin(name)) {
+    const child = spawn(executable, args, { cwd: dir, stdio: 'inherit', windowsHide: true });
     children.add(child);
     child.once('exit', () => children.delete(child));
     return child;
@@ -65,7 +67,8 @@ export async function setup() {
   }
 
   function startAgent(label, extra = []) {
-    const data = label ? join(dir, 'agent-' + label) : agentDir;
+    const instance = installation?.agents[label || 'trusted'];
+    const data = instance?.data ?? (label ? join(dir, 'agent-' + label) : agentDir);
     const args = ['--server', serverUrl, '--data-dir', data, '--ca', join(serverDir, 'cert.pem'), ...extra];
     if (label) args.push('--label', label);
     if (!existsSync(join(data, 'agent.json'))) {
@@ -73,7 +76,7 @@ export async function setup() {
       cli('token', '--out', file);
       args.push('--token-file', file);
     }
-    return start('smelter-agent', args);
+    return start('smelter-agent', args, instance?.path);
   }
 
   async function stop(child) {
@@ -93,8 +96,14 @@ export async function setup() {
   }
 
   try {
+    if (provision) {
+      installation = provision({dir, dirBin, file});
+      serverDir = installation.serverDir;
+      agentDir = installation.agents.trusted.data;
+    }
     cli('init');
-    return { dir, serverDir, agentDir, serverUrl, bin, cli, startServer, startAgent, stop, cleanup, vcs: values.vcs };
+    return { dir, serverDir, agentDir, serverUrl, bin, cli, startServer, startAgent, stop, cleanup,
+      installMs: installation?.installMs, vcs: values.vcs };
   } catch (error) {
     await cleanup();
     throw error;

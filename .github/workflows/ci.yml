@@ -37,6 +37,10 @@ jobs:
       - run: node tests/artifacts.mjs
       - run: node tests/m3.mjs
       - run: node tests/install.mjs
+      - name: Verify offline backup, recovery, token rotation and failed writes
+        run: node tests/operations.mjs
+        env:
+          CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
       - name: Test QA delivery and offline SteamPipe publisher
         run: node tests/m5.mjs
         env:
@@ -75,3 +79,7 @@ jobs:
           docker pull alpine:3.22
           echo "SMELTER_TEST_IMAGE=$(docker image inspect -f '{{.Id}}' alpine:3.22)" >> "$GITHUB_ENV"
       - run: node tests/m2.mjs
+      - name: Verify installed Smelter from change review through QA and replay
+        run: node tests/m6.mjs
+        env:
+          CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}

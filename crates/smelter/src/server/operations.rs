@@ -1,0 +1,498 @@
+//! Offline maintenance: hold the server lock, work on a private sibling
+//! directory, expose it by rename only after checking both SQLite and files.
+use super::{ROLE_TOKENS, Store, lock_data, secret};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::{NamedTempFile, TempDir};
+
+const ROTATING: &str = ".rotation-pending";
+
+pub(super) fn rotation_complete(data: &Path) -> Result<()> {
+    ensure!(
+        !data.join(ROTATING).try_exists()?,
+        "interrupted token rotation: repeat rotate-tokens --confirm before serving"
+    );
+    Ok(())
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+struct Entry {
+    sha256: String,
+    size: u64,
+}
+
+type Inventory = BTreeMap<String, Entry>;
+
+fn regular(path: &Path) -> Result<fs::Metadata> {
+    let meta = path.symlink_metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "reparse point in data directory"
+        );
+    }
+    ensure!(
+        meta.is_file() || meta.is_dir(),
+        "link or special file in data directory"
+    );
+    Ok(meta)
+}
+
+fn stage(source: &Path, dest: &Path) -> Result<TempDir> {
+    ensure!(regular(source)?.is_dir(), "expected a directory");
+    ensure!(
+        matches!(dest.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound),
+        "destination must be new"
+    );
+    let absolute = std::path::absolute(dest)?;
+    let parent = absolute
+        .parent()
+        .context("missing parent")?
+        .canonicalize()?;
+    ensure!(
+        !parent.starts_with(source.canonicalize()?),
+        "destination inside source"
+    );
+    let tmp = tempfile::tempdir_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(tmp)
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn activate(tmp: TempDir, path: &Path) -> Result<()> {
+    sync_dir(tmp.path())?;
+    ensure!(!path.try_exists()?, "destination exists");
+    fs::rename(tmp.path(), path)?;
+    sync_dir(
+        std::path::absolute(path)?
+            .parent()
+            .context("missing parent")?,
+    )
+}
+
+// Walk actual paths on disk, never paths provided by an untrusted manifest.
+// Recompute the digest from the copy before exposing it as a valid backup.
+fn walk(root: &Path, destination: Option<&Path>, budget: u64, backup: bool) -> Result<Inventory> {
+    let mut remaining = budget;
+    let mut entries = Inventory::new();
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
+        ensure!(
+            dir.components().count() <= 128,
+            "too many nested directories"
+        );
+        for item in fs::read_dir(root.join(&dir))? {
+            let item = item?;
+            let relative = dir.join(item.file_name());
+            let name = relative
+                .to_str()
+                .context("non-UTF8 backup path")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            ensure!(!name.contains('\\'), "unsupported path");
+            if backup && matches!(name.as_str(), "server.lock" | "smelter.db-shm") {
+                continue;
+            }
+            let meta = regular(&item.path())?;
+            if meta.is_dir() {
+                if let Some(target) = destination {
+                    fs::create_dir(target.join(&relative))?;
+                }
+                dirs.push(relative);
+                continue;
+            }
+            remaining = remaining
+                .checked_sub(meta.len())
+                .context("backup size limit exceeded")?;
+            let mut reader = File::open(item.path())?;
+            if let Some(target) = destination {
+                let mut options = File::options();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut writer = options
+                    .create_new(true)
+                    .write(true)
+                    .open(target.join(&relative))?;
+                ensure!(
+                    io::copy(&mut reader, &mut writer)? == meta.len(),
+                    "incomplete copy"
+                );
+                writer.sync_all()?;
+            } else {
+                let mut hash = Sha256::new();
+                let size = io::copy(&mut reader, &mut hash)?;
+                ensure!(size == meta.len(), "incomplete read");
+                entries.insert(
+                    name,
+                    Entry {
+                        sha256: hex::encode(hash.finalize()),
+                        size,
+                    },
+                );
+            }
+        }
+        if let Some(target) = destination {
+            sync_dir(&target.join(&dir))?;
+        }
+    }
+    Ok(entries)
+}
+
+fn manifest(files: &Inventory) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(1, files))?)
+}
+
+async fn database(data: &Path) -> Result<SqliteConnection> {
+    let path = data.join("smelter.db");
+    ensure!(regular(&path)?.is_file(), "missing database");
+    let mut db =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path)).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut db)
+        .await?;
+    ensure!(
+        (1..=9).contains(&version),
+        "unsupported server schema {version}"
+    );
+    ensure!(
+        sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+            .fetch_one(&mut db)
+            .await?
+            == "ok",
+        "SQLite integrity check failed"
+    );
+    ensure!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_optional(&mut db)
+            .await?
+            .is_none(),
+        "SQLite foreign key check failed"
+    );
+    Ok(db)
+}
+
+async fn validate(data: &Path, files: &Inventory) -> Result<()> {
+    for name in ["admin.token", "key.pem", "cert.pem", "smelter.db"] {
+        ensure!(files.contains_key(name), "incomplete server data: {name}");
+    }
+    let mut db = database(data).await?;
+    let logs: Vec<String> =
+        sqlx::query_scalar("SELECT run_id FROM runs WHERE status IN ('succeeded','failed')")
+            .fetch_all(&mut db)
+            .await?;
+    for id in logs {
+        ensure!(
+            files.contains_key(&format!("logs/{id}.log")),
+            "missing completed log for {id}"
+        );
+    }
+    if sqlx::query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'")
+        .fetch_optional(&mut db)
+        .await?
+        .is_some()
+    {
+        let blobs: Vec<(String, i64)> =
+            sqlx::query_as("SELECT DISTINCT sha256,size FROM artifacts")
+                .fetch_all(&mut db)
+                .await?;
+        for (sha, size) in blobs {
+            ensure!(
+                files
+                    .get(&format!("artifacts/{sha}"))
+                    .is_some_and(|e| e.sha256 == sha && size >= 0 && e.size == size as u64),
+                "artifact missing or damaged: {sha}"
+            );
+        }
+    }
+    db.close().await?;
+    Ok(())
+}
+
+pub(crate) async fn backup(data: &Path, out: &Path, limit: Option<u64>) -> Result<Value> {
+    let _lock = lock_data(data)?;
+    rotation_complete(data)?;
+    let tmp = stage(data, out)?;
+    let copy = tmp.path().join("data");
+    fs::create_dir(&copy)?;
+    // Include the cold WAL. Checkpoint only the isolated copy. The source may
+    // have been stopped by a crash and must not be changed by this command.
+    let budget = limit.unwrap_or(u64::MAX);
+    walk(data, Some(&copy), budget, true)?;
+    let mut db = database(&copy).await?;
+    let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(&mut db)
+        .await?;
+    ensure!(busy == 0, "SQLite checkpoint busy");
+    db.close().await?;
+    File::options()
+        .write(true)
+        .open(copy.join("smelter.db"))?
+        .sync_all()?;
+    let files = walk(&copy, None, budget, false)?;
+    validate(&copy, &files).await?;
+    let body = manifest(&files)?;
+    let sha256 = hex::encode(Sha256::digest(&body));
+    let bytes = files.values().map(|f| f.size).sum::<u64>();
+    ensure!(
+        body.len() as u64 <= budget - bytes,
+        "backup size limit exceeded"
+    );
+    let mut file = File::create_new(tmp.path().join("manifest.json"))?;
+    file.write_all(&body)?;
+    file.sync_all()?;
+    drop(file);
+    sync_dir(&copy)?;
+    activate(tmp, out)?;
+    Ok(json!({"sha256":sha256,"bytes":bytes,"files":files.len()}))
+}
+
+// Revoke agent identities without deleting history or breaking run FK links.
+// Role files are replaced individually, never truncated in place.
+async fn revoke(data: &Path, restoring: bool) -> Result<Value> {
+    let mut db = database(data).await?;
+    let mut tx = db.begin().await?;
+    let mut stopped = 0;
+    let mut checks = 0;
+    let mut events = 0;
+    if restoring {
+        stopped = sqlx::query(
+            "UPDATE runs SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'lost' END,
+            reason='restored backup; verify external effects before retry'
+            WHERE status IN ('queued','running','cancelling')",
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if sqlx::query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='check_outbox'")
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+        {
+            checks = sqlx::query(
+                "UPDATE check_outbox SET phase='superseded' WHERE phase IN ('queued','pending')",
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        if sqlx::query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_targets'")
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+        {
+            events = sqlx::query(
+                "UPDATE event_targets SET skipped=1 WHERE pipeline_id IS NULL AND skipped=0",
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+    }
+    let enrollments = sqlx::query("DELETE FROM enrollments")
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let agents =
+        sqlx::query("UPDATE agents SET digest='revoked:' || id WHERE digest NOT LIKE 'revoked:%'")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    let mut staged = vec![];
+    for name in ROLE_TOKENS {
+        let mut token = NamedTempFile::new_in(data)?;
+        token.write_all(secret().as_bytes())?;
+        token.as_file().sync_all()?;
+        staged.push((token, data.join(name)));
+    }
+    // Keep serving blocked across crashes between SQLite commit and the
+    // final rename. Repeating rotate-tokens safely generates a fresh set.
+    let marker = data.join(ROTATING);
+    if !marker.try_exists()? {
+        File::create_new(&marker)?.sync_all()?;
+        sync_dir(data)?;
+    }
+    tx.commit().await?;
+    db.close().await?;
+    for (file, path) in staged {
+        file.persist(path)
+            .context("incomplete rotation: retry before serving")?;
+    }
+    sync_dir(data)?;
+    fs::remove_file(marker)?;
+    sync_dir(data)?;
+    Ok(
+        json!({"roles":ROLE_TOKENS.len(),"agents":agents,"enrollments":enrollments,
+        "stopped":stopped,"checks":checks,"events":events}),
+    )
+}
+
+pub(crate) async fn rotate(data: &Path) -> Result<Value> {
+    let _lock = lock_data(data)?;
+    revoke(data, false).await
+}
+
+pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Value> {
+    let tmp = stage(from, data)?;
+    let input = from.join("data");
+    ensure!(regular(&input)?.is_dir(), "missing backup payload");
+    let path = from.join("manifest.json");
+    ensure!(regular(&path)?.is_file(), "missing backup manifest");
+    let mut hash = Sha256::new();
+    io::copy(&mut File::open(path)?, &mut hash)?;
+    ensure!(
+        hex::encode(hash.finalize()).eq_ignore_ascii_case(sha256),
+        "wrong manifest SHA-256"
+    );
+    walk(&input, Some(tmp.path()), u64::MAX, false)?;
+    let files = walk(tmp.path(), None, u64::MAX, false)?;
+    ensure!(
+        hex::encode(Sha256::digest(manifest(&files)?)).eq_ignore_ascii_case(sha256),
+        "backup files differ from manifest"
+    );
+    validate(tmp.path(), &files).await?;
+    let mut disabled = vec![];
+    for name in ["events.json", "publishers.json", "ai.json", "steam.json"] {
+        let path = tmp.path().join(name);
+        if path.try_exists()? {
+            let target = tmp.path().join(format!("{name}.disabled"));
+            ensure!(
+                !target.try_exists()?,
+                "disabled configuration already exists for {name}"
+            );
+            fs::rename(path, target)?;
+            disabled.push(name);
+        }
+    }
+    let mut report = revoke(tmp.path(), true).await?;
+    // Exercise the real migrations before publishing the directory. All
+    // pending attempts have already been stopped, so this cannot retry work.
+    let store = Store::open(tmp.path()).await?;
+    store.pool.close().await;
+    report["disabled"] = json!(disabled);
+    activate(tmp, data)?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restore_initial_schema_without_migrating_source() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("old");
+        let copy = root.path().join("backup");
+        let restored = root.path().join("new");
+        super::super::init(&data, "localhost")?;
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(data.join("smelter.db"))
+                .create_if_missing(true),
+        )
+        .await?;
+        sqlx::raw_sql(include_str!("001_initial.sql"))
+            .execute(&mut db)
+            .await?;
+        sqlx::query(
+            "INSERT INTO runs (run_id,job_id,command,created_at,status)
+            VALUES('old','job','[]',0,'queued')",
+        )
+        .execute(&mut db)
+        .await?;
+        db.close().await?;
+        let info = backup(&data, &copy, None).await?;
+        restore(&restored, &copy, info["sha256"].as_str().unwrap()).await?;
+        for (dir, version, state) in [(&data, 1, "queued"), (&restored, 9, "cancelled")] {
+            let mut db = database(dir).await?;
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+                    .fetch_one(&mut db)
+                    .await?,
+                version
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, String>("SELECT status FROM runs WHERE run_id='old'")
+                    .fetch_one(&mut db)
+                    .await?,
+                state
+            );
+            db.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupting_rotation_keeps_server_locked_until_retry() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let dir = data.path();
+        super::super::init(dir, "localhost")?;
+        Store::open(dir).await?.pool.close().await;
+        let reader = dir.join("reader.token");
+        fs::remove_file(&reader)?;
+        fs::create_dir(&reader)?;
+        assert!(rotate(dir).await.is_err());
+        assert!(rotation_complete(dir).is_err());
+        fs::remove_dir(reader)?;
+        rotate(dir).await?;
+        rotation_complete(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_quarantines_pending_events_and_ambiguous_checks() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let dir = data.path();
+        super::super::init(dir, "localhost")?;
+        let store = Store::open(dir).await?;
+        sqlx::raw_sql(include_str!("events.sql"))
+            .execute(&store.pool)
+            .await?;
+        sqlx::raw_sql("INSERT INTO event_targets(scope,target) VALUES('test','event');
+            INSERT INTO pipelines(pipeline_id,plan,created_at) VALUES('p','{}',1);
+            INSERT INTO check_outbox(pipeline_id,publisher,fingerprint,api,target,destination,phase,sending)
+            VALUES('p','test','hash','local','{}','test','pending','success');")
+            .execute(&store.pool).await?;
+        store.pool.close().await;
+        let report = revoke(dir, true).await?;
+        assert_eq!(report["checks"], 1);
+        assert_eq!(report["events"], 1);
+        let mut db = database(dir).await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT skipped FROM event_targets")
+                .fetch_one(&mut db)
+                .await?
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT phase FROM check_outbox")
+                .fetch_one(&mut db)
+                .await?,
+            "superseded"
+        );
+        db.close().await?;
+        Ok(())
+    }
+}

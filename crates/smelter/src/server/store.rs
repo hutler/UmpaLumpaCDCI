@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use futures_util::{TryStreamExt, stream};
 use sha2::{Digest, Sha256};
 use smelter_protocol::{Registered, Run, Token};
 mod pipelines;
@@ -15,6 +16,7 @@ use uuid::Uuid;
 
 pub(super) struct Store {
     pub(super) pool: SqlitePool,
+    readers: SqlitePool,
     pub(super) logs: PathBuf,
     // Protect the gap between persisting a blob and recording its first SQL reference.
     pub(super) retention: tokio::sync::RwLock<()>,
@@ -132,6 +134,14 @@ impl Store {
         tokio::fs::create_dir_all(&logs).await?;
         Ok(Self {
             pool,
+            readers: SqlitePoolOptions::new()
+                .max_connections(2)
+                .acquire_timeout(std::time::Duration::from_secs(3))
+                .connect_lazy_with(
+                    SqliteConnectOptions::new()
+                        .filename(dir.join("smelter.db"))
+                        .read_only(true),
+                ),
             logs,
             retention: Default::default(),
         })
@@ -193,9 +203,56 @@ impl Store {
             .fetch_one(&self.pool).await?)
     }
 
+    // Send an unbounded JSON export in chunks from a single WAL snapshot.
+    // Backpressure must never hold the scheduler's only writer. A wall clock
+    // timeout releases the reader even if the client stops reading entirely.
+    pub(super) async fn export(&self, before: Option<String>) -> Result<axum::body::Body> {
+        let mut reader = self.readers.acquire().await?;
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(2);
+        tokio::spawn(async move {
+            let write = async {
+                let mut rows = sqlx::query(
+                    "SELECT * FROM runs WHERE rowid < CASE WHEN ? IS NULL THEN 9223372036854775807
+                     ELSE (SELECT rowid FROM runs WHERE run_id=?) END ORDER BY rowid DESC",
+                )
+                .bind(&before)
+                .bind(&before)
+                .fetch(&mut *reader);
+                let mut chunk = vec![b'['];
+                let mut first = true;
+                while let Some(row) = rows.try_next().await? {
+                    if !first {
+                        chunk.push(b',');
+                    }
+                    first = false;
+                    serde_json::to_writer(&mut chunk, &run(row)?)?;
+                    if chunk.len() >= 65536
+                        && sender.send(Ok(std::mem::take(&mut chunk))).await.is_err()
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+                chunk.push(b']');
+                let _ = sender.send(Ok(chunk)).await;
+                Ok(())
+            };
+            let result = tokio::time::timeout(std::time::Duration::from_secs(60), write).await;
+            drop(reader);
+            if !matches!(result, Ok(Ok(()))) {
+                let _ = sender
+                    .send(Err(std::io::Error::other("history export interrupted")))
+                    .await;
+            }
+        });
+        Ok(axum::body::Body::from_stream(stream::unfold(
+            receiver,
+            |mut rx| async move { rx.recv().await.map(|item| (item, rx)) },
+        )))
+    }
+
     pub(super) async fn list(
         &self,
-        limit: Option<u32>,
+        limit: u32,
         before: Option<String>,
         include_active: bool,
     ) -> Result<Vec<Run>> {
@@ -219,7 +276,7 @@ impl Store {
         };
         sqlx::query(rows)
             .bind(cursor)
-            .bind(limit.map_or(-1, i64::from))
+            .bind(i64::from(limit))
             .fetch_all(&self.pool)
             .await?
             .into_iter()

@@ -67,6 +67,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Make a verified offline backup of a stopped server.
+    Backup {
+        #[arg(long)]
+        out: PathBuf,
+        /// Abort if the copied files exceed this budget.
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
+    /// Restore into a new data directory, revoke credentials and stop pending work.
+    Restore {
+        #[arg(long)]
+        from: PathBuf,
+        /// Trusted manifest digest reported by backup.
+        #[arg(long)]
+        sha256: String,
+    },
+    /// Replace all server role tokens and revoke agent and enrollment tokens offline.
+    RotateTokens {
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Dedicated SteamPipe publisher. Requires --role publisher or admin.
     Steam {
         #[command(subcommand)]
@@ -240,8 +261,31 @@ impl Cli {
 }
 
 pub async fn execute() -> Result<()> {
+    use crate::server::operations;
     let args = Cli::parse();
     match &args.action {
+        Action::Backup { out, max_bytes } => {
+            println!(
+                "{}",
+                operations::backup(&args.data_dir, out, *max_bytes).await?
+            );
+            return Ok(());
+        }
+        Action::Restore { from, sha256 } => {
+            println!(
+                "{}",
+                operations::restore(&args.data_dir, from, sha256).await?
+            );
+            return Ok(());
+        }
+        Action::RotateTokens { confirm } => {
+            ensure!(
+                *confirm,
+                "rotate-tokens revokes all access and requires --confirm"
+            );
+            println!("{}", operations::rotate(&args.data_dir).await?);
+            return Ok(());
+        }
         Action::Init { host } => {
             crate::server::init(&args.data_dir, host)?;
             if args.json {
@@ -395,6 +439,9 @@ pub async fn execute() -> Result<()> {
             return Ok(());
         }
         Action::Init { .. }
+        | Action::Backup { .. }
+        | Action::Restore { .. }
+        | Action::RotateTokens { .. }
         | Action::Serve { .. }
         | Action::Pipeline { .. }
         | Action::LodeInspect { .. } => {

@@ -184,6 +184,12 @@ async fn session(
                 reason,
             } => {
                 if let Some(job) = active.as_ref().filter(|job| job.id == attempt_id) {
+                    // A delayed write failure (e.g. ENOSPC) must not commit a successful run.
+                    job.log
+                        .as_ref()
+                        .context("missing log file")?
+                        .sync_data()
+                        .await?;
                     let mut reason = reason.as_deref();
                     if !job.cancelling {
                         let gate = artifacts::assess(
@@ -207,6 +213,29 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn full_disk_never_advances_log_sequence() -> Result<()> {
+        let mut job = Attempt {
+            id: "attempt".into(),
+            run_id: "run".into(),
+            next: 0,
+            log: Some(File::options().write(true).open("/dev/full").await?),
+            cancelling: false,
+            deadline: None,
+        };
+        let error = job
+            .append(0, "not durable")
+            .await
+            .expect_err("expected ENOSPC");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        assert_eq!(job.next, 0);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn duplicate_log_chunks_are_ignored_and_gaps_are_errors() -> Result<()> {

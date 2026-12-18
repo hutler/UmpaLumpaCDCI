@@ -179,7 +179,11 @@ async function gone(pid) {
 try {
   assert.ok(['win32','linux'].includes(process.platform),'Windows or Linux required');
   const disk=statfsSync(dir);
-  assert.ok(disk.bavail*disk.bsize>1e9 && os.freemem()>3e9,'reserve 1 GB disk and 3 GB free RAM');
+  // Linux can reclaim file cache from the preceding compiler run.
+  const memoryKB=process.platform==='linux' &&
+    readFileSync('/proc/meminfo','utf8').match(/^MemAvailable:\s+(\d+) kB/m)?.[1];
+  const available=memoryKB?Number(memoryKB)*1024:os.freemem();
+  assert.ok(disk.bavail*disk.bsize>1e9 && available>3e9,'reserve 1 GB disk and 3 GB available RAM');
   const report={os:os.version(),kernel:os.release(),arch:os.arch(),cpu:os.cpus()[0].model.trim(),
     logical:os.availableParallelism(),ramMB:mb(os.totalmem()),node:process.version,
     smelter:execFileSync(bin('smelter'),['--version'],{encoding:'utf8',windowsHide:true}).trim(),

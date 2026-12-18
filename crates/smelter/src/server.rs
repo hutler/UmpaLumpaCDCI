@@ -5,6 +5,7 @@ mod checks;
 mod diagnostics;
 mod events;
 mod game;
+pub(crate) mod operations;
 mod projects;
 mod session;
 mod store;
@@ -66,6 +67,7 @@ pub fn init(dir: &Path, host: &str) -> Result<()> {
         builder.mode(0o700);
     }
     builder.recursive(true).create(dir)?;
+    let _lock = lock_data(dir)?;
     let files = [
         ("admin.token", secret()),
         ("reader.token", secret()),
@@ -114,11 +116,7 @@ struct App {
     changes: watch::Sender<()>,
 }
 
-pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
-    let token = fs::read_to_string(dir.join("admin.token")).context("run smelter init first")?;
-    ensure!(token.trim().len() >= 32, "invalid administrator token");
-    let tls = RustlsConfig::from_pem_file(dir.join("cert.pem"), dir.join("key.pem")).await?;
-    // A second instance must never mark another server's active runs lost.
+fn lock_data(dir: &Path) -> Result<fs::File> {
     let lock = OpenOptions::new()
         .create(true)
         .read(true)
@@ -127,6 +125,16 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .open(dir.join("server.lock"))?;
     lock.try_lock()
         .context("server data directory already in use")?;
+    Ok(lock)
+}
+
+pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
+    // Take the maintenance lock before reading any potentially rotated credentials.
+    let _lock = lock_data(dir)?;
+    operations::rotation_complete(dir)?;
+    let token = fs::read_to_string(dir.join("admin.token")).context("run smelter init first")?;
+    ensure!(token.trim().len() >= 32, "invalid administrator token");
+    let tls = RustlsConfig::from_pem_file(dir.join("cert.pem"), dir.join("key.pem")).await?;
     // An M0 data directory predates the read-only credential.
     let reader = dir.join("reader.token");
     if !reader.try_exists()? {
@@ -425,16 +433,15 @@ struct History {
     include_active: bool,
 }
 
-async fn list(
-    State(app): State<Shared>,
-    Query(q): Query<History>,
-) -> Result<Json<Vec<Run>>, Error> {
-    if matches!(q.limit, Some(0 | 1001..)) {
+async fn list(State(app): State<Shared>, Query(q): Query<History>) -> Result<Response, Error> {
+    let Some(limit) = q.limit else {
+        let body = app.store.export(q.before).await?;
+        return Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response());
+    };
+    if !(1..=1000).contains(&limit) {
         return Err(Error(StatusCode::BAD_REQUEST, "expected limit 1..1000"));
     }
-    Ok(Json(
-        app.store.list(q.limit, q.before, q.include_active).await?,
-    ))
+    Ok(Json(app.store.list(limit, q.before, q.include_active).await?).into_response())
 }
 
 async fn start(State(app): State<Shared>, Json(input): Json<StartRun>) -> Result<Json<Run>, Error> {
