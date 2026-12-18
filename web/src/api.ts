@@ -161,7 +161,8 @@ export function client(token: string) {
       request<Answer>('runs/' + id + '/ask', 'POST', JSON.stringify({question, yaml})),
     apply: (name: string, preview: Preview) =>
       request<{sha256: string}>('projects/' + encodeURIComponent(name) + '/apply', 'POST', JSON.stringify({preview, confirm: true})),
-    list: () => request<Run[]>('runs'),
+    list: (before?:string) => request<Run[]>('runs?limit=200&' +
+      (before ? 'before='+encodeURIComponent(before) : 'include_active=true')),
     status: (id: string) => request<Run>('runs/' + id),
     logs: (id: string, offset: number) => request<LogChunk>('runs/' + id + '/log?offset=' + offset),
     artifacts: (id: string) => request<Artifact[]>('runs/' + id + '/artifacts'),

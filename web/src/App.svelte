@@ -18,6 +18,24 @@
   let error = $state('');
   let disconnected = $state('');
   let runs = $state<Run[]>([]);
+  let older = $state<Run[]>([]);
+  let more = $state(true);
+  const recent = $derived(runs.slice(0,200));
+  const visible = $derived.by(()=>{
+    if (queue) return runs.filter(r=>active(r.status));
+    const seen = new Set(recent.map(r=>r.run_id));
+    const live = new Map(runs.map(r=>[r.run_id,r]));
+    return [...recent,...older.filter(r=>!seen.has(r.run_id)).map(r=>live.get(r.run_id) ?? r)];
+  });
+  function loadMore() {
+    void act(async ()=>{
+      const last=visible.at(-1);
+      if (!last) return;
+      const batch=await api!.list(last.run_id);
+      older=[...older,...batch];
+      more=batch.length===200;
+    });
+  }
   let selected = $state<Run>();
   let snapshot = $state<Snapshot>();
   let artifacts = $state<Artifact[]>([]);
@@ -114,6 +132,12 @@
       for (const r of list.slice().reverse()) {
         if (!active(r.status) && !runs.some(old => old.run_id === r.run_id && old.status === r.status))
           notify((r.name || 'Run') + ' · ' + r.status, r.run_id);
+      }
+      if (older.length) {
+        const latest = new Map(list.map(r=>[r.run_id,r]));
+        const keep = new Set(older.map(r=>r.run_id));
+        older = [...recent.filter(r=>!list.slice(0,200).some(x=>x.run_id===r.run_id) && !keep.has(r.run_id)), ...older]
+          .map(r=>latest.get(r.run_id) ?? r);
       }
       runs = list;
       if (!id && runs.length) id = runs[0].run_id;
@@ -269,7 +293,7 @@
           <button class="plain" onclick={() => queue=!queue}>{queue ? 'Show all' : 'Queue · '+runs.filter(r=>active(r.status)).length}</button>
         </div>
         <nav>
-          {#each runs.filter(r=>!queue || active(r.status)) as run (run.run_id)}
+          {#each visible as run (run.run_id)}
             <a href={'/runs/' + run.run_id} aria-current={selected?.run_id === run.run_id ? 'page' : undefined}
               onclick={e => {
                 if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
@@ -284,6 +308,9 @@
           {:else}
             <p>{queue ? 'Queue is empty' : 'No runs yet'}</p>
           {/each}
+          {#if !queue && more && recent.length===200}
+            <button disabled={busy} class="plain" onclick={loadMore}>Load earlier runs</button>
+          {/if}
         </nav>
       </aside>
 

@@ -3,6 +3,15 @@ import test from 'node:test';
 import { active, client, commandText, parseCommand } from '../src/api.ts';
 import {createHash} from 'node:crypto';
 
+test('polls a bounded window including active jobs and requests history by cursor',async t=>{
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async url=>{calls.push(url);return Response.json([])});
+  const api=client('reader');
+  await api.list();
+  await api.list('older');
+  assert.deepEqual(calls,['/api/v1/runs?limit=200&include_active=true','/api/v1/runs?limit=200&before=older']);
+});
+
 test('QA downloads bind the selected version, byte count and content hash',async t=>{
   const sha256=createHash('sha256').update('abc').digest('hex');
   const row={id:'old',size:3,sha256};

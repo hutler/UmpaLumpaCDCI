@@ -193,8 +193,33 @@ impl Store {
             .fetch_one(&self.pool).await?)
     }
 
-    pub(super) async fn list(&self) -> Result<Vec<Run>> {
-        sqlx::query("SELECT * FROM runs ORDER BY rowid DESC")
+    pub(super) async fn list(
+        &self,
+        limit: Option<u32>,
+        before: Option<String>,
+        include_active: bool,
+    ) -> Result<Vec<Run>> {
+        // Bound browser polling without hiding older jobs still in the queue.
+        // Seek by rowid so new inserts cannot shift a subsequent page.
+        let rows = if include_active {
+            "SELECT * FROM runs WHERE rowid IN (
+                SELECT rowid FROM (SELECT rowid AS rowid FROM runs WHERE rowid < ? ORDER BY rowid DESC LIMIT ?)
+                UNION SELECT rowid FROM runs WHERE status IN ('queued','running','cancelling')
+            ) ORDER BY rowid DESC"
+        } else {
+            "SELECT * FROM runs WHERE rowid < ? ORDER BY rowid DESC LIMIT ?"
+        };
+        let cursor = match before {
+            Some(id) => sqlx::query_scalar("SELECT rowid FROM runs WHERE run_id=?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(0_i64),
+            None => i64::MAX,
+        };
+        sqlx::query(rows)
+            .bind(cursor)
+            .bind(limit.map_or(-1, i64::from))
             .fetch_all(&self.pool)
             .await?
             .into_iter()

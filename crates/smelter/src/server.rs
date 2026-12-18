@@ -417,8 +417,24 @@ async fn connect(
     Ok(response)
 }
 
-async fn list(State(app): State<Shared>) -> Result<Json<Vec<Run>>, Error> {
-    Ok(Json(app.store.list().await?))
+#[derive(Deserialize)]
+struct History {
+    limit: Option<u32>,
+    before: Option<String>,
+    #[serde(default)]
+    include_active: bool,
+}
+
+async fn list(
+    State(app): State<Shared>,
+    Query(q): Query<History>,
+) -> Result<Json<Vec<Run>>, Error> {
+    if matches!(q.limit, Some(0 | 1001..)) {
+        return Err(Error(StatusCode::BAD_REQUEST, "expected limit 1..1000"));
+    }
+    Ok(Json(
+        app.store.list(q.limit, q.before, q.include_active).await?,
+    ))
 }
 
 async fn start(State(app): State<Shared>, Json(input): Json<StartRun>) -> Result<Json<Run>, Error> {
