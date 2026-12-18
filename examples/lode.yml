@@ -1,0 +1,19 @@
+version: 1
+sources:
+  - kind: lode
+    url: https://lode.example.org/game
+    branch: main
+    path: assets
+jobs:
+  verify:
+    command:
+      - node
+      - -e
+      - |
+        const fs = require('node:fs');
+        const text = fs.readFileSync('assets/marker.txt', 'utf8');
+        if (!text.trim()) throw Error('Empty marker.txt');
+        fs.copyFileSync('assets/marker.txt', 'snapshot.txt');
+        console.log('Verified marker.txt');
+    timeout_secs: 60
+    artifacts: [snapshot.txt]

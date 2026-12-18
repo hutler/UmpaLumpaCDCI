@@ -90,7 +90,7 @@ export PATH="$(dirname "$worker"):$PATH"
 "$worker" --data-dir "$a/data" --ca "$s/data/cert.pem" --token-file "$a/data/enroll.token"
 ```
 
-Дождитесь сообщения `Agent … connected` и [запустите пробную команду](../README.md#первый-запуск-на-одной-машине)
+Дождитесь сообщения `Agent … connected` и [запустите пробную команду](user-guide.md#окно-3-клиент)
 клиентом с тем же каталогом сервера. При повторном запуске
 заново запросите пути командой `path` и запускайте `serve` и исполнителя без
 `init`, `token` и `--token-file`. Регистрация хранится в `data/agent.json`.
