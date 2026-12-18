@@ -17,6 +17,9 @@ use uuid::Uuid;
 pub(super) struct Store {
     pub(super) pool: SqlitePool,
     readers: SqlitePool,
+    log_readers: SqlitePool,
+    #[cfg(feature = "log-timing")]
+    pub(super) log_timing: super::log_timing::Timing,
     pub(super) logs: PathBuf,
     // Protect the gap between persisting a blob and recording its first SQL reference.
     pub(super) retention: tokio::sync::RwLock<()>,
@@ -132,16 +135,25 @@ impl Store {
         tx.commit().await?;
         let logs = dir.join("logs");
         tokio::fs::create_dir_all(&logs).await?;
-        Ok(Self {
-            pool,
-            readers: SqlitePoolOptions::new()
+        // A slow history export can occupy both snapshot readers. Give short
+        // log lookups their own bounded, lazy WAL readers, independent of the
+        // writer used by scheduling, cancellation and job completion.
+        let readonly = || {
+            SqlitePoolOptions::new()
                 .max_connections(2)
                 .acquire_timeout(std::time::Duration::from_secs(3))
                 .connect_lazy_with(
                     SqliteConnectOptions::new()
                         .filename(dir.join("smelter.db"))
                         .read_only(true),
-                ),
+                )
+        };
+        Ok(Self {
+            pool,
+            readers: readonly(),
+            log_readers: readonly(),
+            #[cfg(feature = "log-timing")]
+            log_timing: Default::default(),
             logs,
             retention: Default::default(),
         })
@@ -149,6 +161,19 @@ impl Store {
 
     pub(super) fn log_path(&self, run_id: &str) -> PathBuf {
         self.logs.join(format!("{run_id}.log"))
+    }
+
+    pub(super) async fn lookup_log(&self, id: &str) -> Result<Option<PathBuf>> {
+        #[cfg(feature = "log-timing")]
+        if self.log_timing.legacy {
+            return Ok(self.get(id).await?.map(|run| self.log_path(&run.run_id)));
+        }
+        // Resolve through the primary key; never join a raw URL component to logs.
+        let stored: Option<String> = sqlx::query_scalar("SELECT run_id FROM runs WHERE run_id=?")
+            .bind(id)
+            .fetch_optional(&self.log_readers)
+            .await?;
+        Ok(stored.map(|key| self.log_path(&key)))
     }
 
     pub(super) async fn issue(&self) -> Result<Token> {

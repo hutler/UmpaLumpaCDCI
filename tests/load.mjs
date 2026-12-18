@@ -7,9 +7,11 @@ import {readFileSync, statfsSync, statSync, writeFileSync} from 'node:fs';
 import {Agent, request} from 'node:https';
 import * as os from 'node:os';
 import {join} from 'node:path';
+import {monitorEventLoopDelay} from 'node:perf_hooks';
 import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {setup, until} from './harness.mjs';
+import {logTiming} from './fixtures/log-timing.mjs';
 
 const workers=50, history=100_000, count=20, pollMs=25;
 const round=n=>Math.round(n*100)/100;
@@ -70,10 +72,16 @@ const dbFile=join(serverDir,'smelter.db');
 const client=new Agent({keepAlive:true,maxSockets:workers});
 const ca=readFileSync(join(serverDir,'cert.pem'));
 const auth='Bearer '+readFileSync(join(serverDir,'admin.token'),'utf8').trim();
-function api(url, body) {
+function api(url, body, timing) {
   return new Promise((resolve,reject)=>{
+    if (timing) timing.start=process.hrtime.bigint();
     const req=request(serverUrl+'/api/v1/'+url,{agent:client,ca,method:body?'POST':'GET',
       headers:{authorization:auth,'Content-Type':'application/json'}},res=>{
+      if (timing) {
+        timing.headers=process.hrtime.bigint();
+        timing.server=res.headers['x-smelter-log-us'];
+        timing.mode=res.headers['x-smelter-log-mode'];
+      }
       let text='';
       res.setEncoding('utf8');
       res.on('data',chunk=>text+=chunk);
@@ -83,6 +91,8 @@ function api(url, body) {
         try { resolve(JSON.parse(text)); } catch (e) { reject(e); }
       });
     });
+    // On Windows req.finish may be delivered after res.end on loopback.
+    if (timing) req.once('socket',()=>{timing.socket=process.hrtime.bigint()});
     req.on('error',reject);
     req.setTimeout(30000,()=>req.destroy(Error('test request timed out')));
     req.end(body?JSON.stringify(body):undefined);
@@ -117,7 +127,7 @@ async function connected() {
 
 const start=(...args)=>api('runs',{command:[process.execPath,'-e',...args]});
 const status=id=>api('runs/'+id);
-const logs=(id,offset=0)=>api('runs/'+id+'/log?offset='+offset);
+const logs=(id,offset=0,timing)=>api('runs/'+id+'/log?offset='+offset,undefined,timing);
 async function timed(fn) {
   const t=performance.now();
   await fn();
@@ -138,29 +148,37 @@ const producer=[
 ].join('\n');
 
 async function stream(id,offset) {
-  const samples=[];
+  const samples=[], polls=[];
+  let due;
   let tail='';
   const end=Date.now()+30000;
   while (samples.length<count) {
     assert.ok(Date.now()<end,'incomplete stream '+id);
-    const chunk=await logs(id,offset);
+    const poll={due};
+    const chunk=await logs(id,offset,poll);
     const received=process.hrtime.bigint();
+    poll.end=received;
+    polls.push(poll);
     offset=chunk.next;
     const lines=(tail+chunk.text).split('\n');
     tail=lines.pop();
     for (const line of lines) {
       const [seq,stamp]=line.trim().split(' ');
       assert.equal(Number(seq),samples.length);
-      samples.push(Number(received-BigInt(stamp))/1e6);
+      samples.push({stamp:BigInt(stamp),pollIndex:polls.length-1});
     }
-    if (samples.length<count) await sleep(pollMs);
+    if (tail) poll.partial=true;
+    if (samples.length<count) {
+      due=process.hrtime.bigint()+BigInt(pollMs)*1000000n;
+      await sleep(pollMs);
+    }
   }
   assert.equal(samples.length,count);
   await until(async()=>(await status(id)).status==='succeeded');
   const final=await logs(id);
   assert.equal(final.next,offset);
   assert.equal(final.text.trimEnd().split('\n').length,count+1);
-  return samples;
+  return {samples,polls};
 }
 
 async function hold() {
@@ -239,14 +257,23 @@ try {
   const active=await api('runs?limit=2&include_active=true');
   assert.equal(active.length,workers);
   assert.deepEqual(new Set(active.map(r=>r.run_id)),new Set(jobs.map(j=>j.id)));
-  let samples;
+  let streams;
+  const loop=monitorEventLoopDelay({resolution:10});
+  loop.enable();
   report.finishMs=await timed(async()=>{
-    const streams=jobs.map(({id,offset})=>stream(id,offset));
+    const pending=jobs.map(({id,offset})=>stream(id,offset));
     writeFileSync(gate,'release');
-    samples=(await Promise.all(streams)).flat();
+    streams=await Promise.all(pending);
   });
+  loop.disable();
+  const samples=streams.flatMap(({samples,polls})=>
+    samples.map(({stamp,pollIndex})=>Number(polls[pollIndex].end-stamp)/1e6));
   report.logsMs=stats(samples);
   report.over250=samples.filter(t=>t>250).length;
+  // Calculate the breakdown after concurrent HTTP polling has finished.
+  report.trace=logTiming(streams,stats,round);
+  report.trace.eventLoopMs={n:loop.count,resolution:10,p50:round(loop.percentile(50)/1e6),
+    p95:round(loop.percentile(95)/1e6),p99:round(loop.percentile(99)/1e6),max:round(loop.max/1e6)};
   report.afterLogsMB=memory(server,agents);
   report.fullListMs=await timed(async()=>{
     const rows=await api('runs');

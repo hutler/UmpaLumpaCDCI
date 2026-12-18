@@ -175,7 +175,13 @@ async fn session(
                 text,
             } => {
                 if let Some(job) = active.as_mut().filter(|job| job.id == attempt_id) {
+                    #[cfg(feature = "log-timing")]
+                    let start = std::time::Instant::now();
                     job.append(seq, &text).await?;
+                    #[cfg(feature = "log-timing")]
+                    app.store
+                        .log_timing
+                        .record(&job.run_id, seq, text.len(), start);
                 }
             }
             AgentMessage::Finished {

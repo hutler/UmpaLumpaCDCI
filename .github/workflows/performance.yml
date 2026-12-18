@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/performance.yml'
       - 'tests/load.mjs'
+      - 'tests/fixtures/log-timing.mjs'
       - 'tests/harness.mjs'
       - 'crates/**'
       - 'Cargo.*'

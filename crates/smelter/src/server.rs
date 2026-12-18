@@ -5,6 +5,8 @@ mod checks;
 mod diagnostics;
 mod events;
 mod game;
+#[cfg(feature = "log-timing")]
+mod log_timing;
 pub(crate) mod operations;
 mod projects;
 mod session;
@@ -483,18 +485,43 @@ async fn log(
     State(app): State<Shared>,
     Id(id): Id<String>,
     Query(cursor): Query<Cursor>,
-) -> Result<Json<LogChunk>, Error> {
-    let run = app.store.get(&id).await?.ok_or(MISSING)?;
-    let path = app.store.log_path(&run.run_id);
+) -> Result<Response, Error> {
+    #[cfg(feature = "log-timing")]
+    let start = std::time::Instant::now();
+    let path = app.store.lookup_log(&id).await?.ok_or(MISSING)?;
+    #[cfg(feature = "log-timing")]
+    let found = std::time::Instant::now();
+    let chunk = read_log(path, cursor).await?;
+    #[cfg(feature = "log-timing")]
+    let timing = app.store.log_timing.header(&id, chunk.next, start, found);
+    let response = Json(chunk).into_response();
+    #[cfg(feature = "log-timing")]
+    let response = {
+        let mut response = response;
+        response.headers_mut().insert("x-smelter-log-us", timing);
+        let mode = if app.store.log_timing.legacy {
+            "writer"
+        } else {
+            "reader"
+        };
+        response
+            .headers_mut()
+            .insert("x-smelter-log-mode", header::HeaderValue::from_static(mode));
+        response
+    };
+    Ok(response)
+}
+
+async fn read_log(path: std::path::PathBuf, cursor: Cursor) -> Result<LogChunk, Error> {
     let offset = cursor.offset;
     let mut file = match File::open(path).await {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound && offset == 0 => {
-            return Ok(Json(LogChunk {
+            return Ok(LogChunk {
                 text: String::new(),
                 next: 0,
                 eof: true,
-            }));
+            });
         }
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(BAD_OFFSET),
         Err(e) => return Err(e.into()),
@@ -514,9 +541,9 @@ async fn log(
     }
     let next = offset + bytes.len() as u64;
     let text = String::from_utf8(bytes).map_err(|_| BAD_OFFSET)?;
-    Ok(Json(LogChunk {
+    Ok(LogChunk {
         text,
         next,
         eof: next == len,
-    }))
+    })
 }

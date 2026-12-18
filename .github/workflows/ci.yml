@@ -32,6 +32,7 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo build --locked --workspace
       - run: node tests/e2e.mjs
+      - run: node tests/log-contention.mjs
       - run: node tests/recovery.mjs
       - run: node tests/scheduler.mjs
       - run: node tests/artifacts.mjs
