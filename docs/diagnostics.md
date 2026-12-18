@@ -47,7 +47,8 @@ if ($first) {
 * `tests` извлекает отдельные события CTest, Rust test, GoogleTest и
   Unreal Automation из текста. Варианты `status` — `passed`, `failed`,
   `skipped`. Повторные события учитываются отдельно. Отсутствие событий
-  не подтверждает, что все тесты прошли. JUnit в этой версии не разбирается.
+  не подтверждает, что все тесты прошли. Результаты JUnit для игровых
+  запусков доступны в [отдельном отчёте](game-reports.md).
 * `metrics` содержит `log_bytes`, `log_lines`, `artifact_bytes`, количество
   ошибок с учётом повторов (`error_count` включает `fatal`),
   `warning_count`, `tests_passed`, `tests_failed`, `tests_skipped`.

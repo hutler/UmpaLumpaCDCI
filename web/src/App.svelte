@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, onDestroy } from 'svelte';
   import Diagnostics from './Diagnostics.svelte';
+  import GameReport from './GameReport.svelte';
   import type { Access, Project } from './api.ts';
   import { active, client, commandText, parseCommand, type Artifact, type Run, type Snapshot } from './api.ts';
 
@@ -119,7 +120,7 @@
           if (generation !== epoch) return;
           snapshot = plan;
         }
-        if (run.pipeline_id && run.status === 'succeeded' && chunk.eof) {
+        if (run.pipeline_id && ['succeeded','failed'].includes(run.status) && chunk.eof) {
           const files = await api.artifacts(id);
           if (generation !== epoch) return;
           artifacts = files;
@@ -316,6 +317,9 @@
           {/if}
           {#if access && !active(selected.status)}
             {#key selected.run_id}
+              {#if artifacts.some(a => a.path === 'game.jsonl')}
+                <GameReport {api} id={selected.run_id} {navigate} />
+              {/if}
               <Diagnostics {api} {access} {projects} id={selected.run_id} {navigate} {showEvidence} />
             {/key}
           {/if}

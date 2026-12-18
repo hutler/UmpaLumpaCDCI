@@ -18,6 +18,21 @@ export interface Artifact {
   sha256: string;
 }
 
+export interface GameReport {
+  run_id: string; attempt_id: string;
+  build: {package: string; size: number; sha256: string; engine: string; compiler: string;
+    os: string; cpu: string; gpu: string; driver: string; sdk: string};
+  scene: {scene: string; camera: string; time_ms: number; seed: number; settings: string};
+  result: {status: string; max_bytes: number|null; max_frame_ms: number|null; max_diff: number|null};
+  junit: {passed: number; failed: number; skipped: number; failures: string[]};
+  screenshot: Artifact|null; dump: Artifact|null;
+  performance: {samples: number; warmup: number; median_ms: number|null; delta_ms: number|null; comparable: boolean};
+  baseline: {run_id: string; sha256: string; size: number; median_ms: number|null; screenshot: Artifact|null}|null;
+  comparison_reason: string|null;
+  visual: {changed_pixels: number; total_pixels: number; diff: number; focus_x: number|null}|null;
+  verdict: 'passed'|'failed'; violations: string[];
+}
+
 export interface Snapshot {
   config_hash: string;
   isolated?: boolean;
@@ -96,6 +111,19 @@ export function client(token: string) {
     projects: () => request<Project[]>('projects'),
     build: (name: string) => request<{runs: Run[]}>('projects/' + encodeURIComponent(name) + '/start', 'POST'),
     report: (id: string) => request<Report>('runs/' + id + '/diagnostics'),
+    game: (id: string) => request<GameReport>('runs/' + id + '/game'),
+    screenshot: async (id: string, file: Artifact) => {
+      if (file.path !== 'screen.png' || file.size > 64*1024*1024) throw Error('Invalid screenshot');
+      const res = await fetch('/api/v1/runs/' + encodeURIComponent(id) + '/artifact?path=screen.png', {
+        headers: {Authorization:'Bearer ' + token}, redirect:'error', cache:'no-store',
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok || res.headers.get('x-smelter-sha256') !== file.sha256 ||
+          Number(res.headers.get('content-length')) !== file.size) throw Error('Screenshot unavailable or changed');
+      const bytes = await res.arrayBuffer();
+      if (bytes.byteLength !== file.size) throw Error('Incomplete screenshot');
+      return new Blob([bytes], {type:'image/png'});
+    },
     ask: (id: string, question: string, yaml: boolean) =>
       request<Answer>('runs/' + id + '/ask', 'POST', JSON.stringify({question, yaml})),
     apply: (name: string, preview: Preview) =>

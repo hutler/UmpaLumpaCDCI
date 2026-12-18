@@ -184,15 +184,16 @@ async fn session(
                 reason,
             } => {
                 if let Some(job) = active.as_ref().filter(|job| job.id == attempt_id) {
-                    let complete = job.cancelling
-                        || exit_code != Some(0)
-                        || reason.is_some()
-                        || artifacts::complete(&app.store, &job.run_id).await?;
-                    let reason = if complete {
-                        reason.as_deref()
-                    } else {
-                        Some("incomplete artifacts")
-                    };
+                    let mut reason = reason.as_deref();
+                    if !job.cancelling {
+                        let gate = artifacts::assess(
+                            &app.store,
+                            &job.run_id,
+                            exit_code == Some(0) && reason.is_none(),
+                        )
+                        .await?;
+                        reason = reason.or(gate);
+                    }
                     app.store.finish(&attempt_id, exit_code, reason).await?;
                     *active = None;
                     refresh = true;

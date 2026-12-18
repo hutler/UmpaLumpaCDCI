@@ -104,10 +104,19 @@ impl Worker {
         } else {
             executor::execute(argv, &cwd, log.clone()).await?
         };
-        if code == Some(0)
-            && let Some(job) = job
+        if let Some(job) = job
+            && (code == Some(0) || job.artifacts.iter().any(|p| p == "game.jsonl"))
         {
-            artifacts::upload(&t.client, &t.server, &t.token, id, job, &cwd).await?;
+            artifacts::upload(
+                &t.client,
+                &t.server,
+                &t.token,
+                id,
+                job,
+                &cwd,
+                code == Some(0),
+            )
+            .await?;
         }
         Ok(code)
     }

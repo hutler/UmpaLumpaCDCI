@@ -3,6 +3,7 @@ mod artifacts;
 mod checks;
 mod diagnostics;
 mod events;
+mod game;
 mod projects;
 mod session;
 mod store;
@@ -155,6 +156,7 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .merge(projects::routes())
         .route("/runs", get(list))
         .route("/runs/{id}", get(status))
+        .route("/runs/{id}/game", get(game::get))
         .route("/runs/{id}/cancel", post(cancel))
         .route("/runs/{id}/log", get(log))
         .route("/pipelines", get(pipelines))
@@ -174,6 +176,7 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .route("/runs/{id}", get(page))
         .route("/app.js", get(js))
         .route("/app.css", get(css))
+        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .layer(middleware::from_fn(headers))
         .with_state(app);
     eprintln!("Smelter listening on https://{addr}");
@@ -190,7 +193,7 @@ async fn headers(req: Request, next: Next) -> Response {
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+        "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
             .parse()
             .unwrap(),
     );

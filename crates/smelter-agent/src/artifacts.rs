@@ -107,11 +107,26 @@ pub async fn upload(
     attempt_id: &str,
     job: &Assignment,
     cwd: &Path,
+    success: bool,
 ) -> Result<()> {
+    let game = job.artifacts.iter().any(|p| p == "game.jsonl");
     for path in &job.artifacts {
-        let src = local_path(cwd, path, false)
-            .await
-            .with_context(|| format!("missing or invalid artifact: {path}"))?;
+        // A crash can happen before the first frame. Preserve the remaining
+        // evidence, while still rejecting links and invalid paths. The server
+        // decides whether a successful test requires a screenshot.
+        let src = match local_path(cwd, path, false).await {
+            Err(err)
+                if game
+                    && (!success || matches!(path.as_str(), "screen.png" | "crash.dmp"))
+                    && err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            result => result,
+        }
+        .with_context(|| format!("missing or invalid artifact: {path}"))?;
         let mut file = File::open(src).await?;
         let mut digest = Sha256::new();
         let mut buffer = vec![0; 64 * 1024];

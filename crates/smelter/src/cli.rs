@@ -116,6 +116,8 @@ enum Action {
     },
     /// Read all structured diagnostics for one run.
     Diagnostics { id: Uuid },
+    /// Read a verified game report and its baseline comparison.
+    Game { id: Uuid },
     /// Read grouped compiler and engine errors for one run.
     Errors { id: Uuid },
     /// Compare a run's inputs to a successful baseline.
@@ -202,6 +204,7 @@ impl Cli {
             | Action::Pipelines
             | Action::Projects
             | Action::Diagnostics { .. }
+            | Action::Game { .. }
             | Action::Errors { .. }
             | Action::Changes { .. }
             | Action::Tests { .. }
@@ -273,6 +276,7 @@ pub async fn execute() -> Result<()> {
             return print_data(api.report(id, "diagnostics"), args.json).await;
         }
         Action::Errors { id } => return print_data(api.report(id, "errors"), args.json).await,
+        Action::Game { id } => return print_data(api.report(id, "game"), args.json).await,
         Action::Changes { id } => return print_data(api.report(id, "changes"), args.json).await,
         Action::Tests { id } => return print_data(api.report(id, "tests"), args.json).await,
         Action::Metrics { id } => return print_data(api.report(id, "metrics"), args.json).await,

@@ -36,6 +36,10 @@ jobs:
       - run: node tests/scheduler.mjs
       - run: node tests/artifacts.mjs
       - run: node tests/m3.mjs
+      - name: Test native game reports and regression gates
+        run: node tests/m4.mjs
+        env:
+          CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
       - run: node tests/m1.mjs
       - name: Fetch and verify isolated Lode binaries
         shell: pwsh

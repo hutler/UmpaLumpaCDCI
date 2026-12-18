@@ -1,0 +1,23 @@
+{
+  "assets": ["src/tide.hlsl"],
+  "build": [
+    ["cmake", "-S", "src", "-B", "out"],
+    ["cmake", "--build", "out", "--config", "Release"]
+  ],
+  "shaders": [["./scene.exe", "shaders"]],
+  "game": ["./scene.exe", "pass", "gpu"],
+  "package": "scene.exe",
+  "engine": "Tide 1.0",
+  "toolchain_file": "out/toolchain.json",
+  "scene": "Cove",
+  "camera": "harbor",
+  "time_ms": 1000,
+  "seed": 42,
+  "settings": "640x360",
+  "warmup": 5,
+  "build_timeout_secs": 300,
+  "timeout_secs": 30,
+  "max_bytes": 10000000,
+  "max_frame_ms": 10,
+  "max_diff": 0.001
+}

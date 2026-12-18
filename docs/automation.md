@@ -132,6 +132,7 @@ HTTP-запроса к серверу. Такой запрос `tools/call` за
 | `logs R --offset 0` | `get_log` | `GET /runs/R/log?offset=0` |
 | `artifacts R` | `list_artifacts` | `GET /runs/R/artifacts` |
 | `diagnostics R` | `get_diagnostics` | `GET /runs/R/diagnostics` |
+| `game R` | `get_game_report` | `GET /runs/R/game` |
 | `errors R` | `get_errors` | `GET /runs/R/errors` |
 | `changes R` | `get_changes` | `GET /runs/R/changes` |
 | `tests R` | `get_tests` | `GET /runs/R/tests` |

@@ -51,18 +51,27 @@ pub(super) async fn init(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn complete(store: &Store, run_id: &str) -> Result<bool> {
+pub(super) async fn assess(
+    store: &Store,
+    run_id: &str,
+    success: bool,
+) -> Result<Option<&'static str>> {
     let Some(job) = store.assignment(run_id).await? else {
-        return Ok(true);
+        return Ok(None);
     };
-    let uploaded: Vec<String> = sqlx::query_scalar(
-        "SELECT a.path FROM artifacts a JOIN runs r
-         ON r.run_id=a.run_id AND r.attempt_id=a.attempt_id WHERE a.run_id=?",
-    )
-    .bind(run_id)
-    .fetch_all(&store.pool)
-    .await?;
-    Ok(job.artifacts.iter().all(|path| uploaded.contains(path)))
+    let game = job.artifacts.iter().any(|path| path == "game.jsonl");
+    if !success && !game {
+        return Ok(None);
+    }
+    let uploaded = available(store, run_id, true).await?;
+    let missing = job.artifacts.iter().any(|path| {
+        !(game && matches!(path.as_str(), "screen.png" | "crash.dmp"))
+            && !uploaded.iter().any(|item| &item.path == path)
+    });
+    if game && let Some(reason) = super::game::assess(store, run_id, uploaded).await? {
+        return Ok(Some(reason));
+    }
+    Ok(missing.then_some("incomplete artifacts"))
 }
 
 #[derive(Deserialize)]
@@ -72,16 +81,16 @@ struct ArtifactQuery {
 }
 
 #[derive(Serialize)]
-struct Artifact {
+pub(super) struct Artifact {
     run_id: String,
     job_id: String,
     attempt_id: String,
-    path: String,
-    sha256: String,
-    size: i64,
+    pub(super) path: String,
+    pub(super) sha256: String,
+    pub(super) size: i64,
 }
 
-fn directory(store: &Store) -> PathBuf {
+pub(super) fn directory(store: &Store) -> PathBuf {
     store.logs.with_file_name("artifacts")
 }
 
@@ -131,6 +140,7 @@ async fn upload(
     let rows = sqlx::query(
         "INSERT INTO artifacts (run_id,job_id,attempt_id,path,sha256,size)
         SELECT run_id,job_id,attempt_id,?,?,? FROM runs WHERE attempt_id=? AND status='running'
+        AND NOT EXISTS (SELECT 1 FROM game_reports gr WHERE gr.attempt_id=runs.attempt_id)
         ON CONFLICT(run_id,attempt_id,path) DO NOTHING",
     )
     .bind(q.path)
@@ -182,7 +192,7 @@ async fn receive(dir: &Path, body: Body, hash: &str, size: i64) -> Result<(), Er
 }
 
 /// Verify and rewind the same file descriptor before serving any bytes.
-async fn verified(path: &Path, hash: &str, size: i64) -> Result<File> {
+pub(super) async fn verified(path: &Path, hash: &str, size: i64) -> Result<File> {
     let mut file = File::open(path).await.context("artifact file missing")?;
     ensure!(
         file.metadata().await?.len() == size as u64,
@@ -205,13 +215,19 @@ async fn verified(path: &Path, hash: &str, size: i64) -> Result<File> {
     Ok(file)
 }
 
-async fn available(store: &Store, id: &str) -> Result<Vec<Artifact>> {
+async fn available(store: &Store, id: &str, inspecting: bool) -> Result<Vec<Artifact>> {
     let rows = sqlx::query(
         "SELECT a.* FROM artifacts a JOIN runs r
         ON a.run_id=r.run_id AND a.attempt_id=r.attempt_id
-        WHERE r.run_id=? AND r.status='succeeded' ORDER BY a.path",
+        LEFT JOIN game_reports g ON g.run_id=r.run_id AND g.attempt_id=r.attempt_id
+        WHERE r.run_id=? AND (r.status='succeeded' OR (? AND r.status='running')
+          OR (r.status='failed' AND g.report IS NOT NULL AND
+             (a.path IN ('game.jsonl','junit.xml','screen.png','crash.dmp')
+              OR a.path=json_extract(g.report,'$.build.package'))))
+        ORDER BY a.path",
     )
     .bind(id)
+    .bind(inspecting)
     .fetch_all(&store.pool)
     .await?;
     rows.into_iter()
@@ -237,7 +253,7 @@ async fn list(
         return Err(UNAUTHORIZED);
     }
     app.store.get(&id).await?.ok_or(MISSING)?;
-    Ok(Json(available(&app.store, &id).await?))
+    Ok(Json(available(&app.store, &id, false).await?))
 }
 
 async fn download(
@@ -250,15 +266,19 @@ async fn download(
     if !can_read(&app, &headers) {
         let attempt_id = q.attempt_id.ok_or(UNAUTHORIZED)?;
         let job = attempt(store, &headers, &attempt_id).await?;
-        if !job
-            .inputs
-            .iter()
-            .any(|a| a.run_id == id && a.path == q.path)
+        if store
+            .get(&id)
+            .await?
+            .is_none_or(|run| run.status != smelter_protocol::Status::Succeeded)
+            || !job
+                .inputs
+                .iter()
+                .any(|a| a.run_id == id && a.path == q.path)
         {
             return Err(FORBIDDEN);
         }
     }
-    let item = available(store, &id)
+    let item = available(store, &id, false)
         .await?
         .into_iter()
         .find(|f| f.path == q.path)

@@ -2,6 +2,22 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { active, client, commandText, parseCommand } from '../src/api.ts';
 
+test('game evidence uses authorized reads and checks the expected artifact digest', async t => {
+  const file={path:'screen.png',sha256:'abc',size:3};
+  t.mock.method(globalThis,'fetch',async (url, opts) => {
+    assert.equal(opts.headers.Authorization,'Bearer reader');
+    assert.equal(opts.redirect,'error');
+    if (url==='/api/v1/runs/r/game') return Response.json({screenshot:file});
+    assert.equal(url,'/api/v1/runs/r/artifact?path=screen.png');
+    return new Response('png',{headers:{'x-smelter-sha256':'abc','content-length':'3'}});
+  });
+  const api=client('reader');
+  assert.deepEqual((await api.game('r')).screenshot,file);
+  assert.equal((await api.screenshot('r',file)).type,'image/png');
+  await assert.rejects(api.screenshot('r',{...file,sha256:'different'}));
+  await assert.rejects(api.screenshot('r',{...file,path:'crash.dmp'}));
+});
+
 test('model preview and explicit approval are distinct requests', async t => {
   const calls = [];
   t.mock.method(globalThis,'fetch',async (url, opts) => {
