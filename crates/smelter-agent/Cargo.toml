@@ -15,6 +15,8 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ring = "0.17"
+tempfile.workspace = true
 sysinfo = { version = "0.37", default-features = false, features = ["system","disk"] }
 url.workspace = true
 tokio-util.workspace = true
@@ -33,6 +35,3 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile.workspace = true

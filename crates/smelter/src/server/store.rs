@@ -16,6 +16,8 @@ use uuid::Uuid;
 pub(super) struct Store {
     pub(super) pool: SqlitePool,
     pub(super) logs: PathBuf,
+    // Protect the gap between persisting a blob and recording its first SQL reference.
+    pub(super) retention: tokio::sync::RwLock<()>,
 }
 
 fn now_ms() -> i64 {
@@ -69,7 +71,7 @@ impl Store {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        ensure!(version <= 8, "unsupported server schema {version}");
+        ensure!(version <= 9, "unsupported server schema {version}");
         if version == 0 {
             sqlx::raw_sql(include_str!("001_initial.sql"))
                 .execute(&mut *tx)
@@ -108,6 +110,12 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        super::artifacts::init(&mut tx).await?;
+        if version < 9 {
+            sqlx::raw_sql(include_str!("009_channels.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("UPDATE agents SET capabilities=NULL")
             .execute(&mut *tx)
             .await?;
@@ -120,10 +128,13 @@ impl Store {
             pipelines::lost(&mut tx, &id, "server restarted").await?;
         }
         tx.commit().await?;
-        super::artifacts::init(&pool).await?;
         let logs = dir.join("logs");
         tokio::fs::create_dir_all(&logs).await?;
-        Ok(Self { pool, logs })
+        Ok(Self {
+            pool,
+            logs,
+            retention: Default::default(),
+        })
     }
 
     pub(super) fn log_path(&self, run_id: &str) -> PathBuf {

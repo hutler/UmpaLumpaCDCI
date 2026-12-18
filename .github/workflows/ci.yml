@@ -36,6 +36,11 @@ jobs:
       - run: node tests/scheduler.mjs
       - run: node tests/artifacts.mjs
       - run: node tests/m3.mjs
+      - run: node tests/install.mjs
+      - name: Test QA delivery and offline SteamPipe publisher
+        run: node tests/m5.mjs
+        env:
+          CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
       - name: Test native game reports and regression gates
         run: node tests/m4.mjs
         env:

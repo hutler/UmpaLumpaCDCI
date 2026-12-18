@@ -20,6 +20,11 @@
 !.smelter/templates/
 .smelter-agent/
 *.token
+steam.json
+steam-ledger.json
+*.vdf
+publisher.lock
+*.dpapi
 *.pem
 agent.json
 *.db-wal

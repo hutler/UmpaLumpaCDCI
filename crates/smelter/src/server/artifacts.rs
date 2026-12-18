@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smelter_protocol::Assignment;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection};
 use std::path::{Path, PathBuf};
 use tokio::{
     fs::File,
@@ -38,7 +38,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/runs/{id}/artifact", get(download))
 }
 
-pub(super) async fn init(pool: &SqlitePool) -> Result<()> {
+pub(super) async fn init(pool: &mut SqliteConnection) -> Result<()> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS artifacts (
         run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -134,7 +134,11 @@ async fn upload(
         .ok_or(INVALID)?;
     let dir = directory(store);
     tokio::fs::create_dir_all(&dir).await?;
-    receive(&dir, body, hash, size).await?;
+    let stage = receive(&dir, body, hash, size).await?;
+    // Receive over the network without a lock. From the moment the blob can
+    // be observed until its reference is committed, cleanup must not unlink it.
+    let _guard = store.retention.read().await;
+    persist(stage, &dir, hash, size).await?;
     // Re-check the lease after streaming. A stale completion cannot publish
     // an artifact and an existing path never changes to a different digest.
     let rows = sqlx::query(
@@ -157,7 +161,12 @@ async fn upload(
     Ok(StatusCode::CREATED)
 }
 
-async fn receive(dir: &Path, body: Body, hash: &str, size: i64) -> Result<(), Error> {
+async fn receive(
+    dir: &Path,
+    body: Body,
+    hash: &str,
+    size: i64,
+) -> Result<tempfile::TempPath, Error> {
     if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(INVALID);
     }
@@ -181,6 +190,15 @@ async fn receive(dir: &Path, body: Body, hash: &str, size: i64) -> Result<(), Er
     file.flush().await?;
     file.sync_all().await?;
     drop(file);
+    Ok(stage)
+}
+
+async fn persist(
+    stage: tempfile::TempPath,
+    dir: &Path,
+    hash: &str,
+    size: i64,
+) -> Result<(), Error> {
     let path = dir.join(hash);
     if let Err(e) = stage.persist_noclobber(&path) {
         if e.error.kind() != std::io::ErrorKind::AlreadyExists {
@@ -289,23 +307,30 @@ async fn download(
         item.size,
     )
     .await?;
-    Ok((
+    Ok(stream(file, &item.sha256, item.size))
+}
+
+pub(super) fn stream(file: File, hash: &str, size: i64) -> Response {
+    (
         [
             (
                 header::CONTENT_TYPE.as_str(),
                 "application/octet-stream".to_owned(),
             ),
-            (header::CONTENT_LENGTH.as_str(), item.size.to_string()),
-            (HASH, item.sha256),
+            (header::CONTENT_LENGTH.as_str(), size.to_string()),
+            (HASH, hash.to_owned()),
         ],
         Body::from_stream(ReaderStream::new(file)),
     )
-        .into_response())
+        .into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    async fn save(dir: &Path, body: Body, hash: &str, size: i64) -> Result<(), Error> {
+        persist(receive(dir, body, hash, size).await?, dir, hash, size).await
+    }
     #[tokio::test]
     async fn staged_content_is_verified_before_publish_and_before_read() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -313,7 +338,7 @@ mod tests {
         let path = dir.path().join(&hash);
         for (bytes, size) in [("pay", 7), ("payloab", 7), ("payload", 6)] {
             assert!(
-                receive(dir.path(), Body::from(bytes), &hash, size)
+                save(dir.path(), Body::from(bytes), &hash, size)
                     .await
                     .is_err()
             );
@@ -321,7 +346,7 @@ mod tests {
         }
         for _ in 0..2 {
             assert!(
-                receive(dir.path(), Body::from("payload"), &hash, 7)
+                save(dir.path(), Body::from("payload"), &hash, 7)
                     .await
                     .is_ok()
             );
@@ -331,7 +356,7 @@ mod tests {
         tokio::fs::write(&path, "payloab").await?;
         assert!(verified(&path, &hash, 7).await.is_err());
         assert!(
-            receive(dir.path(), Body::from("payload"), &hash, 7)
+            save(dir.path(), Body::from("payload"), &hash, 7)
                 .await
                 .is_err()
         );

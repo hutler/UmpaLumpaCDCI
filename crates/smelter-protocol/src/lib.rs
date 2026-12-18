@@ -12,6 +12,16 @@ pub mod lode;
 mod pipeline;
 pub use pipeline::*;
 
+/// Both sides check this during the HTTP upgrade, before any assignment.
+/// Workers and servers from M0–M4 speak v1 without a version header.
+pub const PROTOCOL_HEADER: &str = "x-smelter-protocol";
+pub const WIRE_VERSION: &str = "1";
+
+pub fn compatible<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> bool {
+    let mut values = values.into_iter();
+    values.next().unwrap_or(b"1") == WIRE_VERSION.as_bytes() && values.next().is_none()
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Token {
     pub token: String,
@@ -122,6 +132,15 @@ pub enum ServerMessage {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn negotiate_wire_protocol_before_assigning() {
+        assert!(compatible([]));
+        assert!(compatible([b"1".as_slice()]));
+        assert!(!compatible([b"2".as_slice()]));
+        assert!(!compatible([b"1".as_slice(), b"1".as_slice()]));
+        assert!(!compatible([b"".as_slice()]));
+    }
 
     fn roundtrip<T: Serialize + serde::de::DeserializeOwned>(value: Value) {
         let message = serde_json::from_value::<T>(value.clone()).unwrap();

@@ -1,7 +1,9 @@
 use crate::{credentials::Agent, workspace::Worker};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
-use smelter_protocol::{AgentMessage, Assignment, ServerMessage};
+use smelter_protocol::{
+    AgentMessage, Assignment, PROTOCOL_HEADER, ServerMessage, WIRE_VERSION, compatible,
+};
 use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -21,12 +23,25 @@ pub async fn connect(agent: &Agent, worker: &Worker) -> Result<()> {
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", agent.credentials.token))?;
     auth.set_sensitive(true);
     request.headers_mut().insert("authorization", auth);
+    request
+        .headers_mut()
+        .insert(PROTOCOL_HEADER, HeaderValue::from_static(WIRE_VERSION));
     let connector = Connector::Rustls(agent.tls.clone());
-    let (ws, _) = timeout(
+    let (ws, response) = timeout(
         LEASE,
         connect_async_tls_with_config(request, None, true, Some(connector)),
     )
     .await??;
+    ensure!(
+        compatible(
+            response
+                .headers()
+                .get_all(PROTOCOL_HEADER)
+                .iter()
+                .map(|h| h.as_bytes())
+        ),
+        "incompatible server protocol"
+    );
     eprintln!("Agent {} connected", agent.credentials.agent_id);
     serve(ws, worker).await
 }

@@ -1,4 +1,5 @@
 mod mcp;
+mod steam;
 
 use std::{
     fs::{self, OpenOptions},
@@ -66,6 +67,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Dedicated SteamPipe publisher. Requires --role publisher or admin.
+    Steam {
+        #[command(subcommand)]
+        operation: steam::Operation,
+    },
+    /// Show active delivery channels and assignment history.
+    Channels {
+        #[arg(value_parser = project_name)]
+        project: String,
+    },
+    /// Download the exact package linked to a channel assignment.
+    Fetch {
+        assignment: Uuid,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Create a certificate, private key and administrator token
     Init {
         /// Additional DNS name or IP address for the server certificate
@@ -205,6 +222,8 @@ impl Cli {
             | Action::Projects
             | Action::Diagnostics { .. }
             | Action::Game { .. }
+            | Action::Channels { .. }
+            | Action::Fetch { .. }
             | Action::Errors { .. }
             | Action::Changes { .. }
             | Action::Tests { .. }
@@ -263,6 +282,28 @@ pub async fn execute() -> Result<()> {
     let role = args.client_role()?;
     let api = Api::new(&args.data_dir, args.server, role)?;
     let run: Run = match args.action {
+        Action::Steam { operation } => {
+            ensure!(
+                matches!(args.role, Some(Role::Publisher | Role::Admin)),
+                "specify --role publisher or admin"
+            );
+            return steam::execute(&api, &args.data_dir, operation).await;
+        }
+        Action::Channels { project } => {
+            return print_data(
+                api.get("channels").query(&[("project", project)]),
+                args.json,
+            )
+            .await;
+        }
+        Action::Fetch { assignment, out } => {
+            let (sha256, size) = api.fetch(assignment, &out).await?;
+            println!(
+                "{}",
+                serde_json::json!({"assignment":assignment.to_string(),"sha256":sha256,"size":size,"out":out})
+            );
+            return Ok(());
+        }
         Action::Mcp => return mcp::serve(&api, role).await,
         Action::Projects => return print_data(api.get("projects"), args.json).await,
         Action::Start {
@@ -499,16 +540,46 @@ impl Api {
     }
 
     async fn download(&self, id: Uuid, path: &str, out: &Path) -> Result<(String, u64)> {
+        self.transfer(
+            self.get(&format!("runs/{id}/artifact"))
+                .query(&[("path", path)]),
+            out,
+            None,
+        )
+        .await
+    }
+
+    async fn fetch(&self, id: Uuid, out: &Path) -> Result<(String, u64)> {
+        let record: serde_json::Value = response(
+            self.get(&format!("channels/{id}"))
+                .timeout(Duration::from_secs(1800)),
+        )
+        .await?;
+        let expected = record["sha256"]
+            .as_str()
+            .context("missing assignment hash")?;
+        self.transfer(
+            self.get(&format!("channels/{id}/download")),
+            out,
+            Some(expected),
+        )
+        .await
+    }
+
+    async fn transfer(
+        &self,
+        request: RequestBuilder,
+        out: &Path,
+        expected: Option<&str>,
+    ) -> Result<(String, u64)> {
         use sha2::{Digest, Sha256};
         use tokio::io::AsyncWriteExt;
 
         ensure!(!out.try_exists()?, "destination already exists");
         let out = std::path::absolute(out)?;
         let parent = out.parent().context("missing output directory")?;
-        let mut response = self
-            .get(&format!("runs/{id}/artifact"))
-            .query(&[("path", path)])
-            .timeout(Duration::from_secs(120))
+        let mut response = request
+            .timeout(Duration::from_secs(7200))
             .send()
             .await?
             .error_for_status()?;
@@ -519,6 +590,10 @@ impl Api {
             .to_str()?
             .to_owned();
         let size = response.content_length().context("missing artifact size")?;
+        ensure!(
+            expected.is_none_or(|value| value == hash),
+            "unexpected assignment digest"
+        );
         let (file, stage) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
         let mut file = tokio::fs::File::from_std(file);
         let mut digest = Sha256::new();

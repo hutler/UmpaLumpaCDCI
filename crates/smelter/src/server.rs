@@ -1,5 +1,6 @@
 mod ai;
 mod artifacts;
+mod channels;
 mod checks;
 mod diagnostics;
 mod events;
@@ -153,6 +154,7 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .route("/pipelines", post(submit))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_admin));
     let protected = Router::new()
+        .merge(channels::routes())
         .merge(projects::routes())
         .route("/runs", get(list))
         .route("/runs/{id}", get(status))
@@ -218,6 +220,7 @@ async fn css() -> impl IntoResponse {
     )
 }
 
+#[derive(Debug)]
 struct Error(StatusCode, &'static str);
 
 impl IntoResponse for Error {
@@ -235,6 +238,12 @@ impl From<anyhow::Error> for Error {
 
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
+        Self::from(anyhow::Error::from(error))
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
         Self::from(anyhow::Error::from(error))
     }
 }
@@ -389,9 +398,23 @@ async fn connect(
         .agent(bearer(&headers)?)
         .await?
         .ok_or(UNAUTHORIZED)?;
-    Ok(ws
+    use smelter_protocol::{PROTOCOL_HEADER, WIRE_VERSION, compatible};
+    if !compatible(
+        headers
+            .get_all(PROTOCOL_HEADER)
+            .iter()
+            .map(|h| h.as_bytes()),
+    ) {
+        return Err(Error(StatusCode::CONFLICT, "incompatible agent protocol"));
+    }
+    let mut response = ws
         .max_message_size(1024 * 1024)
-        .on_upgrade(move |socket| session::handle(socket, app, agent)))
+        .on_upgrade(move |socket| session::handle(socket, app, agent));
+    response.headers_mut().insert(
+        PROTOCOL_HEADER,
+        header::HeaderValue::from_static(WIRE_VERSION),
+    );
+    Ok(response)
 }
 
 async fn list(State(app): State<Shared>) -> Result<Json<Vec<Run>>, Error> {

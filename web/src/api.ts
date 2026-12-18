@@ -52,6 +52,19 @@ export interface LogChunk {
 
 export interface Access {role: 'reader'|'operator'|'publisher'|'admin'; ai: boolean}
 export interface Project {name: string; publish: boolean}
+export const channels = {
+  'latest-green':'Latest Green', development:'Development', qa:'QA', playtest:'Playtest',
+  'release-candidate':'Release Candidate',
+} as const;
+export type Channel = keyof typeof channels;
+export interface Delivery {
+  id: string; project: string; channel: Channel; action:'assign'|'rollback'|'clear'|'auto';
+  run_id: string; attempt_id: string; pipeline_id: string; package: string; sha256: string;
+  size: number; active: boolean; available: boolean; created_at: number; actor: string;
+}
+export type Change = {
+  project:string; channel:Channel; expected_id:string|null; request_id:string; confirm:true;
+} & ({action:'assign';run_id:string;sha256:string}|{action:'rollback';target_id:string}|{action:'clear'});
 export interface Preview {before: string; after: string; expires: number; signature: string}
 export interface Answer {hypothesis: string; remaining_requests: number; preview?: Preview}
 interface Evidence {log_line: number; web_url: string; offset: number}
@@ -108,6 +121,26 @@ export function client(token: string) {
 
   return {
     access: () => request<Access>('access'),
+    deliveries: (project: string) => request<Delivery[]>('channels?project=' + encodeURIComponent(project)),
+    change: (change: Change) => request<Delivery>('channels','POST',JSON.stringify(change)),
+    channelFile: async (item: Delivery) => {
+      const res = await fetch('/api/v1/channels/' + encodeURIComponent(item.id) + '/download', {
+        headers: {Authorization:'Bearer ' + token}, redirect:'error', cache:'no-store',
+        signal: AbortSignal.timeout(7200000),
+      });
+      if (!res.ok || res.headers.get('x-smelter-sha256') !== item.sha256 ||
+          Number(res.headers.get('content-length')) !== item.size) throw Error('Package unavailable or changed');
+      const blob = await res.blob();
+      if (blob.size !== item.size) throw Error('Incomplete package');
+      // Avoid loading multi-gigabyte packages into the JS heap. The server
+      // rehashes the complete file before streaming even for large transfers.
+      if (item.size <= 128*1024*1024) {
+        const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+        const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,'0')).join('');
+        if (hash !== item.sha256) throw Error('Package checksum mismatch');
+      }
+      return blob;
+    },
     projects: () => request<Project[]>('projects'),
     build: (name: string) => request<{runs: Run[]}>('projects/' + encodeURIComponent(name) + '/start', 'POST'),
     report: (id: string) => request<Report>('runs/' + id + '/diagnostics'),

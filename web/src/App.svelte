@@ -2,12 +2,15 @@
   import { tick, onDestroy } from 'svelte';
   import Diagnostics from './Diagnostics.svelte';
   import GameReport from './GameReport.svelte';
+  import Delivery from './Delivery.svelte';
+  import Templates from './Templates.svelte';
   import type { Access, Project } from './api.ts';
   import { active, client, commandText, parseCommand, type Artifact, type Run, type Snapshot } from './api.ts';
 
   let password = $state('');
   let access = $state<Access>();
-  let projects = $state<Project[]>([]);
+  let catalog = $state<Project[]>([]);
+  const projects = $derived(catalog.filter(p=>!p.publish));
   let project = $state('');
   let focused = $state<{offset: number; text: string}>();
   let api = $state<ReturnType<typeof client>>();
@@ -23,6 +26,15 @@
   let shortened = $state(false);
   let output = $state<HTMLPreElement>();
   let editing = $state(false);
+  let page = $state<'Runs'|'Channels'|'Templates'>('Runs');
+  let queue = $state(false);
+  let notices = $state<{text:string;id:string}[]>([]);
+  let inbox = $state(false);
+  let unread = $state(0);
+  function notify(text:string, id:string) {
+    notices = [{text,id},...notices].slice(0,20);
+    if (!inbox) unread = Math.min(20,unread+1);
+  }
   let command = $state('');
   let timer: ReturnType<typeof setTimeout>;
   let generation = 0;
@@ -43,7 +55,7 @@
     void act(async () => {
       const session = client(password.trim());
       access = await session.access();
-      projects = (await session.projects()).filter(p => !p.publish);
+      catalog = await session.projects();
       project = projects[0]?.name ?? '';
       runs = await session.list();
       api = session;
@@ -53,6 +65,8 @@
   }
 
   function selectRun(id?: string) {
+    page = 'Runs';
+    inbox = false;
     clearTimeout(timer);
     generation++;
     log = '';
@@ -97,6 +111,10 @@
     try {
       const list = await api.list();
       if (generation !== epoch) return;
+      for (const r of list.slice().reverse()) {
+        if (!active(r.status) && !runs.some(old => old.run_id === r.run_id && old.status === r.status))
+          notify((r.name || 'Run') + ' · ' + r.status, r.run_id);
+      }
       runs = list;
       if (!id && runs.length) id = runs[0].run_id;
       if (id && !done) {
@@ -200,6 +218,21 @@
   </main>
 {:else}
   <main>
+    <div class="tabs">
+      {#each ['Runs','Channels','Templates'] as name}
+        <button aria-pressed={page===name} onclick={() => { page=name as typeof page; inbox=false; editing=false; }}>{name}</button>
+      {/each}
+      <small>{access?.role}</small>
+      <button aria-expanded={inbox} onclick={() => {inbox=!inbox; unread=0;}}>Alerts{unread ? ' · '+unread : ''}</button>
+    </div>
+    {#if inbox}
+      <div class="compose notices">
+        <h2>Session alerts</h2>
+        {#each notices as notice}
+          <button class="plain" onclick={() => navigate(notice.id)}>{notice.text} · {notice.id.slice(0,8)} →</button>
+        {:else}<p>Run results and channel changes will appear here.</p>{/each}
+      </div>
+    {/if}
     {#if editing}
       {#if projects.length}
         <form class="compose" onsubmit={e => { e.preventDefault(); buildProject(); }}>
@@ -224,11 +257,19 @@
     {/if}
     {#if error}<p role="alert">{error}</p>{/if}
     {#if disconnected}<p role="alert">{disconnected} Retrying…</p>{/if}
+    {#if page==='Channels' && access}
+      <Delivery {api} projects={catalog} {access} {navigate} {notify} />
+    {:else if page==='Templates'}
+      <Templates />
+    {:else}
     <div class="workspace">
       <aside>
-        <h2>Recent runs</h2>
+        <div class="summary">
+          <h2>{queue ? 'Active runs' : 'Recent runs'}</h2>
+          <button class="plain" onclick={() => queue=!queue}>{queue ? 'Show all' : 'Queue · '+runs.filter(r=>active(r.status)).length}</button>
+        </div>
         <nav>
-          {#each runs as run (run.run_id)}
+          {#each runs.filter(r=>!queue || active(r.status)) as run (run.run_id)}
             <a href={'/runs/' + run.run_id} aria-current={selected?.run_id === run.run_id ? 'page' : undefined}
               onclick={e => {
                 if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
@@ -241,7 +282,7 @@
               <small>{new Date(run.created_at).toLocaleString()}</small>
             </a>
           {:else}
-            <p>No runs yet</p>
+            <p>{queue ? 'Queue is empty' : 'No runs yet'}</p>
           {/each}
         </nav>
       </aside>
@@ -335,9 +376,18 @@
       {:else}
         <section class="empty">
           <h1>{runs.length ? 'Opening run…' : 'Queue your first build'}</h1>
-          {#if !runs.length}<p>Choose New run or run a command from the CLI.</p>{/if}
+          {#if !runs.length}<p>{access?.role==='reader' ? 'Waiting for the first run.' : 'Choose New run or run a command from the CLI.'}</p>{/if}
         </section>
       {/if}
     </div>
+    {/if}
   </main>
 {/if}
+<style>
+  .tabs {display:flex; align-items:center; gap:5px; margin:-10px 0 25px; border-bottom:1px solid var(--line)}
+  .tabs small {margin-left:auto; text-transform:capitalize}
+  .tabs button {background:transparent; color:var(--muted); border:0; border-radius:0; padding-block:14px}
+  .tabs button[aria-pressed=true], .tabs button[aria-expanded=true] {color:var(--accent);box-shadow:inset 0 -2px var(--accent)}
+  .notices button {display:block; text-align:left}
+  @media(max-width:520px){.tabs small{display:none}.tabs button{padding-inline:6px}.tabs button:last-child{margin-left:auto}}
+</style>

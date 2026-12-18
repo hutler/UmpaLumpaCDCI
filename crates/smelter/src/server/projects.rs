@@ -67,6 +67,10 @@ struct Project {
 }
 
 impl Access {
+    pub(super) fn registered(&self, name: &str) -> bool {
+        self.projects.contains_key(name)
+    }
+
     pub(super) fn load(dir: &Path, admin: &str, reader: &str) -> Result<Self> {
         let read = |name: &str| -> Result<String> {
             let path = dir.join(name);

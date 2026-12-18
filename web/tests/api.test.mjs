@@ -1,6 +1,42 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { active, client, commandText, parseCommand } from '../src/api.ts';
+import {createHash} from 'node:crypto';
+
+test('QA downloads bind the selected version, byte count and content hash',async t=>{
+  const sha256=createHash('sha256').update('abc').digest('hex');
+  const row={id:'old',size:3,sha256};
+  let content='abc';
+  t.mock.method(globalThis,'fetch',async (url,opts)=>{
+    assert.equal(url,'/api/v1/channels/old/download');
+    assert.equal(opts.headers.Authorization,'Bearer reader');
+    assert.equal(opts.redirect,'error');
+    return new Response(content,{headers:{'x-smelter-sha256':sha256,'content-length':'3'}});
+  });
+  const api=client('reader');
+  assert.equal(await (await api.channelFile(row)).text(),'abc');
+  await assert.rejects(api.channelFile({...row,sha256:'bad'}));
+  content='def';
+  await assert.rejects(api.channelFile(row),/checksum/);
+  content='ab';
+  await assert.rejects(api.channelFile(row),/Incomplete/);
+});
+
+test('channel history and confirmed rollback preserve the reviewed head and request ID',async t=>{
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async (url,opts)=>{
+    calls.push([url,opts.method,opts.body && JSON.parse(opts.body)]);
+    return Response.json([]);
+  });
+  const api=client('publisher');
+  const change={project:'tide',channel:'qa',action:'rollback',target_id:'old',expected_id:'current',request_id:'unique',confirm:true};
+  await api.deliveries('demo/test');
+  await api.change(change);
+  assert.deepEqual(calls,[
+    ['/api/v1/channels?project=demo%2Ftest','GET',undefined],
+    ['/api/v1/channels','POST',change],
+  ]);
+});
 
 test('game evidence uses authorized reads and checks the expected artifact digest', async t => {
   const file={path:'screen.png',sha256:'abc',size:3};
