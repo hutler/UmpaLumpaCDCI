@@ -223,6 +223,7 @@ pub(super) async fn start(app: Shared, dir: &Path) -> Result<Router<Shared>> {
     }
     let settings: Settings = serde_json::from_slice(&fs::read(path)?)?;
     let publishers = checks::load(dir)?;
+    let model_token = super::model_token_digest(dir)?;
     let mut ids = HashSet::new();
     let mut scopes = HashSet::new();
     let mut destinations = HashSet::new();
@@ -264,6 +265,8 @@ pub(super) async fn start(app: Shared, dir: &Path) -> Result<Router<Shared>> {
                 !value.is_empty()
                     && hash != app.admin
                     && hash != app.reader
+                    && !app.access.is_role_token(&hash)
+                    && model_token.as_ref() != Some(&hash)
                     && !publishers.iter().any(|p| p.token_fingerprint == hash),
                 "invalid or reused event credential"
             );

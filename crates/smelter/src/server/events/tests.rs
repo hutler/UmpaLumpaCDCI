@@ -13,6 +13,8 @@ async fn app(dir: &Path) -> Result<Shared> {
         store,
         admin: digest("admin"),
         reader: digest("reader"),
+        access: Default::default(),
+        model: Default::default(),
         online: Default::default(),
         changes: watch::channel(()).0,
     }))
@@ -265,7 +267,7 @@ async fn skipped_pr_can_return_but_published_target_is_never_reopened() -> Resul
         .fetch_one(pool)
     };
     assert_eq!(pending().await?, 1);
-    sqlx::query("INSERT INTO pipelines VALUES('p','{}',1)")
+    sqlx::query("INSERT INTO pipelines(pipeline_id,plan,created_at) VALUES('p','{}',1)")
         .execute(pool)
         .await?;
     sqlx::query("UPDATE event_targets SET pipeline_id='p'")
@@ -337,6 +339,21 @@ async fn github_hook_route_authenticates_body_and_branch_before_submitting() -> 
         "version: 1\nsources:\n- kind: git\n  path: code\n  url: https://github.com/acme/game.git\njobs:\n  test:\n    command: [test]\n",
     )?;
     fs::write(dir.path().join("hook.secret"), "case sensitive secret")?;
+    fs::write(dir.path().join("ai.token"), "model-credential-123\n")?;
+    fs::write(dir.path().join("copy.token"), "model-credential-123")?;
+    for field in ["read_token_file", "secret_file"] {
+        let mut rule = json!({
+            "kind":"github_push","source":"code","repository":"acme/game","branch":"main",
+            "file":"pipeline.yml","id":"push","secret_file":"hook.secret"
+        });
+        rule[field] = json!("copy.token");
+        fs::write(
+            dir.path().join("events.json"),
+            json!({"triggers":[rule]}).to_string(),
+        )?;
+        let err = start(server.clone(), dir.path()).await.unwrap_err();
+        assert!(err.to_string().contains("reused event credential"));
+    }
     fs::write(
         dir.path().join("events.json"),
         serde_json::to_string(&json!({"triggers":[{

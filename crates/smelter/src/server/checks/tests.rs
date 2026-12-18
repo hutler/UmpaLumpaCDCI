@@ -66,6 +66,16 @@ fn rejects_unsafe_destinations_and_shared_credentials() -> Result<()> {
     fs::write(dir.path().join("reader"), "checks-only\n")?;
     fs::write(dir.path().join("writer"), "checks-only")?;
     assert!(load(dir.path()).is_err());
+    fs::write(dir.path().join("reader"), "read-only")?;
+    for name in ["operator.token", "publisher.token", "ai.token"] {
+        let path = dir.path().join(name);
+        fs::write(&path, "read-only\n")?;
+        assert!(load(dir.path()).is_err(), "reader reused {name}");
+        fs::write(&path, "checks-only\n")?;
+        assert!(load(dir.path()).is_err(), "writer reused {name}");
+        fs::write(&path, format!("unique-{name}"))?;
+        load(dir.path())?;
+    }
     Ok(())
 }
 

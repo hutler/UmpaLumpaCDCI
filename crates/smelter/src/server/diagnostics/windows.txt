@@ -1,0 +1,10 @@
+Microsoft Build Engine
+1>.\game\Source\Main.cpp(42,9): error C2065: 'hero': undeclared identifier
+1>game/Source/Main.cpp(42,9): error C2065: 'hero': undeclared identifier
+2>C:\Build Root\Game\Header.h(15): fatal error C1083: Cannot open include file
+LINK : fatal error LNK1104: cannot open file 'engine.lib'
+Assets\Scripts\Move.cs(4,17): error CS0103: The name 'foo' does not exist
+UATHelper: Packaging (Windows): LogCook: Error: [AssetLog] C:\Game\Content\Bad.uasset: Cannot save asset
+[2026.01.05-12.14.20:101][ 12]LogBlueprint: Error: Blueprint compilation failed
+AutomationTool: ERROR: Cook failed
+LogAutomationController: Display: Test Completed. Result={Fail} Name={Smoke} Path={Game.Smoke}

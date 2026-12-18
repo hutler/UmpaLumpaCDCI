@@ -84,3 +84,6 @@ pre { background: #0a0d11; padding: 18px; height: clamp(250px, 56vh, 800px); ove
   .terminal { margin-top: 14px }
   .compose div { flex-wrap: wrap }
 }
+#evidence pre {height: auto; max-height: 270px}
+#evidence pre::first-line {color: var(--accent)}
+.compose select {flex:1; min-width:0; background:#0c0f13; color:inherit; font:inherit; border:1px solid var(--line); border-radius:7px; padding:9px 12px}

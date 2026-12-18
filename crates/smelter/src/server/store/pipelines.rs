@@ -75,7 +75,15 @@ impl Store {
 
     pub(in crate::server) async fn submit_tx(
         tx: &mut SqliteConnection,
+        plan: Plan,
+    ) -> Result<Pipeline> {
+        Self::submit_project(tx, plan, None).await
+    }
+
+    pub(in crate::server) async fn submit_project(
+        tx: &mut SqliteConnection,
         mut plan: Plan,
+        project: Option<&str>,
     ) -> Result<Pipeline> {
         let pipeline_id = id();
         let created_at = now_ms();
@@ -95,10 +103,11 @@ impl Store {
             engine.run_id = run_id;
             engine.sha256 = sha256;
         }
-        sqlx::query("INSERT INTO pipelines(pipeline_id,plan,created_at) VALUES (?,?,?)")
+        sqlx::query("INSERT INTO pipelines(pipeline_id,plan,created_at,project) VALUES (?,?,?,?)")
             .bind(&pipeline_id)
             .bind(serde_json::to_string(&plan)?)
             .bind(created_at)
+            .bind(project)
             .execute(&mut *tx)
             .await?;
         let ids: BTreeMap<_, _> = plan.jobs.keys().map(|name| (name, id())).collect();

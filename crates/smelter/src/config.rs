@@ -104,7 +104,7 @@ fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T> {
     yaml::from_value(value).with_context(|| format!("invalid schema in {}", file.display()))
 }
 
-fn identifier(name: &str) -> bool {
+pub fn identifier(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -144,6 +144,28 @@ pub fn load(file: &Path, name: Option<&str>, params: &[String]) -> Result<Plan> 
 }
 
 pub fn triggered(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -> Result<Plan> {
+    let mut plan = compile(file, name, params, pin)?;
+    for source in &mut plan.sources {
+        if !source.revision.is_empty() {
+            continue;
+        }
+        source.revision = match source.kind.as_str() {
+            "git" => git::resolve(source)?,
+            "lode" => lode::resolve(source)?,
+            _ => bail!("unknown source type"),
+        };
+    }
+    plan.config_hash = hash(&plan)?;
+    validate(&plan)?;
+    Ok(plan)
+}
+
+/// Check a single-file proposal without allowing model output to trigger any VCS calls.
+pub fn preview(file: &Path) -> Result<Plan> {
+    compile(file, None, &[], Pin::Schedule)
+}
+
+fn compile(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -> Result<Plan> {
     let file = file
         .canonicalize()
         .with_context(|| format!("cannot open {}", file.display()))?;
@@ -208,7 +230,7 @@ pub fn triggered(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -
         }
         jobs.insert(id, job);
     }
-    let mut plan = Plan {
+    let plan = Plan {
         version,
         engine,
         isolated,
@@ -218,19 +240,6 @@ pub fn triggered(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -
         config_hash: String::new(),
     };
     validate_schema(&plan)?;
-    // Reject malformed graphs, paths and source addresses before touching a VCS.
-    for source in &mut plan.sources {
-        if !source.revision.is_empty() {
-            continue;
-        }
-        source.revision = match source.kind.as_str() {
-            "git" => git::resolve(source)?,
-            "lode" => lode::resolve(source)?,
-            _ => bail!("unknown source type"),
-        };
-    }
-    plan.config_hash = hash(&plan)?;
-    validate(&plan)?;
     Ok(plan)
 }
 

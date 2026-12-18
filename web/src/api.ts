@@ -35,6 +35,28 @@ export interface LogChunk {
   eof: boolean;
 }
 
+export interface Access {role: 'reader'|'operator'|'publisher'|'admin'; ai: boolean}
+export interface Project {name: string; publish: boolean}
+export interface Preview {before: string; after: string; expires: number; signature: string}
+export interface Answer {hypothesis: string; remaining_requests: number; preview?: Preview}
+interface Evidence {log_line: number; web_url: string; offset: number}
+export interface Report {
+  project: string | null;
+  baseline_run_id: string | null;
+  truncated: boolean;
+  baseline_truncated: boolean;
+  log_missing: boolean;
+  errors: (Evidence & {
+    tool: string; severity: string; code: string | null; message: string;
+    file: string | null; line: number | null; column: number | null;
+    is_new: boolean | null; count: number;
+  })[];
+  changes: {path: string; kind: string; from: string | null; to: string | null}[];
+  tests: (Evidence & {name: string; status: string})[];
+  metrics: {error_count: number; warning_count: number; duration_ms: number | null;
+    tests_passed: number; tests_failed: number; tests_skipped: number};
+}
+
 export function active(status: Status) {
   return status === 'queued' || status === 'running' || status === 'cancelling';
 }
@@ -62,14 +84,22 @@ export function client(token: string) {
       },
       cache: 'no-store',
       redirect: 'error',
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(path.endsWith('/ask') ? 100000 : 30000),
     });
-    if (response.status === 401 || response.status === 403) throw Error('Access denied. Check the administrator token.');
+    if (response.status === 401 || response.status === 403) throw Error('Access denied. Check your token and permissions.');
     if (!response.ok) throw Error((await response.text()) || response.statusText);
     return response.json();
   }
 
   return {
+    access: () => request<Access>('access'),
+    projects: () => request<Project[]>('projects'),
+    build: (name: string) => request<{runs: Run[]}>('projects/' + encodeURIComponent(name) + '/start', 'POST'),
+    report: (id: string) => request<Report>('runs/' + id + '/diagnostics'),
+    ask: (id: string, question: string, yaml: boolean) =>
+      request<Answer>('runs/' + id + '/ask', 'POST', JSON.stringify({question, yaml})),
+    apply: (name: string, preview: Preview) =>
+      request<{sha256: string}>('projects/' + encodeURIComponent(name) + '/apply', 'POST', JSON.stringify({preview, confirm: true})),
     list: () => request<Run[]>('runs'),
     status: (id: string) => request<Run>('runs/' + id),
     logs: (id: string, offset: number) => request<LogChunk>('runs/' + id + '/log?offset=' + offset),

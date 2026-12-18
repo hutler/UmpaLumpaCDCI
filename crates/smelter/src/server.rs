@@ -1,6 +1,9 @@
+mod ai;
 mod artifacts;
 mod checks;
+mod diagnostics;
 mod events;
+mod projects;
 mod session;
 mod store;
 
@@ -30,7 +33,23 @@ use tokio::{
     sync::watch,
 };
 
+use projects::{Access, FORBIDDEN, Role};
 use store::{Store, digest, secret};
+
+const ROLE_TOKENS: [&str; 4] = [
+    "admin.token",
+    "reader.token",
+    "operator.token",
+    "publisher.token",
+];
+
+fn model_token_digest(dir: &Path) -> Result<Option<String>> {
+    let path = dir.join("ai.token");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(digest(fs::read_to_string(path)?.trim())))
+}
 
 pub fn init(dir: &Path, host: &str) -> Result<()> {
     let mut names = vec!["localhost".to_owned(), "127.0.0.1".into(), "::1".into()];
@@ -48,6 +67,8 @@ pub fn init(dir: &Path, host: &str) -> Result<()> {
     let files = [
         ("admin.token", secret()),
         ("reader.token", secret()),
+        ("operator.token", secret()),
+        ("publisher.token", secret()),
         ("key.pem", identity.signing_key.serialize_pem()),
         ("cert.pem", identity.cert.pem()),
     ];
@@ -85,6 +106,8 @@ struct App {
     store: Store,
     admin: String,
     reader: String,
+    model: ai::Model,
+    access: Access,
     online: tokio::sync::Mutex<std::collections::HashSet<String>>,
     changes: watch::Sender<()>,
 }
@@ -112,8 +135,12 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         reader.trim().len() >= 32 && reader.trim() != token.trim(),
         "invalid read-only token"
     );
+    let access = Access::load(dir, token.trim(), reader.trim())?;
+    let store = Store::open(dir).await?;
     let app = Arc::new(App {
-        store: Store::open(dir).await?,
+        model: ai::Model::load(dir, store.pool.clone()).await,
+        access,
+        store,
         admin: digest(token.trim()),
         reader: digest(reader.trim()),
         online: Default::default(),
@@ -121,16 +148,22 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
     });
     let admin = Router::new()
         .route("/tokens", post(issue))
-        .route("/runs", get(list).post(start))
+        .route("/runs", post(start))
+        .route("/pipelines", post(submit))
+        .route_layer(middleware::from_fn_with_state(app.clone(), require_admin));
+    let protected = Router::new()
+        .merge(projects::routes())
+        .route("/runs", get(list))
         .route("/runs/{id}", get(status))
         .route("/runs/{id}/cancel", post(cancel))
         .route("/runs/{id}/log", get(log))
-        .route("/pipelines", get(pipelines).post(submit))
+        .route("/pipelines", get(pipelines))
         .route("/pipelines/{id}", get(details))
         .route("/pipelines/{id}/retry", post(retry))
-        .route_layer(middleware::from_fn_with_state(app.clone(), require_admin));
+        .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
     checks::spawn(app.store.pool.clone(), dir).await?;
     let api = admin
+        .merge(protected)
         .merge(events::start(app.clone(), dir).await?)
         .merge(artifacts::routes())
         .route("/register", post(register))
@@ -220,18 +253,44 @@ async fn require_admin(
     req: Request,
     next: Next,
 ) -> Result<Response, Error> {
-    let read = req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD;
-    if !(read && can_read(&app, req.headers())) && digest(bearer(req.headers())?) != app.admin {
+    match role(&app, req.headers())? {
+        Role::Admin => Ok(next.run(req).await),
+        Role::Reader => Err(UNAUTHORIZED),
+        _ => Err(FORBIDDEN),
+    }
+}
+
+fn role(app: &App, headers: &HeaderMap) -> Result<Role, Error> {
+    let key = digest(bearer(headers)?);
+    if key == app.admin {
+        Ok(Role::Admin)
+    } else if key == app.reader {
+        Ok(Role::Reader)
+    } else {
+        app.access.role(&key).ok_or(UNAUTHORIZED)
+    }
+}
+
+async fn authorize(
+    State(app): State<Shared>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, Error> {
+    let role = role(&app, req.headers())?;
+    if role == Role::Reader
+        && !matches!(
+            *req.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD
+        )
+    {
         return Err(UNAUTHORIZED);
     }
+    req.extensions_mut().insert(role);
     Ok(next.run(req).await)
 }
 
 fn can_read(app: &App, headers: &HeaderMap) -> bool {
-    bearer(headers).is_ok_and(|token| {
-        let token = digest(token);
-        token == app.reader || token == app.admin
-    })
+    role(app, headers).is_ok()
 }
 
 async fn pipelines(State(app): State<Shared>) -> Result<Json<Vec<Pipeline>>, Error> {
@@ -281,20 +340,24 @@ struct RetryOptions {
 
 async fn retry(
     State(app): State<Shared>,
+    axum::Extension(role): axum::Extension<Role>,
     Id(id): Id<String>,
     Query(opts): Query<RetryOptions>,
 ) -> Result<Json<Pipeline>, Error> {
     let saved = app.store.pipeline(&id).await?.ok_or(MISSING)?;
+    let access = projects::permission(&app, role, &id).await?;
     if !saved.status.is_terminal() {
         return Err(Error(StatusCode::CONFLICT, "pipeline is still active"));
     }
-    if !opts.confirm_publish && saved.plan.jobs.values().any(|job| job.publish) {
+    if !opts.confirm_publish
+        && (access.publishing || saved.plan.jobs.values().any(|job| job.publish))
+    {
         return Err(Error(
             StatusCode::CONFLICT,
             "verify external publication status before retrying with --confirm-publish",
         ));
     }
-    queue(app, saved.plan).await
+    projects::schedule(&app, role, saved.plan, access).await
 }
 
 async fn issue(State(app): State<Shared>) -> Result<Json<Token>, Error> {
@@ -347,7 +410,15 @@ async fn status(State(app): State<Shared>, Id(id): Id<String>) -> Result<Json<Ru
     Ok(Json(app.store.get(&id).await?.ok_or(MISSING)?))
 }
 
-async fn cancel(State(app): State<Shared>, Id(id): Id<String>) -> Result<Json<Run>, Error> {
+async fn cancel(
+    State(app): State<Shared>,
+    axum::Extension(role): axum::Extension<Role>,
+    Id(id): Id<String>,
+) -> Result<Json<Run>, Error> {
+    if role != Role::Admin {
+        let run = app.store.get(&id).await?.ok_or(MISSING)?;
+        projects::permission(&app, role, run.pipeline_id.as_deref().ok_or(FORBIDDEN)?).await?;
+    }
     let run = app.store.cancel(&id).await?.ok_or(MISSING)?;
     app.changes.send_replace(());
     Ok(Json(run))

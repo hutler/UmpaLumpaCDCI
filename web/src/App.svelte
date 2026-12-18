@@ -1,8 +1,14 @@
 <script lang="ts">
   import { tick, onDestroy } from 'svelte';
+  import Diagnostics from './Diagnostics.svelte';
+  import type { Access, Project } from './api.ts';
   import { active, client, commandText, parseCommand, type Artifact, type Run, type Snapshot } from './api.ts';
 
   let password = $state('');
+  let access = $state<Access>();
+  let projects = $state<Project[]>([]);
+  let project = $state('');
+  let focused = $state<{offset: number; text: string}>();
   let api = $state<ReturnType<typeof client>>();
   let busy = $state(false);
   let error = $state('');
@@ -35,6 +41,9 @@
   function signIn() {
     void act(async () => {
       const session = client(password.trim());
+      access = await session.access();
+      projects = (await session.projects()).filter(p => !p.publish);
+      project = projects[0]?.name ?? '';
       runs = await session.list();
       api = session;
       password = '';
@@ -46,6 +55,7 @@
     clearTimeout(timer);
     generation++;
     log = '';
+    focused = undefined;
     snapshot = undefined;
     artifacts = [];
     loading = true;
@@ -54,6 +64,25 @@
     selected = runs.find(r => r.run_id === id);
     error = disconnected = '';
     if (api) void poll(generation, id);
+    const position = new URLSearchParams(location.search).get('offset');
+    if (position && /^\d+$/.test(position) && id) void focusLog(id, Number(position));
+  }
+
+  async function focusLog(id: string, position: number) {
+    const epoch = generation;
+    try {
+      const chunk = await api!.logs(id, position);
+      if (epoch !== generation) return;
+      focused = {offset: position, text: chunk.text.split('\n').slice(0, 7).join('\n')};
+      await tick();
+      document.getElementById('evidence')?.scrollIntoView({block:'center'});
+    } catch (e) { if (epoch === generation) error = message(e); }
+  }
+
+  function showEvidence(position: number) {
+    if (!selected) return;
+    history.pushState(null, '', '/runs/' + selected.run_id + '?offset=' + position);
+    void focusLog(selected.run_id, position);
   }
 
   function navigate(id: string) {
@@ -114,6 +143,15 @@
     });
   }
 
+  function buildProject() {
+    void act(async () => {
+      const result = await api!.build(project);
+      editing = false;
+      runs = [...result.runs, ...runs.filter(r => !result.runs.some(s => s.run_id === r.run_id))];
+      navigate(result.runs[0].run_id);
+    });
+  }
+
   function cancel(id: string) {
     void act(async () => {
       const result = await api!.cancel(id);
@@ -139,9 +177,11 @@
   </div>
   {#if api}
     <button class="plain" onclick={() => location.reload()}>Sign out</button>
+    {#if access?.role === 'admin' || (access?.role !== 'reader' && projects.length)}
     <button class="primary" onclick={() => { editing = !editing; error = ''; }}>
       {editing ? 'Close' : '+ New run'}
     </button>
+    {/if}
   {/if}
 </header>
 
@@ -150,8 +190,8 @@
     <form onsubmit={e => { e.preventDefault(); signIn(); }}>
       <div class="eyebrow">Build server</div>
       <h1>Connect to Smelter</h1>
-      <p>Enter the token from <code>admin.token</code> in your server directory. It stays in memory until you refresh or close this tab.</p>
-      <label for="token">Administrator token</label>
+      <p>Use your server access token. It stays in memory until you refresh or close this tab.</p>
+      <label for="token">Access token</label>
       <input id="token" autocomplete="off" type="password" required bind:value={password} />
       {#if error}<p role="alert">{error}</p>{/if}
       <button class="primary" disabled={busy || !password.trim()}>{busy ? 'Connecting…' : 'Connect →'}</button>
@@ -160,6 +200,18 @@
 {:else}
   <main>
     {#if editing}
+      {#if projects.length}
+        <form class="compose" onsubmit={e => { e.preventDefault(); buildProject(); }}>
+          <label for="project">Registered project</label>
+          <div>
+            <select id="project" bind:value={project}>
+              {#each projects as item}<option value={item.name}>{item.name}</option>{/each}
+            </select>
+            <button disabled={busy} class="primary">Start pipeline</button>
+          </div>
+        </form>
+      {/if}
+      {#if access?.role === 'admin'}
       <form class="compose" onsubmit={e => { e.preventDefault(); start(); }}>
         <label for="command">Command and arguments as a JSON array</label>
         <div>
@@ -167,6 +219,7 @@
           <button disabled={busy} class="primary">Queue run</button>
         </div>
       </form>
+      {/if}
     {/if}
     {#if error}<p role="alert">{error}</p>{/if}
     {#if disconnected}<p role="alert">{disconnected} Retrying…</p>{/if}
@@ -197,7 +250,7 @@
           <div class="detail">
             <h1>{selected.name ?? 'Run'} <code>{selected.run_id.slice(0, 8)}</code></h1>
             <span class="badge {selected.status}">{selected.status}</span>
-            {#if selected.status === 'running' || selected.status === 'queued'}
+            {#if access?.role !== 'reader' && (selected.status === 'running' || selected.status === 'queued')}
               <button disabled={busy} class="danger" onclick={() => cancel(selected!.run_id)}>Cancel run</button>
             {/if}
           </div>
@@ -251,6 +304,20 @@
                 </details>
               {/each}
             </div>
+          {/if}
+          {#if focused}
+            <div class="terminal" id="evidence">
+              <div class="summary">
+                <h2>Log excerpt · byte {focused.offset}</h2>
+                <button class="plain" onclick={() => navigate(selected!.run_id)}>Close</button>
+              </div>
+              <pre>{focused.text}</pre>
+            </div>
+          {/if}
+          {#if access && !active(selected.status)}
+            {#key selected.run_id}
+              <Diagnostics {api} {access} {projects} id={selected.run_id} {navigate} {showEvidence} />
+            {/key}
           {/if}
           <div class="terminal">
             <div class="summary">

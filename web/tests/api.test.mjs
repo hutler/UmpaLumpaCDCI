@@ -2,6 +2,24 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { active, client, commandText, parseCommand } from '../src/api.ts';
 
+test('model preview and explicit approval are distinct requests', async t => {
+  const calls = [];
+  t.mock.method(globalThis,'fetch',async (url, opts) => {
+    calls.push([url, opts.method, opts.body && JSON.parse(opts.body)]);
+    return Response.json({});
+  });
+  const api = client('temporary');
+  await api.report('attempt');
+  await api.ask('attempt','Check CMake',true);
+  assert.deepEqual(calls, [
+    ['/api/v1/runs/attempt/diagnostics','GET',undefined],
+    ['/api/v1/runs/attempt/ask','POST',{question:'Check CMake',yaml:true}],
+  ]);
+  const preview = {before:'old',after:'new',expires:123,signature:'signed'};
+  await api.apply('game', preview);
+  assert.deepEqual(calls[2],['/api/v1/projects/game/apply','POST',{preview,confirm:true}]);
+});
+
 test('preserves argument boundaries without shell expansion', () => {
   const args = ['C:\\Program Files\\example.exe', '--hello', 'a "b"', '', '$SECRET'];
   assert.deepEqual(parseCommand(JSON.stringify(args)), args);

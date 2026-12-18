@@ -35,6 +35,7 @@ jobs:
       - run: node tests/recovery.mjs
       - run: node tests/scheduler.mjs
       - run: node tests/artifacts.mjs
+      - run: node tests/m3.mjs
       - run: node tests/m1.mjs
       - name: Fetch and verify isolated Lode binaries
         shell: pwsh

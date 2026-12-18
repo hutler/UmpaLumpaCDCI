@@ -72,7 +72,8 @@ pub(super) fn load(dir: &Path) -> Result<Vec<Publisher>> {
     let mut list: Vec<Publisher> = serde_json::from_slice(&fs::read(path)?)?;
     let mut seen = HashSet::new();
     let mut server_tokens = HashSet::new();
-    for path in ["admin.token", "reader.token"] {
+    server_tokens.extend(super::model_token_digest(dir)?);
+    for path in super::ROLE_TOKENS {
         if dir.join(path).try_exists()? {
             server_tokens.insert(digest(&token(dir, Path::new(path))?));
         }

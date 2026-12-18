@@ -9,11 +9,31 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Certificate, Client, RequestBuilder, Url};
 use serde::de::DeserializeOwned;
 use smelter_protocol::{LogChunk, Pipeline, Run, StartRun, Token};
 use uuid::Uuid;
+
+/// Select a local credential. Only the server determines its actual rights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Role {
+    Reader,
+    Operator,
+    Publisher,
+    Admin,
+}
+
+impl Role {
+    fn credential(self) -> &'static str {
+        match self {
+            Self::Reader => "reader.token",
+            Self::Operator => "operator.token",
+            Self::Publisher => "publisher.token",
+            Self::Admin => "admin.token",
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(version, about = "Smelter build server and command-line client")]
@@ -34,6 +54,9 @@ struct Cli {
         env = "SMELTER_SERVER"
     )]
     server: Url,
+    /// Use only this role's token from the data directory. MCP defaults to reader.
+    #[arg(long, global = true, value_enum)]
+    role: Option<Role>,
     /// Print JSON. With logs --follow, stream one JSON object per chunk.
     #[arg(long, global = true)]
     json: bool,
@@ -69,15 +92,40 @@ enum Action {
     Status { id: Uuid },
     /// List recent runs
     List,
-    /// Read output from the beginning of a run
+    /// Read output for one run from the beginning or a saved byte offset
     Logs {
         id: Uuid,
+        /// Start at a UTF-8 byte boundary, such as next from a previous log chunk.
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
         /// Stream until the run ends
         #[arg(long, short)]
         follow: bool,
     },
     /// Cancel a queued or running command
     Cancel { id: Uuid },
+    /// List projects configured by the server operator.
+    Projects,
+    /// Start a server-configured project from its current sources.
+    Start {
+        #[arg(value_parser = project_name)]
+        project: String,
+        /// Explicitly allow a publication in a project configured for it.
+        #[arg(long)]
+        confirm_publish: bool,
+    },
+    /// Read all structured diagnostics for one run.
+    Diagnostics { id: Uuid },
+    /// Read grouped compiler and engine errors for one run.
+    Errors { id: Uuid },
+    /// Compare a run's inputs to a successful baseline.
+    Changes { id: Uuid },
+    /// Read test results for one run.
+    Tests { id: Uuid },
+    /// Read metrics for one run.
+    Metrics { id: Uuid },
+    /// Ask the configured model for a hypothesis. This uses the server's model budget.
+    Ask { id: Uuid, question: String },
     /// Resolve all sources, freeze the plan, and enqueue its jobs.
     Pipeline {
         #[arg(default_value = "smelter.yml")]
@@ -121,8 +169,52 @@ enum Action {
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
     },
-    /// Run the read-only MCP server over standard I/O.
+    /// Serve MCP over standard I/O. Use --role operator or publisher to enable writes.
     Mcp,
+}
+
+fn project_name(name: &str) -> std::result::Result<String, &'static str> {
+    if crate::config::identifier(name) {
+        Ok(name.to_owned())
+    } else {
+        Err("expected a registered project name with letters, digits, _ or -")
+    }
+}
+
+impl Cli {
+    fn client_role(&self) -> Result<Role> {
+        if matches!(self.action, Action::Mcp) {
+            ensure!(
+                self.role != Some(Role::Admin),
+                "MCP cannot use the administrator credential"
+            );
+            return Ok(self.role.unwrap_or(Role::Reader));
+        }
+        if let Some(role) = self.role {
+            return Ok(role);
+        }
+        // Keep M1/M2 CLI defaults. Only an explicit role enables a delegated writer.
+        Ok(match self.action {
+            Action::List
+            | Action::Status { .. }
+            | Action::Logs { .. }
+            | Action::Details { .. }
+            | Action::Pipelines
+            | Action::Projects
+            | Action::Diagnostics { .. }
+            | Action::Errors { .. }
+            | Action::Changes { .. }
+            | Action::Tests { .. }
+            | Action::Metrics { .. }
+            | Action::Artifacts { .. }
+            | Action::Download { .. }
+                if self.data_dir.join("reader.token").try_exists()? =>
+            {
+                Role::Reader
+            }
+            _ => Role::Admin,
+        })
+    }
 }
 
 pub async fn execute() -> Result<()> {
@@ -138,7 +230,6 @@ pub async fn execute() -> Result<()> {
             return Ok(());
         }
         Action::Serve { listen } => return crate::server::serve(&args.data_dir, *listen).await,
-        Action::Mcp => return mcp::serve(&args.data_dir, args.server).await,
         Action::LodeInspect {
             workspace,
             url,
@@ -159,27 +250,33 @@ pub async fn execute() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
                 return Ok(());
             }
-            let api = Api::new(&args.data_dir, args.server)?;
+            let role = args.client_role()?;
+            let api = Api::new(&args.data_dir, args.server, role)?;
             let pipeline: Pipeline = response(api.post("pipelines").json(&plan)).await?;
             return display_pipeline(&pipeline, args.json);
         }
         _ => {}
     }
-    let api = match &args.action {
-        Action::List
-        | Action::Status { .. }
-        | Action::Logs { .. }
-        | Action::Details { .. }
-        | Action::Pipelines
-        | Action::Artifacts { .. }
-        | Action::Download { .. }
-            if args.data_dir.join("reader.token").try_exists()? =>
-        {
-            Api::with_token(&args.data_dir, args.server, "reader.token")?
-        }
-        _ => Api::new(&args.data_dir, args.server)?,
-    };
+    let role = args.client_role()?;
+    let api = Api::new(&args.data_dir, args.server, role)?;
     let run: Run = match args.action {
+        Action::Mcp => return mcp::serve(&api, role).await,
+        Action::Projects => return print_data(api.get("projects"), args.json).await,
+        Action::Start {
+            project,
+            confirm_publish,
+        } => {
+            let pipeline: Pipeline = response(api.start(&project, confirm_publish)).await?;
+            return display_pipeline(&pipeline, args.json);
+        }
+        Action::Diagnostics { id } => {
+            return print_data(api.report(id, "diagnostics"), args.json).await;
+        }
+        Action::Errors { id } => return print_data(api.report(id, "errors"), args.json).await,
+        Action::Changes { id } => return print_data(api.report(id, "changes"), args.json).await,
+        Action::Tests { id } => return print_data(api.report(id, "tests"), args.json).await,
+        Action::Metrics { id } => return print_data(api.report(id, "metrics"), args.json).await,
+        Action::Ask { id, question } => return print_data(api.ask(id, &question), args.json).await,
         Action::Token { out } => {
             let token: Token = response(api.post("tokens")).await?;
             match out {
@@ -195,9 +292,11 @@ pub async fn execute() -> Result<()> {
             return Ok(());
         }
         Action::Run { command } => response(api.post("runs").json(&StartRun { command })).await?,
-        Action::Cancel { id } => response(api.post(&format!("runs/{id}/cancel"))).await?,
+        Action::Cancel { id } => response(api.cancel(id)).await?,
         Action::Status { id } => api.status(id).await?,
-        Action::Logs { id, follow } => return api.logs(id, follow, args.json).await,
+        Action::Logs { id, follow, offset } => {
+            return api.logs(id, offset, follow, args.json).await;
+        }
         Action::List => {
             let runs: Vec<Run> = response(api.get("runs")).await?;
             if args.json {
@@ -221,11 +320,7 @@ pub async fn execute() -> Result<()> {
             id,
             confirm_publish,
         } => {
-            let pipeline: Pipeline = response(
-                api.post(&format!("pipelines/{id}/retry"))
-                    .query(&[("confirm_publish", confirm_publish)]),
-            )
-            .await?;
+            let pipeline: Pipeline = response(api.retry(id, confirm_publish)).await?;
             return display_pipeline(&pipeline, args.json);
         }
         Action::Pipelines => {
@@ -240,10 +335,7 @@ pub async fn execute() -> Result<()> {
             return Ok(());
         }
         Action::Artifacts { id } => {
-            let artifacts: serde_json::Value =
-                response(api.get(&format!("runs/{id}/artifacts"))).await?;
-            println!("{}", serde_json::to_string_pretty(&artifacts)?);
-            return Ok(());
+            return print_data(api.report(id, "artifacts"), args.json).await;
         }
         Action::Download { id, path, out } => {
             let (sha256, size) = api.download(id, &path, &out).await?;
@@ -260,8 +352,7 @@ pub async fn execute() -> Result<()> {
         Action::Init { .. }
         | Action::Serve { .. }
         | Action::Pipeline { .. }
-        | Action::LodeInspect { .. }
-        | Action::Mcp => {
+        | Action::LodeInspect { .. } => {
             unreachable!()
         }
     };
@@ -269,6 +360,16 @@ pub async fn execute() -> Result<()> {
         println!("{}", serde_json::to_string(&run)?);
     } else {
         display_run(&run);
+    }
+    Ok(())
+}
+
+async fn print_data(request: RequestBuilder, json: bool) -> Result<()> {
+    let value: serde_json::Value = response(request).await?;
+    if json {
+        println!("{value}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&value)?);
     }
     Ok(())
 }
@@ -323,11 +424,8 @@ struct Api {
 }
 
 impl Api {
-    fn new(dir: &Path, server: Url) -> Result<Self> {
-        Self::with_token(dir, server, "admin.token")
-    }
-
-    fn with_token(dir: &Path, server: Url, token_file: &str) -> Result<Self> {
+    fn new(dir: &Path, server: Url, role: Role) -> Result<Self> {
+        let token_file = role.credential();
         ensure!(
             server.scheme() == "https"
                 && server.path() == "/"
@@ -346,6 +444,7 @@ impl Api {
             .tls_built_in_root_certs(false)
             .add_root_certificate(Certificate::from_pem(&cert)?)
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self {
@@ -365,6 +464,30 @@ impl Api {
         self.client
             .post(format!("{}/{path}", self.base))
             .bearer_auth(&self.bearer)
+    }
+
+    fn start(&self, project: &str, confirm_publish: bool) -> RequestBuilder {
+        self.post(&format!("projects/{project}/start"))
+            .query(&[("confirm_publish", confirm_publish)])
+    }
+
+    fn retry(&self, id: Uuid, confirm_publish: bool) -> RequestBuilder {
+        self.post(&format!("pipelines/{id}/retry"))
+            .query(&[("confirm_publish", confirm_publish)])
+    }
+
+    fn cancel(&self, id: Uuid) -> RequestBuilder {
+        self.post(&format!("runs/{id}/cancel"))
+    }
+
+    fn ask(&self, id: Uuid, question: &str) -> RequestBuilder {
+        self.post(&format!("runs/{id}/ask"))
+            .timeout(Duration::from_secs(95))
+            .json(&serde_json::json!({"question":question}))
+    }
+
+    fn report(&self, id: Uuid, section: &'static str) -> RequestBuilder {
+        self.get(&format!("runs/{id}/{section}"))
     }
 
     async fn status(&self, id: Uuid) -> Result<Run> {
@@ -412,8 +535,7 @@ impl Api {
         Ok((hash, size))
     }
 
-    async fn logs(&self, id: Uuid, follow: bool, json: bool) -> Result<()> {
-        let mut offset = 0;
+    async fn logs(&self, id: Uuid, mut offset: u64, follow: bool, json: bool) -> Result<()> {
         let mut text = String::new();
         loop {
             // Check status first. Even the last poll must drain any output
@@ -464,6 +586,36 @@ async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_defaults_to_reader_even_with_an_admin_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        save_token(&dir.path().join("admin.token"), "admin")?;
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["smelter", "--data-dir", dir.path().to_str().unwrap()]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert_eq!(parse(&["mcp"])?.client_role()?, Role::Reader);
+        assert_eq!(
+            parse(&["--role", "operator", "mcp"])?.client_role()?,
+            Role::Operator
+        );
+        assert_eq!(
+            parse(&["mcp", "--role", "publisher"])?.client_role()?,
+            Role::Publisher
+        );
+        assert!(parse(&["--role", "admin", "mcp"])?.client_role().is_err());
+        assert_eq!(
+            parse(&["--role", "reader", "start", "demo"])?.client_role()?,
+            Role::Reader
+        );
+        assert!(parse(&["start", "../tokens"]).is_err());
+        assert!(parse(&["--role", "../admin", "start", "demo"]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn run_preserves_flags_and_spaces() {
