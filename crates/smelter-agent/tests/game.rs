@@ -8,6 +8,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[test]
+fn identifies_the_game_runner() {
+    let output = Command::new(env!("CARGO_BIN_EXE_smelter-game"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        concat!("smelter-game ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
 fn fixture(name: &str) -> Value {
     json!([env::current_exe().unwrap(), "--ignored", "--exact", name])
 }

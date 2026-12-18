@@ -98,6 +98,11 @@ fn call(server: &str, cwd: Option<&Path>, args: &[&str]) -> Result<Value> {
         .context("could not start lode")?;
     let json: Value = serde_json::from_slice(&result.stdout)
         .with_context(|| format!("lode {} returned no valid JSON", args[0]))?;
+    if args.starts_with(&["shelf", "show", "--depot"]) && json["error"]["code"] == "usage" {
+        anyhow::bail!(
+            "lode shelf show failed (usage). Check that the CLI on PATH supports --depot (tested with Lode 0.5.3)"
+        );
+    }
     ensure!(
         result.status.success() && json["ok"] == true,
         "lode {} failed ({})",

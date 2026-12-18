@@ -20,7 +20,11 @@ use std::{
 use tokio::process::Command;
 
 #[derive(Parser)]
-#[command(version, about = "Build and test a game in a fresh working directory")]
+#[command(
+    name = "smelter-game",
+    version,
+    about = "Build and test a game in a fresh working directory"
+)]
 struct Options {
     /// JSON manifest. All paths in it are relative to the current working directory.
     manifest: PathBuf,
