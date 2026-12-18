@@ -64,12 +64,14 @@ function lineTiming({samples,polls},worker,seq) {
 export function logTiming(streams,stats,round) {
   const requests=[],lines=[],early=[],last=[];
   const lookupMode=streams[0].polls[0].mode;
-  assert.ok([undefined,'writer','reader'].includes(lookupMode),'bad x-smelter-log-mode');
+  assert.ok([undefined,'writer','reader','tail'].includes(lookupMode),'bad x-smelter-log-mode');
+  let tailHits=0;
   const over250BySeq=Array(streams[0].samples.length).fill(0);
   streams.forEach((stream,worker)=>{
     const {samples,polls}=stream;
     for(const [i,poll] of polls.entries()) {
       assert.equal(poll.mode,lookupMode,'inconsistent x-smelter-log-mode');
+      if (poll.source==='tail') tailHits++;
       poll.timing=requestTiming(poll,polls[i-1]);
       requests.push(poll.timing);
     }
@@ -91,7 +93,7 @@ export function logTiming(streams,stats,round) {
   }
   const worst=lines.sort((a,b)=>b.totalMs-a.totalMs).slice(0,8).map(row=>
     Object.fromEntries(Object.entries(row).map(([field,n])=>[field,round(n)])));
-  return {lookupMode,earlyMs:stats(early),lastMs:stats(last),over250BySeq,
+  return {lookupMode,tailHits,earlyMs:stats(early),lastMs:stats(last),over250BySeq,
     linesWithPriorMisses:lines.filter(line=>line.priorMisses>0).length,
     polls:summarize(requests),lines:summarize(lines),worst};
 }

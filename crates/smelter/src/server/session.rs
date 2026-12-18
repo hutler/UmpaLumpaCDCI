@@ -17,22 +17,24 @@ struct Attempt {
     id: String,
     run_id: String,
     next: u64,
+    written: u64,
     log: Option<File>,
     cancelling: bool,
     deadline: Option<Instant>,
 }
 
 impl Attempt {
-    async fn append(&mut self, seq: u64, text: &str) -> Result<()> {
+    async fn append(&mut self, seq: u64, text: &str) -> Result<bool> {
         if seq < self.next {
-            return Ok(());
+            return Ok(false);
         }
         ensure!(seq == self.next, "log sequence gap");
         let file = self.log.as_mut().context("missing log file")?;
         file.write_all(text.as_bytes()).await?;
         file.flush().await?;
+        self.written += text.len() as u64;
         self.next += 1;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -105,6 +107,7 @@ async fn session(
                     run_id: run.run_id.clone(),
                     log: None,
                     next: 0,
+                    written: 0,
                     cancelling: false,
                     deadline: None,
                 });
@@ -177,11 +180,14 @@ async fn session(
                 if let Some(job) = active.as_mut().filter(|job| job.id == attempt_id) {
                     #[cfg(feature = "log-timing")]
                     let start = std::time::Instant::now();
-                    job.append(seq, &text).await?;
+                    if !job.append(seq, &text).await? {
+                        continue;
+                    }
                     #[cfg(feature = "log-timing")]
-                    app.store
-                        .log_timing
-                        .record(&job.run_id, seq, text.len(), start);
+                    app.store.log_timing.record(&job.run_id, job.written, start);
+                    if app.store.use_tails() {
+                        app.store.tails.publish(&job.run_id, job.written, &text);
+                    }
                 }
             }
             AgentMessage::Finished {
@@ -227,6 +233,7 @@ mod tests {
             id: "attempt".into(),
             run_id: "run".into(),
             next: 0,
+            written: 0,
             log: Some(File::options().write(true).open("/dev/full").await?),
             cancelling: false,
             deadline: None,
@@ -240,6 +247,7 @@ mod tests {
             std::io::ErrorKind::StorageFull
         );
         assert_eq!(job.next, 0);
+        assert_eq!(job.written, 0);
         Ok(())
     }
 
@@ -251,13 +259,15 @@ mod tests {
             id: "attempt".to_owned(),
             run_id: "run".to_owned(),
             next: 0,
+            written: 0,
             log: Some(File::create_new(&path).await?),
             cancelling: false,
             deadline: None,
         };
-        job.append(0, "α").await?;
-        job.append(0, "duplicate").await?;
-        job.append(1, "β").await?;
+        assert!(job.append(0, "α").await?);
+        assert!(!job.append(0, "duplicate").await?);
+        assert!(job.append(1, "β").await?);
+        assert_eq!(job.written, 4);
         assert!(job.append(3, "missing a chunk").await.is_err());
         assert_eq!(tokio::fs::read_to_string(path).await?, "αβ");
         Ok(())

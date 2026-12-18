@@ -18,6 +18,7 @@ pub(super) struct Store {
     pub(super) pool: SqlitePool,
     readers: SqlitePool,
     log_readers: SqlitePool,
+    pub(super) tails: super::log_tail::Tails,
     #[cfg(feature = "log-timing")]
     pub(super) log_timing: super::log_timing::Timing,
     pub(super) logs: PathBuf,
@@ -152,6 +153,7 @@ impl Store {
             pool,
             readers: readonly(),
             log_readers: readonly(),
+            tails: Default::default(),
             #[cfg(feature = "log-timing")]
             log_timing: Default::default(),
             logs,
@@ -163,9 +165,16 @@ impl Store {
         self.logs.join(format!("{run_id}.log"))
     }
 
+    pub(super) fn use_tails(&self) -> bool {
+        #[cfg(feature = "log-timing")]
+        return self.log_timing.mode == "tail";
+        #[cfg(not(feature = "log-timing"))]
+        true
+    }
+
     pub(super) async fn lookup_log(&self, id: &str) -> Result<Option<PathBuf>> {
         #[cfg(feature = "log-timing")]
-        if self.log_timing.legacy {
+        if self.log_timing.mode == "writer" {
             return Ok(self.get(id).await?.map(|run| self.log_path(&run.run_id)));
         }
         // Resolve through the primary key; never join a raw URL component to logs.

@@ -4,40 +4,40 @@ use axum::http::HeaderValue;
 use std::{collections::HashMap, sync::Mutex, time::Instant};
 
 struct Flush {
-    seq: u64,
     end: u64,
     flushed: Instant,
     write_us: u128,
 }
 
 pub(super) struct Timing {
-    pub legacy: bool,
+    pub mode: &'static str,
     latest: Mutex<HashMap<String, Flush>>,
 }
 
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            legacy: std::env::var("SMELTER_BENCH_LOG_LOOKUP").as_deref() == Ok("writer"),
+            mode: match std::env::var("SMELTER_BENCH_LOG_LOOKUP").as_deref() {
+                Ok("writer") => "writer",
+                Ok("reader") => "reader",
+                _ => "tail",
+            },
             latest: Mutex::default(),
         }
     }
 }
 
 impl Timing {
-    pub fn record(&self, id: &str, seq: u64, bytes: usize, start: Instant) {
+    pub fn record(&self, id: &str, end: u64, start: Instant) {
         let flushed = Instant::now();
         let mut map = self.latest.lock().unwrap();
-        let prior = match map.get(id) {
-            Some(f) if seq == f.seq + 1 => f.end,
-            None if seq == 0 && map.len() < 1024 => 0,
-            _ => return, // duplicate frame or sampling budget exhausted
-        };
+        if map.len() >= 1024 && !map.contains_key(id) {
+            return;
+        }
         map.insert(
             id.to_owned(),
             Flush {
-                seq,
-                end: prior + bytes as u64,
+                end,
                 flushed,
                 write_us: (flushed - start).as_micros(),
             },

@@ -81,6 +81,7 @@ function api(url, body, timing) {
         timing.headers=process.hrtime.bigint();
         timing.server=res.headers['x-smelter-log-us'];
         timing.mode=res.headers['x-smelter-log-mode'];
+        timing.source=res.headers['x-smelter-log-source'];
       }
       let text='';
       res.setEncoding('utf8');

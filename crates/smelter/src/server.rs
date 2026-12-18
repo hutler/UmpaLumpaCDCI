@@ -5,6 +5,7 @@ mod checks;
 mod diagnostics;
 mod events;
 mod game;
+mod log_tail;
 #[cfg(feature = "log-timing")]
 mod log_timing;
 pub(crate) mod operations;
@@ -491,7 +492,13 @@ async fn log(
     let path = app.store.lookup_log(&id).await?.ok_or(MISSING)?;
     #[cfg(feature = "log-timing")]
     let found = std::time::Instant::now();
-    let chunk = read_log(path, cursor).await?;
+    let tail = app.store.tails.read(&id, cursor.offset);
+    #[cfg(feature = "log-timing")]
+    let source = if tail.is_some() { "tail" } else { "file" };
+    let chunk = match tail {
+        Some(chunk) => chunk,
+        None => read_log(path, cursor).await?,
+    };
     #[cfg(feature = "log-timing")]
     let timing = app.store.log_timing.header(&id, chunk.next, start, found);
     let response = Json(chunk).into_response();
@@ -499,11 +506,11 @@ async fn log(
     let response = {
         let mut response = response;
         response.headers_mut().insert("x-smelter-log-us", timing);
-        let mode = if app.store.log_timing.legacy {
-            "writer"
-        } else {
-            "reader"
-        };
+        let mode = app.store.log_timing.mode;
+        response.headers_mut().insert(
+            "x-smelter-log-source",
+            header::HeaderValue::from_static(source),
+        );
         response
             .headers_mut()
             .insert("x-smelter-log-mode", header::HeaderValue::from_static(mode));
