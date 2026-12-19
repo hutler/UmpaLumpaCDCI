@@ -271,3 +271,50 @@ pub async fn inspect(data: &Path, id: &str) -> Result<Value> {
     host::probe(&entry.current).await?;
     Ok(entry.summary())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_contract_matches_the_author_fixtures() -> Result<()> {
+        for fixture in [
+            include_str!("../../../docs/extensions/v1/delivery.json"),
+            include_str!("../../../docs/extensions/v1/source.json"),
+            include_str!("../../../docs/extensions/v1/step.json"),
+            include_str!("../../../docs/extensions/v1/report.json"),
+        ] {
+            let item: Value = serde_json::from_str(fixture)?;
+            let manifest = &item["manifest"];
+            validate(manifest)?;
+            let pin: Identity = serde_json::from_value(manifest["identity"].clone())?;
+            pin.validate()?;
+            for frame in item["valid"].as_array().unwrap() {
+                validate(frame)?;
+                let mut unexpected = frame.clone();
+                unexpected["env"] = json!({});
+                assert!(validate(&unexpected).is_err());
+            }
+            let mut execute = item["valid"][2].clone();
+            execute["timeout_ms"] = json!(3600001);
+            assert!(validate(&execute).is_err());
+            execute["timeout_ms"] = json!(1000);
+            execute["input"]["path"] = json!("foreign-file");
+            assert!(validate(&execute).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_registration_cannot_replace_the_registry() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let path = data.path().join("extensions.json");
+        fs::write(&path, "{}")?;
+        let lock = File::create(data.path().join("extensions.lock"))?;
+        lock.try_lock()?;
+        let result = change(data.path(), |_| panic!("writer entered locked registry"));
+        assert!(result.is_err());
+        assert_eq!(fs::read(path)?, b"{}");
+        Ok(())
+    }
+}

@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module'
 // Real HTTPS server and agent. Report extensions only run on the server.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -58,6 +59,7 @@ try {
   await h.startServer()
   h.startAgent()
   const a = await run()
+  if (process.env.SMELTER_REPORT_BROWSER) await checkBrowser(a, pin)
   const report = await api(a.url)
   assert.deepEqual(report.identity, pin)
   const [file] = await api('runs/' + a.id + '/artifacts')
@@ -91,3 +93,27 @@ try {
   await api(a.url, 422)
   console.log('M7 reports OK: reader, replay, disabled parser, counts, evidence, attempt, size and digest')
 } finally { await h.cleanup() }
+
+async function checkBrowser(a, pin) {
+  const { chromium } = createRequire(import.meta.url)('playwright-core')
+  const browser = await chromium.launch({executablePath:process.env.SMELTER_CHROME,headless:true})
+  try {
+    for (const width of [1440,390]) {
+      const page=await browser.newPage({ignoreHTTPSErrors:true,viewport:{width,height:900}})
+      page.setDefaultTimeout(10000)
+      const errors=[]
+      page.on('pageerror',err=>errors.push(err.message))
+      await page.goto(serverUrl+'/runs/'+a.id)
+      await page.locator('#token').fill(readFileSync(join(serverDir,'reader.token'),'utf8').trim())
+      await page.locator('#token').press('Enter')
+      const area=page.getByRole('region',{name:'Extension test report'})
+      await area.getByText('5 passed · 2 failed · 1 skipped').waitFor()
+      await area.locator('summary').click()
+      await area.getByText('Parser SHA-256 '+pin.sha256).waitFor()
+      const sizes=await area.evaluate(el=>[el.clientWidth,el.scrollWidth])
+      assert.equal(sizes[0],sizes[1], 'report overflows viewport ' + width)
+      assert.deepEqual(errors,[])
+      await page.close()
+    }
+  } finally {await browser.close()}
+}

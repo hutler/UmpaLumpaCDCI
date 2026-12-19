@@ -30,3 +30,9 @@
     <p>Checking evidence…</p>
   {/if}
 </section>
+
+<style>
+  section { min-width: 0; overflow-wrap: anywhere; margin: 18px 0 }
+  summary { cursor: pointer; color: var(--muted) }
+  code { font-size: .86rem }
+</style>
