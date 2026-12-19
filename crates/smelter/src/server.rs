@@ -175,7 +175,7 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .route("/pipelines", post(submit))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_admin));
     let protected = Router::new()
-        .merge(deployments::routes(dir)?)
+        .merge(deployments::routes(dir, &app.store).await?)
         .merge(channels::routes())
         .merge(projects::routes())
         .route("/queue", get(queue_snapshot))

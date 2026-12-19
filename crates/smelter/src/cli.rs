@@ -321,7 +321,8 @@ pub async fn execute() -> Result<std::process::ExitCode> {
         let api = Api::new(&args.data_dir, args.server.clone(), args.client_role()?)?;
         return wait::execute(&api, id, pipeline, timeout_secs, args.json).await;
     }
-    execute_command(args).await?;
+    // Keep the largest command futures off the Windows main thread stack.
+    Box::pin(execute_command(args)).await?;
     Ok(std::process::ExitCode::SUCCESS)
 }
 
@@ -344,7 +345,7 @@ async fn execute_command(args: Cli) -> Result<()> {
         Action::Restore { from, sha256 } => {
             println!(
                 "{}",
-                operations::restore(&args.data_dir, from, sha256).await?
+                Box::pin(operations::restore(&args.data_dir, from, sha256)).await?
             );
             return Ok(());
         }
@@ -365,7 +366,9 @@ async fn execute_command(args: Cli) -> Result<()> {
             }
             return Ok(());
         }
-        Action::Serve { listen } => return crate::server::serve(&args.data_dir, *listen).await,
+        Action::Serve { listen } => {
+            return Box::pin(crate::server::serve(&args.data_dir, *listen)).await;
+        }
         Action::LodeInspect {
             workspace,
             url,
@@ -401,27 +404,33 @@ async fn execute_command(args: Cli) -> Result<()> {
     ) {
         return deploy::export(&args.data_dir);
     }
+    if let Action::Deploy {
+        operation: deploy::Operation::Check { probe, catalog },
+    } = &args.action
+    {
+        return deploy::check::run(&args.data_dir, *probe, catalog.as_deref());
+    }
     let role = args.client_role()?;
     let api = Api::new(&args.data_dir, args.server, role)?;
     let run: Run = match args.action {
         Action::Deploy { operation } => {
             if !matches!(
                 operation,
-                deploy::Operation::Status { .. } | deploy::Operation::History { .. }
+                deploy::Operation::Status { .. } | deploy::Operation::History(_)
             ) {
                 ensure!(
                     matches!(args.role, Some(Role::Publisher | Role::Admin)),
                     "specify --role publisher or admin"
                 );
             }
-            return deploy::execute(&api, &args.data_dir, operation).await;
+            return Box::pin(deploy::execute(&api, &args.data_dir, operation)).await;
         }
         Action::Steam { operation } => {
             ensure!(
                 matches!(args.role, Some(Role::Publisher | Role::Admin)),
                 "specify --role publisher or admin"
             );
-            return steam::execute(&api, &args.data_dir, operation).await;
+            return Box::pin(steam::execute(&api, &args.data_dir, operation)).await;
         }
         Action::Channels { project, page } => {
             return page.show(&api, "channels", Some(project), args.json).await;

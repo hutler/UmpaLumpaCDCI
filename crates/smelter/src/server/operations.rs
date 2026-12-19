@@ -398,6 +398,9 @@ pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Va
     // Exercise the real migrations before publishing the directory. All
     // pending attempts have already been stopped, so this cannot retry work.
     let store = Store::open(tmp.path()).await?;
+    // Re-enabling a catalog must never resurrect permission from a backup.
+    // Store::open installs the journal even for backups predating deployments.
+    super::deployments::restore(&store).await?;
     store.pool.close().await;
     report["disabled"] = json!(disabled);
     activate(tmp, data)?;

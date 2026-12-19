@@ -249,6 +249,20 @@ impl Options {
                     "Check cert.pem, key.pem, validity and --host",
                 ));
                 checks.push(database(dir).await);
+                checks.push(match crate::deployment::Catalog::load(dir) {
+                    Ok(catalog) if catalog.targets.is_empty() => Check::new(
+                        "destinations",
+                        true,
+                        "not_configured",
+                        "Optional delivery catalog not configured",
+                    ),
+                    result => Check::result(
+                        "destinations",
+                        result.is_ok(),
+                        "invalid_destinations",
+                        "Check destinations.json and use deploy check and export on the publisher",
+                    ),
+                });
                 checks.push(
                     if matches!(dir.join("projects.json").try_exists(), Ok(false)) {
                         Check::new(

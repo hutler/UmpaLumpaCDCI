@@ -16,7 +16,7 @@ use sqlx::{Row, SqliteConnection, sqlite::SqliteRow};
 use tokio::fs::File;
 use uuid::Uuid;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const MISSING: Error = Error(StatusCode::NOT_FOUND, "assignment not found");
 const GONE: Error = Error(StatusCode::GONE, "package no longer available");

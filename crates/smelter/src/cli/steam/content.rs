@@ -12,7 +12,7 @@ use std::{
 const MAX_FILES: usize = 100_000;
 const MAX_SIZE: u64 = 512 * 1024 * 1024 * 1024;
 
-fn valid(name: &str) -> bool {
+pub(super) fn valid(name: &str) -> bool {
     name.len() <= 1024
         && name.split('/').count() <= 64
         && name.split('/').all(|part| {
