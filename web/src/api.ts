@@ -16,12 +16,14 @@ export interface Run {
 
 export interface Pipeline {
   pipeline_id: string;
+  status: Status;
   plan: Snapshot;
   runs: Run[];
 }
 
 export interface Queue {
-  agents: {id:string; busy:boolean; isolation:boolean; os:string; labels:string[]}[];
+  agents: {id:string; busy:boolean; isolation:boolean; os:string; labels:string[];
+    draining?:boolean; ready_to_stop?:boolean; attempt_id?:string|null}[];
   waiting: {run_id:string; wait_ms:number; reasons:string[]}[];
 }
 
@@ -30,6 +32,11 @@ export interface Artifact {
   size: number;
   sha256: string;
 }
+export interface RunFile extends Artifact {
+  run_id: string;
+  attempt_id: string;
+}
+export interface Actions {cancel:boolean;retry:boolean;publish:boolean;limited:boolean}
 
 export interface GameReport {
   run_id: string; attempt_id: string;
@@ -70,6 +77,8 @@ export const channels = {
   'release-candidate':'Release Candidate',
 } as const;
 export type Channel = keyof typeof channels;
+export interface DeliveryPage {items:Delivery[]; next:string|null}
+export interface ChannelSnapshot {heads:Delivery[]; history:DeliveryPage; green:DeliveryPage}
 export interface Delivery {
   id: string; project: string; channel: Channel; action:'assign'|'rollback'|'clear'|'auto';
   run_id: string; attempt_id: string; pipeline_id: string; package: string; sha256: string;
@@ -115,12 +124,18 @@ export function commandText(run: Run) {
 }
 
 export class ConflictError extends Error {}
+export class LimitError extends Error {}
+export const limitMessage = 'Three submissions reached for this snapshot or retry chain. Use a changed revision or plan, or contact the administrator.';
+export const tokenMessage = 'Token invalid or expired. Sign in with a valid token.';
 
 export function staleReview(change: Change, head: Delivery | undefined, conflict: boolean) {
   return conflict || change.expected_id !== (head?.id ?? null);
 }
 
 export function client(token: string) {
+  // The list may need to resolve the same disappearing active run as the
+  // detail pane. A pending point read is shared, never a cached status.
+  const statuses = new Map<string,Promise<Run>>();
   async function request<T>(path: string, method = 'GET', body?: string, signal?: AbortSignal): Promise<T> {
     const timeout = AbortSignal.timeout(path.endsWith('/ask') ? 100000 : 30000);
     const response = await fetch('/api/v1/' + path, {
@@ -134,11 +149,14 @@ export function client(token: string) {
       redirect: 'error',
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-    if (response.status === 403 && path.endsWith('/start')) {
+    if (response.status === 403 && path.includes('/start')) {
       const reason = await response.text();
       if (reason.startsWith('project publication policy mismatch.')) throw Error(reason);
     }
-    if (response.status === 401 || response.status === 403) throw Error('Access denied. Check your token and permissions.');
+    if (response.status === 401) throw Error(tokenMessage);
+    if (response.status === 403) throw Error('Your role does not allow this action.');
+    if (response.status === 429 && /\/(start|retry)(\?|$)/.test(path)) throw new LimitError(limitMessage);
+    if (response.status >= 500) throw Error('Server error. Check server availability and recent runs.');
     if (response.status === 409) throw new ConflictError((await response.text()) || response.statusText);
     if (!response.ok) throw Error((await response.text()) || response.statusText);
     return response.json();
@@ -148,6 +166,12 @@ export function client(token: string) {
     access: () => request<Access>('access'),
     deliveries: (project: string, signal?: AbortSignal) =>
       request<Delivery[]>('channels?project=' + encodeURIComponent(project), 'GET', undefined, signal),
+    channelSnapshot: (project:string, channel:Channel, before:string|undefined, greenBefore:string|undefined, signal:AbortSignal) => {
+      const query=new URLSearchParams({project,channel,limit:'25',snapshot:'true'});
+      if (before) query.set('before',before);
+      if (greenBefore) query.set('green_before',greenBefore);
+      return request<ChannelSnapshot>('channels?'+query,'GET',undefined,signal);
+    },
     queue: (signal?: AbortSignal) => request<Queue>('queue', 'GET', undefined, signal),
     change: (change: Change) => request<Delivery>('channels','POST',JSON.stringify(change)),
     channelFile: async (item: Delivery) => {
@@ -169,7 +193,13 @@ export function client(token: string) {
       return blob;
     },
     projects: () => request<Project[]>('projects'),
-    build: (name: string) => request<{runs: Run[]}>('projects/' + encodeURIComponent(name) + '/start', 'POST'),
+    build: (name: string, publish=false) => request<Pipeline>('projects/' + encodeURIComponent(name) + '/start' + (publish ? '?confirm_publish=true' : ''), 'POST'),
+    retry: (id:string, publish:boolean) => request<Pipeline>('pipelines/' + id + '/retry' + (publish ? '?confirm_publish=true' : ''), 'POST'),
+    actions: (id:string, signal:AbortSignal) => request<Actions>('runs/' + id + '/actions','GET',undefined,signal),
+    artifact: (file:RunFile, signal:AbortSignal) => fetch('/api/v1/runs/' + encodeURIComponent(file.run_id) + '/artifact?path=' + encodeURIComponent(file.path),{
+      headers:{Authorization:'Bearer ' + token}, redirect:'error', cache:'no-store',
+      signal:AbortSignal.any([signal,AbortSignal.timeout(7200000)]),
+    }),
     report: (id: string) => request<Report>('runs/' + id + '/diagnostics'),
     game: (id: string) => request<GameReport>('runs/' + id + '/game'),
     screenshot: async (id: string, file: Artifact) => {
@@ -188,12 +218,18 @@ export function client(token: string) {
       request<Answer>('runs/' + id + '/ask', 'POST', JSON.stringify({question, yaml})),
     apply: (name: string, preview: Preview) =>
       request<{sha256: string}>('projects/' + encodeURIComponent(name) + '/apply', 'POST', JSON.stringify({preview, confirm: true})),
-    list: (before?:string) => request<Run[]>('runs?limit=200&' +
-      (before ? 'before='+encodeURIComponent(before) : 'include_active=true')),
-    status: (id: string) => request<Run>('runs/' + id),
-    logs: (id: string, offset: number) => request<LogChunk>('runs/' + id + '/log?offset=' + offset),
-    artifacts: (id: string) => request<Artifact[]>('runs/' + id + '/artifacts'),
-    pipeline: (id: string) => request<Pipeline>('pipelines/' + id),
+    list: (before?:string, signal?:AbortSignal) => request<Run[]>('runs?limit=200&' +
+      (before ? 'before='+encodeURIComponent(before) : 'include_active=true'),'GET',undefined,signal),
+    status: (id: string) => {
+      const pending=statuses.get(id);
+      if (pending) return pending;
+      const read=request<Run>('runs/' + id).finally(()=>statuses.delete(id));
+      statuses.set(id,read);
+      return read;
+    },
+    logs: (id: string, offset: number, signal?:AbortSignal) => request<LogChunk>('runs/' + id + '/log?offset=' + offset,'GET',undefined,signal),
+    artifacts: (id: string, signal?:AbortSignal) => request<RunFile[]>('runs/' + id + '/artifacts','GET',undefined,signal),
+    pipeline: (id: string, signal?:AbortSignal) => request<Pipeline>('pipelines/' + id,'GET',undefined,signal),
     cancel: (id: string) => request<Run>('runs/' + id + '/cancel', 'POST'),
     start: (command: string[]) => request<Run>('runs', 'POST', JSON.stringify({ command })),
   };

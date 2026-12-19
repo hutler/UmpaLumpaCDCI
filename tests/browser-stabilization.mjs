@@ -100,7 +100,13 @@ try {
       const response=await route.fetch();
       if(n<=3 || n===5) await delay(6000);
       if(n===1) await route.fulfill({response});
-      else await route.fulfill({response,json:[qa]});
+      else {
+        const query=new URL(req.url()).searchParams;
+        if(query.get('limit')!=='25'||query.get('snapshot')!=='true') errors.push('unbounded channel read');
+        const older=query.get('before')===qa.id;
+        const previous={...qa,id:'previous',active:false,package:'older.zip'};
+        await route.fulfill({response,json:{heads:[qa],history:{items:older?[previous]:[qa],next:older?null:qa.id},green:{items:[],next:null}}});
+      }
     } finally { inflight--; }
   });
   const sync=page.getByTestId('channel-sync');
@@ -124,6 +130,13 @@ try {
   await page.getByText('No package assigned.').waitFor();
   await delay(6300);
   assert.equal(await page.locator('#review h1').count(),0);
+  await page.getByLabel('Project',{exact:true}).selectOption('demo');
+  await button('Older assignments').click();
+  await page.locator('.entry').filter({hasText:'older.zip'}).waitFor();
+  assert.equal(await page.locator('#review h1').innerText(),'demo.zip');
+  await button('Restore').waitFor();
+  await button('Newer assignments').click();
+  await page.locator('.entry').filter({hasText:'demo.zip'}).waitFor();
   assert.equal(max,1);
   assert.deepEqual(errors,[]);
   console.log('Channels first response',firstMs,'ms, recovery, stale 409, project switch, max in flight',max);

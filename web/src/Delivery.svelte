@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {channels, ConflictError, staleReview, type Access, type Change, type Channel, type Delivery, type Project, type client} from './api.ts';
+  import {channels, ConflictError, staleReview, type Access, type Change, type Channel, type ChannelSnapshot, type Delivery, type Project, type client} from './api.ts';
   import {poll} from './poll.ts';
   let {api, access, projects, navigate, notify}: {
     api: ReturnType<typeof client>; access:Access; projects:Project[];
@@ -9,7 +9,9 @@
   const publisher = $derived(['admin','publisher'].includes(access.role));
   let project = $derived(projects[0]?.name ?? '');
   let selected = $state<Channel>('qa');
-  let all = $state<Delivery[]>([]);
+  let data = $state<ChannelSnapshot>();
+  let pages = $state<string[]>([]);
+  let builds = $state<string[]>([]);
   let chosen = $state('');
   let busy = $state(false);
   let pending = $state<{change:Change;source:Delivery}>();
@@ -17,31 +19,42 @@
   let offline = $state('');
   let synced = $state<Date>();
   let conflict = $state(false);
-  const history = $derived(all.filter(r=>r.channel===selected));
-  const head = $derived(history.find(r=>r.active));
+  const history = $derived(data?.history.items ?? []);
+  const head = $derived(data?.heads.find(r=>r.channel===selected));
   const stale = $derived(!!pending && staleReview(pending.change, head, conflict));
-  const green = $derived(all.filter(r=>r.channel==='latest-green' && r.available));
+  const green = $derived(data?.green.items ?? []);
   const source = $derived(green.find(r=>r.id===chosen) ?? green[0]);
   const when = (r:Delivery) => new Date(r.created_at).toLocaleString();
   const message = (err:unknown) => err instanceof Error ? err.message : String(err);
   let monitor: ReturnType<typeof poll>;
+  let previous: {name:string;heads:Delivery[]} | undefined;
+  function choose(channel:Channel) {
+    selected=channel;
+    pages=[];
+    builds=[];
+    pending=undefined;
+    error='';
+  }
   $effect(()=>{
     const name=project;
     if (!name) return;
-    let previous: string|null|undefined;
+    const channel=selected;
+    const before=pages.at(-1), greenBefore=builds.at(-1);
     chosen=error=offline='';
     pending=undefined;
     synced=undefined;
-    all=[];
-    monitor=poll(5000, signal=>api.deliveries(name, signal), records=>{
-      // undefined = first load, null = previously empty.
-      if (previous!==undefined) {
-        const count=previous===null ? records.length : records.findIndex(r=>r.id===previous);
-        if (count>0) for (const r of records.slice(0,count).reverse())
-          notify(name+' · '+channels[r.channel]+' · '+r.action,r.run_id);
+    data=undefined;
+    monitor=poll(5000, signal=>api.channelSnapshot(name,channel,before,greenBefore,signal), records=>{
+      if (previous?.name===name) {
+        for (const key of names) {
+          const old=previous.heads.find(r=>r.channel===key);
+          const current=records.heads.find(r=>r.channel===key);
+          if (current && current.id!==old?.id) notify(name+' · '+channels[key]+' · '+current.action,current.run_id);
+          if (old && !current) notify(name+' · '+channels[key]+' · clear',old.run_id);
+        }
       }
-      previous=records[0]?.id ?? null;
-      all=records;
+      previous={name,heads:records.heads};
+      data=records;
       synced=new Date();
       offline='';
     }, e=>offline=message(e));
@@ -88,7 +101,7 @@
 <div class="summary heading">
   <h1>Delivery channels</h1>
   {#if projects.length}
-    <select aria-label="Project" bind:value={project} disabled={busy}>
+    <select aria-label="Project" bind:value={project} onchange={()=>choose('qa')} disabled={busy}>
       {#each projects as item}<option value={item.name}>{item.name}</option>{/each}
     </select>
   {/if}
@@ -108,8 +121,8 @@
 {#if projects.length && synced}
   <div class="strip">
     {#each names as name}
-      {@const current=all.find(r=>r.channel===name && r.active)}
-      <button disabled={busy} aria-pressed={selected===name} onclick={()=>{selected=name;pending=undefined;error=''}}>
+      {@const current=data?.heads.find(r=>r.channel===name)}
+      <button disabled={busy} aria-pressed={selected===name} onclick={()=>choose(name)}>
         {channels[name]}
         {#if current}<code><span>●</span> {current.sha256.slice(0,12)}</code>
         {:else}<small>Unassigned</small>{/if}
@@ -149,6 +162,12 @@
         <button disabled={busy || !!offline || source.run_id===head?.run_id} onclick={()=>review('assign',source)}>Review assignment</button>
       </div>
     {/if}
+    {#if publisher && selected!=='latest-green' && !pending && (builds.length || data?.green.next)}
+      <div class="row">
+        {#if builds.length}<button disabled={busy} onclick={()=>builds.pop()}>Newer builds</button>{/if}
+        {#if data?.green.next}<button disabled={busy} onclick={()=>builds.push(data!.green.next!)}>Older builds</button>{/if}
+      </div>
+    {/if}
     {#if pending}
       <div class="set">
         <h2>Confirm {pending.change.action} · {project} / {channels[selected]}</h2>
@@ -165,7 +184,13 @@
     {/if}
     {#if error}<p role="alert">{error}</p>{/if}
   </div>
-  <h2>Channel history</h2>
+  <div class="summary">
+    <h2>Channel history</h2>
+    <div class="row">
+      {#if pages.length}<button disabled={busy || !!pending} onclick={()=>pages.pop()}>Newer assignments</button>{/if}
+      {#if data?.history.next}<button disabled={busy || !!pending} onclick={()=>pages.push(data!.history.next!)}>Older assignments</button>{/if}
+    </div>
+  </div>
   {#each history as r (r.id)}
     <div class="row entry">
       <span class="badge" class:succeeded={r.active}>{r.active ? 'Active' : r.action}</span>

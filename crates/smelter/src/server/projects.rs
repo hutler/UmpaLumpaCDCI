@@ -20,9 +20,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod actions;
 mod proposals;
 mod validation;
 pub(crate) use validation::check_projects;
+pub(super) use validation::valid_registry;
 pub(super) const FORBIDDEN: Error = Error(StatusCode::FORBIDDEN, "insufficient permission");
 const LIMIT: Error = Error(
     StatusCode::TOO_MANY_REQUESTS,
@@ -69,6 +71,10 @@ struct Project {
 }
 
 impl Access {
+    pub(super) fn project_names(&self) -> impl Iterator<Item = &String> {
+        self.projects.keys()
+    }
+
     pub(super) fn registered(&self, name: &str) -> bool {
         self.projects.contains_key(name)
     }
@@ -129,6 +135,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/access", get(access))
         .route("/projects", get(list))
         .route("/projects/{name}/start", post(start))
+        .route("/runs/{id}/actions", get(actions::for_run))
         .route("/runs/{id}/diagnostics", get(report))
         .route(
             "/runs/{id}/errors",
@@ -199,7 +206,7 @@ pub(super) async fn permission(app: &App, role: Role, id: &str) -> Result<Permis
     let policy = project
         .as_ref()
         .and_then(|name| app.access.projects.get(name));
-    if role != Role::Admin && policy.is_none() {
+    if role == Role::Reader || (role != Role::Admin && policy.is_none()) {
         return Err(FORBIDDEN);
     }
     if let Some(p) = policy {
@@ -264,39 +271,16 @@ pub(super) async fn schedule(
 ) -> Result<Json<Pipeline>, Error> {
     crate::config::validate(&plan).map_err(|_| INVALID)?;
     let mut tx = app.store.pool.begin().await.map_err(anyhow::Error::from)?;
-    if let Some(root) = &access.root {
-        // Count the initial pipeline even for a run created before M3.
-        let retries: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM submissions WHERE root=? AND pipeline_id!=root",
-        )
-        .bind(root)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(anyhow::Error::from)?;
-        if retries >= 2 {
-            return Err(LIMIT);
-        }
+    if actions::chain_full(&mut tx, &access).await? {
+        return Err(LIMIT);
     }
     let pipeline = Store::submit_project(&mut tx, plan, access.project.as_deref())
         .await
         .map_err(|_| INVALID)?;
-    let snapshot = if role != Role::Admin {
-        let hash = digest(
-            &serde_json::to_string(&(&access.project, &pipeline.plan))
-                .map_err(anyhow::Error::from)?,
-        );
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM submissions WHERE snapshot=?")
-            .bind(&hash)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(anyhow::Error::from)?;
-        if count >= 3 {
-            return Err(LIMIT);
-        }
-        Some(hash)
-    } else {
-        None
-    };
+    let (snapshot, full) = actions::snapshot(&mut tx, role, &access, &pipeline.plan).await?;
+    if full {
+        return Err(LIMIT);
+    }
     sqlx::query("INSERT INTO submissions(pipeline_id,root,snapshot,publishing) VALUES(?,?,?,?)")
         .bind(&pipeline.pipeline_id)
         .bind(access.root.as_ref().unwrap_or(&pipeline.pipeline_id))

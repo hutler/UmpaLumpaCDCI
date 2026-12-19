@@ -91,7 +91,7 @@ try {
   const first=await build('A');
   assert.equal(steam('preview').status,'no_assignment');
   const proposal=change(null,{action:'assign',...first});
-  await post('reader',proposal,401);
+  await post('reader',proposal,403);
   await post('operator',proposal,403);
   await post('publisher',{...proposal,sha256:'0'.repeat(64)},422);
   const a=await post('publisher',proposal);

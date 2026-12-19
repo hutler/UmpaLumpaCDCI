@@ -89,7 +89,7 @@ try {
   save('projects.json',{projects:[{name:'game',file:'game.yml'},{name:'release',file:'release.yml',publish:true}]});
   let server=await h.startServer();
   assert.equal(call('reader','start_pipeline',{project:'game'}).error,-32602);
-  assert.equal((await api('reader','projects/game/start',{})).status,401);
+  assert.equal((await api('reader','projects/game/start',{})).status,403);
   assert.equal((await api('operator','runs',{command:['whoami']})).status,403);
   assert.equal((await api('operator','projects/release/start?confirm_publish=true',{})).status,403);
   assert.match(invoke('start_pipeline',{project:'release'}).error,/403/);
@@ -148,7 +148,7 @@ try {
   save('ai.json',{provider:'local',model:process.env.SMELTER_TEST_MODEL||'qwen',endpoint,
     per_run:2,daily_requests:2,daily_tokens:20000,max_tokens:512});
   server=await h.startServer();
-  assert.equal((await api('reader',ask,{question})).status,401);
+  assert.equal((await api('reader',ask,{question})).status,403);
   assert.equal((await api('operator',ask,{question,yaml:true})).status,403);
   assert.equal((await api('admin',ask,{question:'password=NEVER_TRANSMIT'})).status,400);
   // The recorder runs in this Node process. Avoid blocking its event loop.

@@ -80,13 +80,33 @@ fn status(runs: &[Run]) -> Status {
 
 // One ordered join gives every pipeline and all its attempts from the same
 // snapshot. Keep only the current group and one row of lookahead in memory.
-fn history(reader: &mut SqliteConnection) -> stream::BoxStream<'_, Result<Pipeline>> {
-    let rows = sqlx::query(
-        "SELECT p.pipeline_id AS id,p.plan,p.created_at AS submitted,r.*
-         FROM pipelines p LEFT JOIN runs r ON r.pipeline_id=p.pipeline_id
-         ORDER BY p.rowid DESC,r.rowid",
-    )
-    .fetch(reader);
+fn history(
+    reader: &mut SqliteConnection,
+    limit: Option<u32>,
+    before: Option<String>,
+    project: Option<String>,
+) -> stream::BoxStream<'_, Result<Pipeline>> {
+    // Apply LIMIT to plans, never to joined attempts. Keep the unbounded
+    // export on a direct ordered scan without materializing a list of IDs.
+    let rows = match limit {
+        Some(n) => sqlx::query(
+            "SELECT p.pipeline_id AS id,p.plan,p.created_at AS submitted,r.*
+             FROM pipelines p LEFT JOIN runs r ON r.pipeline_id=p.pipeline_id
+             WHERE p.rowid IN (
+               SELECT rowid FROM pipelines WHERE rowid < CASE WHEN ?1 IS NULL THEN 9223372036854775807
+                 ELSE (SELECT rowid FROM pipelines WHERE pipeline_id=?1 AND (?2 IS NULL OR project=?2)) END
+               AND (?2 IS NULL OR project=?2) ORDER BY rowid DESC LIMIT ?3)
+             ORDER BY p.rowid DESC,r.rowid",
+        ).bind(before).bind(project).bind(n),
+        None => sqlx::query(
+            "SELECT p.pipeline_id AS id,p.plan,p.created_at AS submitted,r.*
+             FROM pipelines p LEFT JOIN runs r ON r.pipeline_id=p.pipeline_id
+             WHERE p.rowid < CASE WHEN ?1 IS NULL THEN 9223372036854775807
+               ELSE (SELECT rowid FROM pipelines WHERE pipeline_id=?1 AND (?2 IS NULL OR project=?2)) END
+             AND (?2 IS NULL OR p.project=?2)
+             ORDER BY p.rowid DESC,r.rowid",
+        ).bind(before).bind(project),
+    }.fetch(reader);
     stream::try_unfold((rows, None), |(mut rows, pending)| async move {
         let mut row = match pending {
             Some(row) => row,
@@ -242,14 +262,20 @@ impl Store {
         }))
     }
 
-    pub(in crate::server) async fn export_pipelines(&self) -> Result<axum::body::Body> {
-        self.export_history(history).await
+    pub(in crate::server) async fn export_pipelines(
+        &self,
+        limit: Option<u32>,
+        before: Option<String>,
+        project: Option<String>,
+    ) -> Result<axum::body::Body> {
+        self.export_history(move |reader| history(reader, limit, before, project))
+            .await
     }
 
     #[cfg(test)]
     pub(in crate::server) async fn pipelines(&self) -> Result<Vec<Pipeline>> {
         let mut reader = self.readers.acquire().await?;
-        history(&mut reader).try_collect().await
+        history(&mut reader, None, None, None).try_collect().await
     }
 
     pub(in crate::server) async fn assignment(&self, id: &str) -> Result<Option<Box<Assignment>>> {
@@ -304,6 +330,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let slots=sqlx::query_as::<_,(String,Option<String>)>(
             "SELECT id,capabilities FROM agents WHERE (id=? OR capabilities IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM agent_drain WHERE agent_id=agents.id)
              AND NOT EXISTS (SELECT 1 FROM runs WHERE agent_id=agents.id AND status IN ('running','cancelling'))")
             .bind(agent).fetch_all(&mut *tx).await?;
         let Some((_, capabilities)) = slots.iter().find(|(id, _)| id == agent) else {

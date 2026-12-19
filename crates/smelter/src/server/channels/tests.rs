@@ -257,7 +257,7 @@ async fn reader_downloads_the_selected_assignment_but_cannot_publish() -> anyhow
         .json(&cmd)
         .send()
         .await?;
-    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let assigned: Value = client
         .post(&root)
         .bearer_auth(&publisher)
@@ -450,6 +450,89 @@ async fn cleanup_racing_assignment_and_clear_preserves_rollback() {
 }
 
 #[tokio::test]
+async fn bounded_history_keeps_heads_and_pinned_builds_across_changes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = server(dir.path()).await;
+    let a = green(&app, "old").await;
+    let original = publish(&app, assign(&a, None)).await.unwrap();
+    let b = green(&app, "other").await;
+    let mut current = publish(&app, assign(&b, Some(&original))).await.unwrap();
+    for i in 0..50 {
+        let next = if i % 2 == 0 { &a } else { &b };
+        current = publish(&app, assign(next, Some(&current))).await.unwrap();
+    }
+    let retired = green(&app, "unreferenced").await;
+    green(&app, "recent").await;
+    let latest = green(&app, "newest").await;
+    let view = |before: Option<String>, green_before: Option<String>| {
+        snapshot(
+            &app,
+            Filter {
+                project: Some("tide".into()),
+                channel: Some("qa".into()),
+                limit: Some(2),
+                snapshot: true,
+                before,
+                green_before,
+                active: None,
+            },
+        )
+    };
+    let first = view(None, None).await.unwrap().0;
+    assert_eq!(first["history"]["items"][0]["id"], current.id);
+    let cursor = |v: &Value| v["next"].as_str().map(str::to_owned);
+    let next = cursor(&first["history"]);
+    let older = cursor(&first["green"]);
+    let newer = publish(&app, assign(&a, Some(&current))).await.unwrap();
+    let (page, removed) = tokio::join!(view(next.clone(), older.clone()), clean(&app));
+    assert_eq!(removed["retired"], 1);
+    let raced = page.unwrap().0;
+    let second = view(next, older).await.unwrap().0;
+    assert_eq!(raced["history"], second["history"]);
+    assert_eq!(second["heads"].as_array().unwrap().len(), 2);
+    assert!(
+        second["heads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == newer.id)
+    );
+    assert!(
+        second["heads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == latest.id)
+    );
+    assert_eq!(
+        second["history"]["items"][0]["id"],
+        first["history"]["items"][1]["previous_id"]
+    );
+    assert_eq!(second["green"]["items"][1]["id"], a.id);
+    assert!(!lookup(&app.store, &retired.id).await.unwrap().available);
+    let mut items = second["history"].clone();
+    let mut seen = 4;
+    while let Some(c) = cursor(&items) {
+        items = view(Some(c), None).await.unwrap().0["history"].take();
+        seen += items["items"].as_array().unwrap().len();
+        assert!(seen <= 52);
+    }
+    assert_eq!(seen, 52);
+    assert_eq!(items["items"][1]["id"], original.id);
+    let restore = Change {
+        action: "rollback".into(),
+        run_id: None,
+        sha256: None,
+        target_id: Some(original.id),
+        ..assign(&a, Some(&newer))
+    };
+    let restored = publish(&app, restore.clone()).await.unwrap();
+    assert_eq!(restored.sha256, a.sha256);
+    assert_eq!(publish(&app, restore).await.unwrap().id, restored.id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn upgrade_indexes_existing_games_once_in_completion_order() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let app = server(dir.path()).await;
@@ -469,21 +552,22 @@ async fn upgrade_indexes_existing_games_once_in_completion_order() -> anyhow::Re
     app.store.pool.close().await;
     for _ in 0..2 {
         let upgraded = server(dir.path()).await;
-        let entries = list(
+        let response = list(
             State(upgraded.clone()),
             Query(Filter {
                 project: Some("tide".into()),
-                channel: None,
-                active: None,
+                ..Filter::default()
             }),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 100_000).await?;
+        let entries: Vec<Value> = serde_json::from_slice(&bytes)?;
         assert_eq!(entries.len(), 2);
-        assert!(entries[0].active && !entries[1].active);
-        assert_eq!(entries[0].run_id, first.run_id);
-        assert_eq!(entries[0].previous_id.as_ref(), Some(&second.id));
+        assert_eq!(entries[0]["active"], true);
+        assert_eq!(entries[1]["active"], false);
+        assert_eq!(entries[0]["run_id"], first.run_id);
+        assert_eq!(entries[0]["previous_id"], second.id);
         upgraded.store.pool.close().await;
     }
     Ok(())

@@ -18,7 +18,11 @@ use tokio_tungstenite::{
 
 const LEASE: Duration = Duration::from_secs(15);
 
-pub async fn connect(agent: &Agent, worker: &Worker) -> Result<()> {
+pub async fn connect(
+    agent: &Agent,
+    worker: &Worker,
+    retry: &mut crate::reconnect::Backoff,
+) -> Result<()> {
     let mut request = agent.endpoint.as_str().into_client_request()?;
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", agent.credentials.token))?;
     auth.set_sensitive(true);
@@ -43,7 +47,7 @@ pub async fn connect(agent: &Agent, worker: &Worker) -> Result<()> {
         "incompatible server protocol"
     );
     eprintln!("Agent {} connected", agent.credentials.agent_id);
-    serve(ws, worker).await
+    serve(ws, worker, retry).await
 }
 
 /// Session owns the attempt; losing the connection immediately drops its tree.
@@ -139,7 +143,11 @@ impl Attempt {
     }
 }
 
-async fn serve<S>(mut ws: WebSocketStream<S>, worker: &Worker) -> Result<()>
+async fn serve<S>(
+    mut ws: WebSocketStream<S>,
+    worker: &Worker,
+    retry: &mut crate::reconnect::Backoff,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -171,7 +179,9 @@ where
                     Message::Ping(_) | Message::Pong(_) => continue,
                     _ => bail!("unexpected WebSocket message"),
                 };
-                match serde_json::from_str(&text)? {
+                let message = serde_json::from_str(&text)?;
+                retry.reset();
+                match message {
                     ServerMessage::Heartbeat => deadline = Instant::now() + lease,
                     ServerMessage::Assign {attempt_id, command, lease_secs, job, ..} => {
                         ensure!(active.is_none(), "multiple concurrent assignments");
@@ -265,7 +275,8 @@ mod tests {
         let (server, client) = tokio::io::duplex(8192);
         let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let agent = tokio::spawn(async move { serve(client, &work).await });
+        let agent =
+            tokio::spawn(async move { serve(client, &work, &mut Default::default()).await });
         timeout(Duration::from_secs(8), async {
             let assign = ServerMessage::Assign {
                 run_id: "r".into(),

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 pub(super) struct Store {
     pub(super) pool: SqlitePool,
-    readers: SqlitePool,
+    pub(super) readers: SqlitePool,
     log_readers: SqlitePool,
     pub(super) tails: super::log_tail::Tails,
     #[cfg(feature = "log-timing")]
@@ -127,6 +127,18 @@ impl Store {
         sqlx::query("CREATE INDEX IF NOT EXISTS run_history ON runs(pipeline_id)")
             .execute(&mut *tx)
             .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS pipeline_project ON pipelines(project)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS channel_timeline ON channel_events(project,seq)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS agent_drain (
+                     agent_id TEXT PRIMARY KEY NOT NULL REFERENCES agents(id))",
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("UPDATE agents SET capabilities=NULL")
             .execute(&mut *tx)
             .await?;
@@ -260,7 +272,7 @@ impl Store {
     // Send an unbounded JSON export in chunks from a single WAL snapshot.
     // Backpressure must never hold the scheduler's only writer. A wall clock
     // timeout releases the reader even if the client stops reading entirely.
-    async fn export_history<T: serde::Serialize + Send + 'static>(
+    pub(super) async fn export_history<T: serde::Serialize + Send + 'static>(
         &self,
         fetch: impl for<'a> FnOnce(&'a mut sqlx::SqliteConnection) -> stream::BoxStream<'a, Result<T>>
         + Send
@@ -319,10 +331,11 @@ impl Store {
         } else {
             "SELECT * FROM runs WHERE rowid < ? ORDER BY rowid DESC LIMIT ?"
         };
+        let mut reader = self.readers.acquire().await?;
         let cursor = match before {
             Some(id) => sqlx::query_scalar("SELECT rowid FROM runs WHERE run_id=?")
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *reader)
                 .await?
                 .unwrap_or(0_i64),
             None => i64::MAX,
@@ -330,7 +343,7 @@ impl Store {
         sqlx::query(rows)
             .bind(cursor)
             .bind(i64::from(limit))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *reader)
             .await?
             .into_iter()
             .map(run)
