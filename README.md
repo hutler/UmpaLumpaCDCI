@@ -64,7 +64,7 @@ cargo build --locked --workspace --release
 
 - **Пользователю** — [первый запуск и ежедневная работа](docs/user-guide.md), [веб-интерфейс](docs/team.md), [пайплайны](docs/pipelines.md), [примеры](examples/).
 - **Интегратору** — [Lode](docs/lode.md), [источники и изоляция](docs/sources.md), [вебхуки и расписания](docs/events.md), [права, CLI и MCP](docs/automation.md), [необязательная модель](docs/ai.md).
-- **Игровой команде** — [тестовая сцена Tide](docs/game-testing.md), [запуск игры](docs/game-runner.md), [каналы QA](docs/channels.md), [SteamPipe](docs/steam.md). Отправка в закрытую ветку `qa` выключена до настройки. Проверена локально, живая приёмка Steamworks остаётся открытой.
+- **Игровой команде** — [тестовая сцена Tide](docs/game-testing.md), [запуск игры](docs/game-runner.md), [каналы QA](docs/channels.md), [SteamPipe](docs/steam.md), [доставка в Steam и папки](docs/deploy.md). Отправка в закрытую ветку `qa` выключена до настройки. Проверена локально, живая приёмка Steamworks остаётся открытой.
 - **Администратору** — [установка, обновление и откат](docs/install.md), [переход со старых версий](docs/user-guide.md#обновление), [резервные копии и восстановление](docs/operations.md).
 - **Разработчику** — [сборка и тесты](docs/development.md), [приёмка](docs/acceptance.md), [нагрузка](docs/performance.md), [задержки журналов на Windows Server](docs/log-latency.md).
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import {channels, ConflictError, staleReview, type Access, type Change, type Channel, type ChannelSnapshot, type Delivery, type Project, type client} from './api.ts';
   import {poll} from './poll.ts';
+  import Destinations from './Destinations.svelte';
   let {api, access, projects, navigate, notify}: {
     api: ReturnType<typeof client>; access:Access; projects:Project[];
     navigate:(id:string)=>void; notify:(text:string,id:string)=>void;
@@ -173,7 +174,7 @@
         <h2>Confirm {pending.change.action} · {project} / {channels[selected]}</h2>
         <code>{pending.source.package} · SHA-256 {pending.source.sha256}</code>
         {#if selected==='qa'}
-          <p>{pending.change.action==='clear' ? 'This does not withdraw a build already on Steam.' : 'A configured Steam publisher will deploy this build to the qa branch.'}</p>
+          <p>{pending.change.action==='clear' ? 'This does not withdraw external builds.' : 'Multi-target delivery needs separate approval. A legacy Steam watcher can publish this assignment automatically.'}</p>
         {/if}
         {#if stale}<p role="alert">Channel changed. Cancel and review the new version.</p>{/if}
         <div class="row">
@@ -184,6 +185,11 @@
     {/if}
     {#if error}<p role="alert">{error}</p>{/if}
   </div>
+  {#if selected==='qa' && !pending}
+    {#key project + '/' + (head?.id ?? '')}
+      <Destinations {api} {project} {publisher} {head} {navigate} disabled={busy || !!offline} />
+    {/key}
+  {/if}
   <div class="summary">
     <h2>Channel history</h2>
     <div class="row">
