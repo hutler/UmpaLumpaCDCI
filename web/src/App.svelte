@@ -6,18 +6,30 @@
   import QueuePanel from './QueuePanel.svelte';
   import Templates from './Templates.svelte';
   import { attempts, mergeHistory, reconcile } from './history.ts';
-  import { active, client, commandText, parseCommand, type Access, type Project, type Artifact, type Run, type Pipeline } from './api.ts';
+  import ArtifactFile from './ArtifactFile.svelte';
+  import { blocks, follow, followLog, tail } from './follow.ts';
+  import { limitMessage, LimitError, active, client, commandText, parseCommand, type Access, type Project, type RunFile, type Actions, type Run, type Pipeline } from './api.ts';
 
   let password = $state('');
   let access = $state<Access>();
   let catalog = $state<Project[]>([]);
   const projects = $derived(catalog.filter(p=>!p.publish));
+  const launchable = $derived(access?.role==='reader' ? [] : access?.role==='operator' ? projects : catalog);
+  const canLaunch = $derived(access?.role==='admin' || launchable.length>0);
   let project = $state('');
   let focused = $state<{offset: number; text: string}>();
   let api = $state<ReturnType<typeof client>>();
   let busy = $state(false);
   let error = $state('');
+  let listError = $state('');
   let disconnected = $state('');
+  let statusError = $state('');
+  let pipelineError = $state('');
+  let fileError = $state('');
+  let actionError = $state('');
+  let actions = $state<Actions>();
+  let listReady = $state(false);
+  let opening = $state<string>();
   let runs = $state<Run[]>([]);
   let older = $state<Run[]>([]);
   let more = $state(true);
@@ -39,10 +51,10 @@
   }
   let selected = $state<Run>();
   let details = $state<Pipeline>();
-  let nextDetailsAt = 0;
   const snapshot = $derived(details?.plan);
-  let artifacts = $state<Artifact[]>([]);
+  let artifacts = $state<RunFile[]>([]);
   let log = $state('');
+  const lines=$derived(blocks(log));
   let loading = $state(false);
   let shortened = $state(false);
   let output = $state<HTMLPreElement>();
@@ -57,10 +69,9 @@
     if (!inbox) unread = Math.min(20,unread+1);
   }
   let command = $state('');
-  let timer: ReturnType<typeof setTimeout>;
+  const lifetime = new AbortController();
+  let selection = new AbortController();
   let generation = 0;
-  let offset = 0;
-  let done = false;
   const pathRun = () => /^\/runs\/([0-9a-f-]{36})\/?$/i.exec(location.pathname)?.[1];
   const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 
@@ -77,37 +88,108 @@
       const session = client(password.trim());
       access = await session.access();
       catalog = await session.projects();
-      project = projects[0]?.name ?? '';
-      runs = await session.list();
+      project = launchable[0]?.name ?? '';
       api = session;
       password = '';
-      selectRun(pathRun() ?? runs[0]?.run_id);
+      selectRun(pathRun());
+      // A deep link can stream its log before the first list arrives.
+      const {signal}=lifetime;
+      follow(signal,async()=>{
+        const list=await session.list(undefined,signal);
+        const delta=await reconcile(runs,older,list,session.status);
+        return {list,...delta};
+      },({list,updates,alerts})=>{
+        if (listReady) {
+          for (const r of alerts) notify((r.name || 'Run') + ' · ' + r.status, r.run_id);
+        }
+        older=mergeHistory(runs,older,list,updates);
+        runs=list;
+        listReady=true;
+        listError='';
+        if (!opening && list.length && page==='Runs') selectRun(list[0].run_id);
+        return 2000;
+      },e=>listError=message(e));
     });
   }
 
   function selectRun(id?: string) {
     page = 'Runs';
     inbox = false;
-    clearTimeout(timer);
+    selection.abort();
+    selection=new AbortController();
     generation++;
+    opening=id;
     log = '';
     focused = undefined;
-    details = undefined;
+    details = actions = undefined;
     artifacts = [];
     loading = true;
-    shortened = done = false;
-    offset = 0;
+    shortened = false;
     selected = runs.find(r => r.run_id === id) ?? older.find(r => r.run_id === id);
-    error = disconnected = '';
-    if (api) void poll(generation, id);
+    error = disconnected = statusError = pipelineError = fileError = actionError = '';
+    if (!api || !id) return;
+    const session=api, {signal}=selection;
+    let terminal=false;
+    let pipelineRequested=false;
+    follow(signal,()=>session.status(id),run=>{
+      statusError='';
+      selected=run;
+      terminal=!active(run.status);
+      const pipelineId=run.pipeline_id;
+      if (pipelineId && !pipelineRequested) {
+        pipelineRequested=true;
+        follow(signal,()=>session.pipeline(pipelineId),p=>{
+          pipelineError='';
+          details=p;
+          return active(p.status) ? 2000 : undefined;
+        },e=>pipelineError=message(e));
+      }
+      if (pipelineId && (run.status==='succeeded' || run.status==='failed')) {
+        follow(signal,()=>session.artifacts(id),files=>{
+          fileError='';
+          artifacts=files.filter(f=>f.run_id===id && f.attempt_id===run.attempt_id);
+          return undefined;
+        },e=>fileError=message(e));
+      }
+      return terminal ? undefined : 1000;
+    },e=>statusError=message(e));
+    followLog(signal,()=>terminal,position=>session.logs(id,position,signal),async text=>{
+      disconnected='';
+      loading=false;
+      if (!text) return;
+      const stick=!log || !output || output.scrollHeight-output.clientHeight-output.scrollTop<32;
+      const content=log+text;
+      if (content.length>500000) shortened=true;
+      log=tail(content);
+      await tick();
+      if (!signal.aborted && stick && output) output.scrollTop=output.scrollHeight;
+    },e=>disconnected=message(e));
     const position = new URLSearchParams(location.search).get('offset');
-    if (position && /^\d+$/.test(position) && id) void focusLog(id, Number(position));
+    if (position && /^\d+$/.test(position)) void focusLog(id, Number(position));
   }
+
+  // Refresh server hints when an attempt or its siblings finish. Mutations
+  // are always re-authorized, even if another user consumed the last retry.
+  $effect(()=>{
+    const session=api;
+    const id=selected?.run_id;
+    const status=selected?.status;
+    const pipelineStatus=details?.status;
+    if (!session || !id || access?.role==='reader') return;
+    const controller=new AbortController();
+    const {signal}=controller;
+    follow(signal,()=>session.actions(id,signal),info=>{
+      actionError='';
+      actions=info;
+      return status && !active(status) && pipelineStatus && !active(pipelineStatus) && info.retry ? 10000 : undefined;
+    },e=>{actions=undefined;actionError=message(e)});
+    return ()=>controller.abort();
+  });
 
   async function focusLog(id: string, position: number) {
     const epoch = generation;
     try {
-      const chunk = await api!.logs(id, position);
+      const chunk = await api!.logs(id, position,selection.signal);
       if (epoch !== generation) return;
       focused = {offset: position, text: chunk.text.split('\n').slice(0, 7).join('\n')};
       await tick();
@@ -126,57 +208,6 @@
     selectRun(id);
   }
 
-  async function poll(epoch: number, id?: string) {
-    if (!api || generation !== epoch) return;
-    let delay = 2000;
-    try {
-      const list = await api.list();
-      if (generation !== epoch) return;
-      const {updates, alerts} = await reconcile(runs, older, list, api.status);
-      if (generation !== epoch) return;
-      for (const r of alerts) notify((r.name || 'Run') + ' · ' + r.status, r.run_id);
-      older = mergeHistory(runs, older, list, updates);
-      runs = list;
-      if (!id && runs.length) id = runs[0].run_id;
-      if (id && !done) {
-        const run = updates.get(id) ?? await api.status(id);
-        const chunk = await api.logs(id, offset);
-        if (generation !== epoch) return;
-        const stick = !offset || !output || output.scrollHeight - output.clientHeight - output.scrollTop < 32;
-        selected = run;
-        loading = false;
-        offset = chunk.next;
-        if (chunk.text) {
-          const content = log + chunk.text;
-          if (content.length > 500000) shortened = true;
-          log = content.slice(-500000);
-          await tick();
-          if (generation !== epoch) return;
-          if (stick && output) output.scrollTop = output.scrollHeight;
-        }
-        if (run.pipeline_id && ['succeeded','failed'].includes(run.status) && chunk.eof) {
-          const files = await api.artifacts(id);
-          if (generation !== epoch) return;
-          artifacts = files;
-        }
-        done = chunk.eof && !active(run.status);
-        if (!done) delay = chunk.eof ? 150 : 0;
-      }
-      // Other jobs can finish or retry after the selected run has ended.
-      if (selected?.pipeline_id && (!details ||
-          (details.runs.some(r=>active(r.status)) && Date.now() >= nextDetailsAt))) {
-        const result = await api.pipeline(selected.pipeline_id);
-        if (generation !== epoch) return;
-        details = result;
-        nextDetailsAt = Date.now() + 2000;
-      }
-      disconnected = '';
-    } catch (e) {
-      if (generation === epoch) disconnected = message(e);
-    }
-    if (generation === epoch) timer = setTimeout(() => poll(epoch, id), delay);
-  }
-
   function start() {
     void act(async () => {
       const result = await api!.start(parseCommand(command));
@@ -186,13 +217,34 @@
     });
   }
 
-  function buildProject() {
+  function submitProject(request:()=>Promise<Pipeline>) {
+    const epoch=generation;
     void act(async () => {
-      const result = await api!.build(project);
-      editing = false;
-      runs = [...result.runs, ...runs.filter(r => !result.runs.some(s => s.run_id === r.run_id))];
-      navigate(result.runs[0].run_id);
+      try {
+        const result = await request();
+        if (generation!==epoch) return;
+        editing = false;
+        runs = [...result.runs, ...runs.filter(r => !result.runs.some(s => s.run_id === r.run_id))];
+        navigate(result.runs[0].run_id);
+      } catch(e) {
+        if (epoch!==generation) return;
+        if (e instanceof LimitError && actions && actions.retry && !editing) actions={...actions,limited:true,retry:false};
+        throw e;
+      }
     });
+  }
+
+  function buildProject() {
+    const item=launchable.find(p=>p.name===project);
+    if (!item || (item.publish && !confirm('Start '+item.name+'? This pipeline can publish externally.'))) return;
+    submitProject(()=>api!.build(item.name,item.publish));
+  }
+
+  function retry(id:string) {
+    if (!actions?.retry) return;
+    const publish=actions.publish;
+    if (publish && !confirm('Retry pipeline '+id+'? Check the previous publication first. This can publish externally again.')) return;
+    submitProject(()=>api!.retry(id,publish));
   }
 
   function cancel(id: string) {
@@ -204,7 +256,8 @@
 
   onDestroy(() => {
     generation++;
-    clearTimeout(timer);
+    selection.abort();
+    lifetime.abort();
   });
 </script>
 
@@ -220,7 +273,7 @@
   </div>
   {#if api}
     <button class="plain" onclick={() => location.reload()}>Sign out</button>
-    {#if access?.role === 'admin' || (access?.role !== 'reader' && projects.length)}
+    {#if canLaunch}
     <button class="primary" onclick={() => { editing = !editing; error = ''; }}>
       {editing ? 'Close' : '+ New run'}
     </button>
@@ -258,12 +311,12 @@
       </div>
     {/if}
     {#if editing}
-      {#if projects.length}
+      {#if launchable.length}
         <form class="compose" onsubmit={e => { e.preventDefault(); buildProject(); }}>
           <label for="project">Registered project</label>
           <div>
             <select id="project" bind:value={project}>
-              {#each projects as item}<option value={item.name}>{item.name}</option>{/each}
+              {#each launchable as item}<option value={item.name}>{item.name}{item.publish?' · Publishes':''}</option>{/each}
             </select>
             <button disabled={busy} class="primary">Start pipeline</button>
           </div>
@@ -280,12 +333,15 @@
       {/if}
     {/if}
     {#if error}<p role="alert">{error}</p>{/if}
-    {#if disconnected}<p role="alert">{disconnected} Retrying…</p>{/if}
+
     {#if page==='Channels' && access}
       <Delivery {api} projects={catalog} {access} {navigate} {notify} />
     {:else if page==='Templates'}
       <Templates />
     {:else}
+    {#if listError}<p role="alert">Run list · {listError}</p>{/if}
+    {#if statusError}<p role="alert">Run status · {statusError}</p>{/if}
+    {#if actionError}<p role="alert">Actions · {actionError}</p>{/if}
     {#if queue || selected?.status==='queued'}
       <QueuePanel {api} run={selected?.status==='queued' ? selected : undefined} />
     {/if}
@@ -309,7 +365,7 @@
               <small>{new Date(run.created_at).toLocaleString()}</small>
             </a>
           {:else}
-            <p>{queue ? 'Queue is empty' : 'No runs yet'}</p>
+            <p>{!listReady ? 'Loading runs…' : queue ? 'Queue is empty' : 'No runs yet'}</p>
           {/each}
           {#if !queue && more && recent.length===200}
             <button disabled={busy} class="plain" onclick={loadMore}>Load earlier runs</button>
@@ -322,7 +378,7 @@
           <div class="detail">
             <h1>{selected.name ?? 'Run'} <code>{selected.run_id.slice(0, 8)}</code></h1>
             <span class="badge {selected.status}">{selected.status}</span>
-            {#if access?.role !== 'reader' && (selected.status === 'running' || selected.status === 'queued')}
+            {#if actions?.cancel && (selected.status === 'running' || selected.status === 'queued')}
               <button disabled={busy} class="danger" onclick={() => cancel(selected!.run_id)}>Cancel run</button>
             {/if}
           </div>
@@ -333,13 +389,19 @@
             {#if selected.exit_code !== null}<strong>Exit code {selected.exit_code}</strong>{/if}
             {#if selected.reason}<span>{selected.reason}</span>{/if}
           </div>
+          {#if pipelineError}<p role="alert">Pipeline · {pipelineError}</p>{/if}
+          {#if fileError}<p role="alert">Artifacts · {fileError}</p>{/if}
           {#if selected.pipeline_id && details && snapshot}
             {@const pipeline = selected.pipeline_id}
             <div class="pipeline">
               <div class="summary">
                 <h2 title={pipeline}>Pipeline {pipeline.slice(0, 8)}</h2>
+                {#if actions?.retry}
+                  <button disabled={busy} onclick={()=>retry(pipeline)}>Retry pipeline{actions.publish?' · Publishes':''}</button>
+                {/if}
                 <code title={snapshot.config_hash}>Config {snapshot.config_hash.slice(0, 10)}</code>
               </div>
+              {#if actions?.limited}<p role="status">{limitMessage}</p>{/if}
               <div class="siblings" data-testid="pipeline-runs">
                 {#each attempts(details.runs) as {run:sibling, previous} (sibling.run_id)}
                   <button class="badge {sibling.status}" aria-current={sibling.run_id === selected.run_id ? 'step' : undefined}
@@ -371,21 +433,18 @@
                   <code>SHA-256 {engine.sha256}</code>
                 </details>
               {/if}
-              {#each artifacts as artifact}
-                <details>
-                  <summary>{artifact.path} · {artifact.size.toLocaleString()} bytes</summary>
-                  <code>SHA-256 {artifact.sha256}</code>
-                </details>
-              {/each}
             </div>
           {/if}
+          {#each artifacts as artifact (artifact.run_id+'/'+artifact.path)}
+            <ArtifactFile {api} file={artifact} />
+          {/each}
           {#if focused}
             <div class="terminal" id="evidence">
               <div class="summary">
                 <h2>Log excerpt · byte {focused.offset}</h2>
                 <button class="plain" onclick={() => navigate(selected!.run_id)}>Close</button>
               </div>
-              <pre>{focused.text}</pre>
+              <pre>{#each blocks(focused.text) as block}<span>{block}</span>{/each}</pre>
             </div>
           {/if}
           {#if access && !active(selected.status)}
@@ -401,14 +460,23 @@
               <h2>Console output</h2>
               {#if active(selected.status) && !disconnected}<span class="live">● Live</span>{/if}
             </div>
+            {#if disconnected}<p role="alert">Log · {disconnected}</p>{/if}
             {#if shortened}<small>Showing the latest output. Use smelter logs for the complete log.</small>{/if}
-            <pre bind:this={output}>{loading ? 'Loading…' : log || (active(selected.status) ? 'Waiting for output…' : 'No output')}</pre>
+            <pre bind:this={output}>{#if !log}{loading ? 'Loading…' : active(selected.status) ? 'Waiting for output…' : 'No output'}{:else}{#each lines as block}<span>{block}</span>{/each}{/if}</pre>
           </div>
         </section>
       {:else}
         <section class="empty">
-          <h1>{runs.length ? 'Opening run…' : 'Queue your first build'}</h1>
-          {#if !runs.length}<p>{access?.role==='reader' ? 'Waiting for the first run.' : 'Choose New run or run a command from the CLI.'}</p>{/if}
+          {#if opening || !listReady}
+            <h1>{opening ? 'Opening run…' : 'Loading runs…'}</h1>
+          {:else if runs.length}
+            <h1>Choose a run</h1>
+          {:else if canLaunch}
+            <h1>Queue your first build</h1><p>Choose New run to get started.</p>
+          {:else}
+            <h1>No runs yet</h1>
+            <p>{access?.role==='reader' ? 'Waiting for the first run.' : 'Ask the administrator to register a project available to your role.'}</p>
+          {/if}
         </section>
       {/if}
     </div>
@@ -416,6 +484,7 @@
   </main>
 {/if}
 <style>
+  pre span:not(:only-child) {display:block}
   .tabs {display:flex; align-items:center; gap:5px; margin:-10px 0 25px; border-bottom:1px solid var(--line)}
   .tabs small {margin-left:auto; text-transform:capitalize}
   .tabs button {background:transparent; color:var(--muted); border:0; border-radius:0; padding-block:14px}

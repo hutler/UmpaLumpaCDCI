@@ -87,9 +87,24 @@ async function measure(count,steps) {
       const query=db.prepare('EXPLAIN QUERY PLAN SELECT * FROM runs WHERE pipeline_id=? ORDER BY rowid');
       assert.match(query.all(ids[0]).map(r=>r.detail).join(' '),/SEARCH runs USING INDEX run_history/);
     } finally { db.close(); }
+    const pageBefore=memory(server.pid);
+    const pageStart=performance.now();
+    const chunk=call(cli,[...args,'pipelines','--limit','50']);
+    const pageMs=Math.round(performance.now()-pageStart);
+    const pageAfter=memory(server.pid);
+    const page=JSON.parse(chunk);
+    assert.deepEqual(page.map(p=>p.pipeline_id),ids.slice(0,50));
+    const last=h.cli('pipelines','--limit','1','--before',ids.at(-2));
+    assert.equal(last.length,1);
+    assert.equal(last[0].pipeline_id,ids.at(-1));
+    assert.equal(last[0].runs.length,steps+1);
+    assert.equal(last[0].runs.at(-1).status,'lost');
+    assert.ok(pageMs<15000);
+    console.log('HISTORY_PAGE '+JSON.stringify({os:process.platform,count,steps,limit:50,pageMs,
+      bytes:Buffer.byteLength(chunk),before:pageBefore,after:pageAfter}));
     const before=memory(server.pid);
     const start=performance.now();
-    const body=call(cli,[...args,'pipelines']);
+    const body=call(cli,[...args,'pipelines','--all']);
     const cliMs=Math.round(performance.now()-start);
     assert.ok(cliMs<15000,`pipelines CLI took ${cliMs} ms`);
     const after=memory(server.pid);

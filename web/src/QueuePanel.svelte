@@ -10,6 +10,7 @@
     dependencies: 'Waiting for earlier steps',
     no_agents: 'No agents online',
     busy: 'All matching agents are busy',
+    maintenance: 'Matching agent paused for maintenance',
     os: 'Operating system mismatch',
     labels: 'Missing required labels',
     tools: 'Missing tool or SDK version',
@@ -52,12 +53,15 @@
       </div>
     {/if}
     <details data-testid="agent-list">
-      <summary>Agents · {snapshot.agents.length} online · {snapshot.agents.filter(agent => !agent.busy).length} idle</summary>
+      <summary>Agents · {snapshot.agents.length} online · {snapshot.agents.filter(agent => !agent.busy && !agent.draining).length} idle</summary>
       <div class="agents">
         {#each snapshot.agents as agent (agent.id)}
           <div class="slot">
             <code title={agent.id}>{agent.id.slice(0,8)}</code>
-            <span class="badge" class:running={agent.busy} class:succeeded={!agent.busy}>{agent.busy ? 'Busy' : 'Idle'}</span>
+            <span class="badge" class:running={agent.busy} class:succeeded={!agent.busy && !agent.draining}>
+              {agent.ready_to_stop ? 'Ready to stop' : agent.draining ? 'Draining' : agent.busy ? 'Busy' : 'Idle'}
+            </span>
+            {#if agent.attempt_id}<small title={agent.attempt_id}>Attempt {agent.attempt_id.slice(0,8)}</small>{/if}
             <span>{agent.os} · {agent.isolation ? 'Isolated' : 'Trusted'}</span>
             <small>{agent.labels.join(' · ')}</small>
           </div>

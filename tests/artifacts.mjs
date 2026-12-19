@@ -96,8 +96,8 @@ try {
   assert.equal(download.status, 200);
   assert.ok(data.equals(download.data));
   assert.equal((await call(endpoint, null)).status, 401);
-  assert.equal((await call('tokens', reader, 'POST')).status, 401);
-  assert.equal((await call('runs/' + run.run_id + '/cancel', reader, 'POST')).status, 401);
+  assert.equal((await call('tokens', reader, 'POST')).status, 403);
+  assert.equal((await call('runs/' + run.run_id + '/cancel', reader, 'POST')).status, 403);
   assert.equal((await call('attempts/' + run.attempt_id + '/artifact?path=file', reader, 'PUT')).status, 401);
   mcp(run, pipeline.pipeline_id, artifacts);
   const out = join(dir, 'downloaded archive.bin');

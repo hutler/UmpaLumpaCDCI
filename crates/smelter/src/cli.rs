@@ -1,5 +1,7 @@
+mod history;
 mod mcp;
 mod steam;
+mod wait;
 
 use std::{
     fs::{self, OpenOptions},
@@ -67,6 +69,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Check a local server directory without starting services or contacting sources.
+    Doctor(crate::server::doctor::Options),
+    /// Inspect, drain or resume one registered agent (admin only).
+    Agent {
+        id: Uuid,
+        #[arg(value_enum, default_value_t=AgentMode::Status)]
+        mode: AgentMode,
+    },
     /// Validate local projects.json and project YAML without scheduling work.
     CheckProjects {
         /// Also contact configured Git and Lode sources to resolve revisions.
@@ -105,6 +115,8 @@ enum Action {
     Channels {
         #[arg(value_parser = project_name)]
         project: String,
+        #[command(flatten)]
+        page: history::Page,
     },
     /// Download the exact package linked to a channel assignment.
     Fetch {
@@ -136,8 +148,18 @@ enum Action {
     },
     /// Show a single run
     Status { id: Uuid },
-    /// List recent runs
-    List,
+    /// Wait for a run or pipeline. Only success returns exit code 0.
+    Wait {
+        id: Uuid,
+        /// The identifier refers to an entire pipeline.
+        #[arg(long)]
+        pipeline: bool,
+        /// Stop waiting after this many seconds. Does not cancel the build.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        timeout_secs: Option<u32>,
+    },
+    /// List runs, newest first.
+    List(history::Page),
     /// Read output for one run from the beginning or a saved byte offset
     Logs {
         id: Uuid,
@@ -188,7 +210,12 @@ enum Action {
         dry_run: bool,
     },
     /// Show saved pipelines.
-    Pipelines,
+    Pipelines {
+        #[command(flatten)]
+        page: history::Page,
+        #[arg(long, value_parser = project_name)]
+        project: Option<String>,
+    },
     /// Inspect a local Lode workspace, history, locks and optionally a shelf.
     LodeInspect {
         #[arg(long)]
@@ -243,12 +270,13 @@ impl Cli {
         }
         // Keep M1/M2 CLI defaults. Only an explicit role enables a delegated writer.
         Ok(match self.action {
-            Action::List
+            Action::List(_)
+            | Action::Wait { .. }
             | Action::Queue
             | Action::Status { .. }
             | Action::Logs { .. }
             | Action::Details { .. }
-            | Action::Pipelines
+            | Action::Pipelines { .. }
             | Action::Projects
             | Action::Diagnostics { .. }
             | Action::Game { .. }
@@ -269,10 +297,34 @@ impl Cli {
     }
 }
 
-pub async fn execute() -> Result<()> {
-    use crate::server::operations;
+#[derive(Clone, Copy, ValueEnum)]
+enum AgentMode {
+    Status,
+    Drain,
+    Resume,
+}
+
+pub async fn execute() -> Result<std::process::ExitCode> {
     let args = Cli::parse();
+    if let Action::Wait {
+        id,
+        pipeline,
+        timeout_secs,
+    } = args.action
+    {
+        let api = Api::new(&args.data_dir, args.server.clone(), args.client_role()?)?;
+        return wait::execute(&api, id, pipeline, timeout_secs, args.json).await;
+    }
+    execute_command(args).await?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+async fn execute_command(args: Cli) -> Result<()> {
+    use crate::server::operations;
     match &args.action {
+        Action::Doctor(options) => {
+            return options.run(&args.data_dir, args.json).await;
+        }
         Action::CheckProjects { resolve } => {
             return crate::server::projects::check_projects(&args.data_dir, *resolve, args.json);
         }
@@ -345,12 +397,8 @@ pub async fn execute() -> Result<()> {
             );
             return steam::execute(&api, &args.data_dir, operation).await;
         }
-        Action::Channels { project } => {
-            return print_data(
-                api.get("channels").query(&[("project", project)]),
-                args.json,
-            )
-            .await;
+        Action::Channels { project, page } => {
+            return page.show(&api, "channels", Some(project), args.json).await;
         }
         Action::Fetch { assignment, out } => {
             let (sha256, size) = api.fetch(assignment, &out).await?;
@@ -363,6 +411,14 @@ pub async fn execute() -> Result<()> {
         Action::Mcp => return mcp::serve(&api, role).await,
         Action::Projects => return print_data(api.get("projects"), args.json).await,
         Action::Queue => return print_data(api.get("queue"), args.json).await,
+        Action::Agent { id, mode } => {
+            let request = match mode {
+                AgentMode::Status => api.get(&format!("agents/{id}")),
+                AgentMode::Drain => api.post(&format!("agents/{id}/drain")),
+                AgentMode::Resume => api.post(&format!("agents/{id}/resume")),
+            };
+            return print_data(request, args.json).await;
+        }
         Action::Start {
             project,
             confirm_publish,
@@ -399,17 +455,8 @@ pub async fn execute() -> Result<()> {
         Action::Logs { id, follow, offset } => {
             return api.logs(id, offset, follow, args.json).await;
         }
-        Action::List => {
-            let runs: Vec<Run> = response(api.get("runs")).await?;
-            if args.json {
-                println!("{}", serde_json::to_string(&runs)?);
-            } else {
-                for run in &runs {
-                    display_run(run);
-                }
-            }
-            return Ok(());
-        }
+        Action::Wait { .. } => unreachable!("wait has its own exit code"),
+        Action::List(page) => return page.show(&api, "runs", None, args.json).await,
         Action::Details { id } => {
             let pipeline: Pipeline = response(api.get(&format!("pipelines/{id}"))).await?;
             if args.json {
@@ -425,16 +472,8 @@ pub async fn execute() -> Result<()> {
             let pipeline: Pipeline = response(api.retry(id, confirm_publish)).await?;
             return display_pipeline(&pipeline, args.json);
         }
-        Action::Pipelines => {
-            let pipelines: Vec<Pipeline> = response(api.get("pipelines")).await?;
-            if args.json {
-                println!("{}", serde_json::to_string(&pipelines)?);
-            } else {
-                for pipeline in pipelines {
-                    display_pipeline(&pipeline, false)?;
-                }
-            }
-            return Ok(());
+        Action::Pipelines { page, project } => {
+            return page.show(&api, "pipelines", project, args.json).await;
         }
         Action::Artifacts { id } => {
             return print_data(api.report(id, "artifacts"), args.json).await;
@@ -451,7 +490,8 @@ pub async fn execute() -> Result<()> {
             }
             return Ok(());
         }
-        Action::CheckProjects { .. }
+        Action::Doctor(_)
+        | Action::CheckProjects { .. }
         | Action::Init { .. }
         | Action::Backup { .. }
         | Action::Restore { .. }

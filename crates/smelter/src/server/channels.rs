@@ -1,13 +1,15 @@
 //! Delivery moves pointers to exact, trusted game attempts. The artifact
 //! files and completed reports themselves are never rewritten.
 use super::{Error, FORBIDDEN, Id, Role, Shared, Store, artifacts, digest};
+use axum::response::IntoResponse;
 use axum::{
     Extension, Json, Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::Response,
     routing::{get, post},
 };
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection, sqlite::SqliteRow};
@@ -43,12 +45,17 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/channels/cleanup", post(cleanup))
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Filter {
     project: Option<String>,
     channel: Option<String>,
     active: Option<bool>,
+    before: Option<String>,
+    limit: Option<u32>,
+    #[serde(default)]
+    snapshot: bool,
+    green_before: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,7 +79,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn read(row: SqliteRow) -> Result<Self, Error> {
+    fn read(row: SqliteRow) -> sqlx::Result<Self> {
         Ok(Self {
             id: row.try_get("id")?,
             previous_id: row.try_get("previous_id")?,
@@ -99,7 +106,7 @@ impl Entry {
             .fetch_optional(db)
             .await?
             .ok_or(MISSING)?;
-        Self::read(row)
+        Ok(Self::read(row)?)
     }
 
     async fn verify(&self, store: &Store) -> Result<File, Error> {
@@ -113,29 +120,107 @@ impl Entry {
     }
 }
 
-async fn list(
-    State(app): State<Shared>,
-    Query(q): Query<Filter>,
-) -> Result<Json<Vec<Entry>>, Error> {
+// Read one more row than requested to distinguish a final full page.
+async fn page(
+    db: &mut SqliteConnection,
+    project: &str,
+    channel: &str,
+    before: Option<&str>,
+    limit: u32,
+    available: bool,
+) -> Result<Value, Error> {
     let rows = sqlx::query(
-        "SELECT * FROM channel_history WHERE project=coalesce(?,project)
-         AND channel=coalesce(?,channel) AND active=coalesce(?,active) ORDER BY seq DESC",
+        "SELECT * FROM channel_history WHERE project=?1 AND channel=?2
+         AND seq < CASE WHEN ?3 IS NULL THEN 9223372036854775807
+           ELSE (SELECT seq FROM channel_events WHERE id=?3 AND project=?1 AND channel=?2) END
+         AND (NOT ?4 OR available) ORDER BY seq DESC LIMIT ?5",
     )
-    .bind(q.project)
-    .bind(q.channel)
-    .bind(q.active)
-    .fetch_all(&app.store.pool)
+    .bind(project)
+    .bind(channel)
+    .bind(before)
+    .bind(available)
+    .bind(limit + 1)
+    .fetch_all(db)
     .await?;
+    let more = rows.len() > limit as usize;
     let entries = rows
         .into_iter()
+        .take(limit as usize)
         .map(Entry::read)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(
-        entries
-            .into_iter()
-            .filter(|e| app.access.registered(&e.project))
-            .collect(),
-    ))
+        .collect::<sqlx::Result<Vec<_>>>()?;
+    let next = entries.last().filter(|_| more).map(|e| &e.id);
+    Ok(json!({"items":entries,"next":next}))
+}
+
+async fn snapshot(app: &Shared, q: Filter) -> Result<Json<Value>, Error> {
+    let invalid = Error(
+        StatusCode::BAD_REQUEST,
+        "expected project and channel for snapshot",
+    );
+    let (Some(project), Some(channel)) = (q.project, q.channel) else {
+        return Err(invalid);
+    };
+    if q.active.is_some() || !app.access.registered(&project) {
+        return Err(invalid);
+    }
+    let limit = q.limit.unwrap_or(25);
+    // Both cursors and all heads refer to one read snapshot, including
+    // availability changes from cleanup and a concurrent QA assignment.
+    let mut tx = app.store.readers.begin().await?;
+    let heads=sqlx::query("SELECT * FROM channel_history WHERE id IN (SELECT id FROM channel_heads WHERE project=?) ORDER BY seq DESC")
+        .bind(&project).fetch_all(&mut *tx).await?.into_iter().map(Entry::read).collect::<sqlx::Result<Vec<_>>>()?;
+    let history = page(
+        &mut tx,
+        &project,
+        &channel,
+        q.before.as_deref(),
+        limit,
+        false,
+    )
+    .await?;
+    let green = page(
+        &mut tx,
+        &project,
+        "latest-green",
+        q.green_before.as_deref(),
+        limit,
+        true,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"heads":heads,"history":history,"green":green})))
+}
+
+async fn list(State(app): State<Shared>, Query(q): Query<Filter>) -> Result<Response, Error> {
+    super::check_limit(q.limit)?;
+    if q.snapshot {
+        return Ok(snapshot(&app, q).await?.into_response());
+    }
+    if q.green_before.is_some() {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "green_before requires snapshot",
+        ));
+    }
+    // Filter hidden projects before LIMIT, including when a project has
+    // been removed from the registry since an assignment was recorded.
+    let projects = app
+        .access
+        .project_names()
+        .filter(|p| q.project.as_ref().is_none_or(|v| v == *p))
+        .collect::<Vec<_>>();
+    let visible = json!(projects).to_string();
+    let body=app.store.export_history(move|reader|{
+        sqlx::query("SELECT * FROM channel_history WHERE project IN (SELECT value FROM json_each(?1))
+            AND (?2 IS NULL OR channel=?2) AND (?3 IS NULL OR active=?3)
+            AND seq < CASE WHEN ?4 IS NULL THEN 9223372036854775807
+              ELSE (SELECT seq FROM channel_events WHERE id=?4 AND project IN (SELECT value FROM json_each(?1))
+                    AND (?2 IS NULL OR channel=?2)) END
+            ORDER BY seq DESC LIMIT ?5")
+          .bind(visible).bind(q.channel).bind(q.active).bind(q.before).bind(q.limit.map_or(-1,i64::from))
+          .fetch(reader).map(|row|Ok(Entry::read(row?)?)).boxed()
+    }).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 async fn lookup(store: &Store, id: &str) -> Result<Entry, Error> {

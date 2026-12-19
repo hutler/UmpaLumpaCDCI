@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 struct Slot {
     id: String,
     busy: bool,
+    draining: bool,
     caps: Option<Capabilities>,
 }
 
@@ -43,6 +44,10 @@ fn reasons(slots: &[Slot], job: Option<(&Plan, &str)>, blocked: bool) -> Vec<&'s
             }
             (None, _) => {} // A legacy agent may run a trusted direct command.
         }
+        if slot.draining {
+            missing.insert("maintenance");
+            continue;
+        }
         if !slot.busy {
             return vec!["scheduling"];
         }
@@ -70,16 +75,21 @@ impl Store {
         let mut tx = self.readers.begin().await?;
         let mut slots = Vec::new();
         let mut agents = Vec::new();
-        let rows=sqlx::query("SELECT id,capabilities,EXISTS(SELECT 1 FROM runs WHERE agent_id=agents.id AND status IN ('running','cancelling')) AS busy FROM agents ORDER BY id")
+        let rows = sqlx::query(
+            "SELECT a.id,a.capabilities,r.attempt_id,d.agent_id IS NOT NULL AS draining
+             FROM agents a LEFT JOIN runs r ON r.agent_id=a.id AND r.status IN ('running','cancelling')
+             LEFT JOIN agent_drain d ON d.agent_id=a.id ORDER BY a.id")
             .fetch_all(&mut *tx).await?;
         for row in rows {
             let id: String = row.try_get("id")?;
             if !online.contains(&id) {
                 continue;
             }
+            let attempt_id: Option<&str> = row.try_get("attempt_id")?;
             let slot = Slot {
                 id,
-                busy: row.try_get("busy")?,
+                busy: attempt_id.is_some(),
+                draining: row.try_get("draining")?,
                 caps: row
                     .try_get::<Option<&str>, _>("capabilities")?
                     .map(serde_json::from_str)
@@ -93,6 +103,7 @@ impl Store {
                 .take(64)
                 .collect();
             agents.push(json!({"id":slot.id,"busy":slot.busy,"isolation":c.is_some_and(|c|c.isolation),
+                "draining":slot.draining,"ready_to_stop":slot.draining && !slot.busy,"attempt_id":attempt_id,
                 "os":c.map(|c|c.os.as_str()).filter(|s|public_label(s)).unwrap_or("unknown"),"labels":labels}));
             slots.push(slot);
         }

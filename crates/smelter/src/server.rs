@@ -3,11 +3,13 @@ mod artifacts;
 mod channels;
 mod checks;
 mod diagnostics;
+pub(crate) mod doctor;
 mod events;
 mod game;
 mod log_tail;
 #[cfg(feature = "log-timing")]
 mod log_timing;
+mod maintenance;
 pub(crate) mod operations;
 pub(crate) mod projects;
 mod session;
@@ -138,6 +140,12 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
     let token = fs::read_to_string(dir.join("admin.token")).context("run smelter init first")?;
     ensure!(token.trim().len() >= 32, "invalid administrator token");
     let tls = RustlsConfig::from_pem_file(dir.join("cert.pem"), dir.join("key.pem")).await?;
+    // Reserve the port before migrations or background publishers can run.
+    let listener = std::net::TcpListener::bind(addr)
+        .with_context(|| format!("cannot bind HTTPS listener on {addr}"))?;
+    let bound = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let server = axum_server::from_tcp_rustls(listener, tls)?;
     // An M0 data directory predates the read-only credential.
     let reader = dir.join("reader.token");
     if !reader.try_exists()? {
@@ -160,6 +168,7 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         changes: watch::channel(()).0,
     });
     let admin = Router::new()
+        .merge(maintenance::routes())
         .route("/tokens", post(issue))
         .route("/runs", post(start))
         .route("/pipelines", post(submit))
@@ -193,10 +202,8 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .layer(middleware::from_fn(headers))
         .with_state(app);
-    eprintln!("Smelter listening on https://{addr}");
-    axum_server::bind_rustls(addr, tls)
-        .serve(router.into_make_service())
-        .await?;
+    eprintln!("Smelter listening on https://{bound}");
+    server.serve(router.into_make_service()).await?;
     Ok(())
 }
 
@@ -279,7 +286,6 @@ async fn require_admin(
 ) -> Result<Response, Error> {
     match role(&app, req.headers())? {
         Role::Admin => Ok(next.run(req).await),
-        Role::Reader => Err(UNAUTHORIZED),
         _ => Err(FORBIDDEN),
     }
 }
@@ -307,7 +313,7 @@ async fn authorize(
             axum::http::Method::GET | axum::http::Method::HEAD
         )
     {
-        return Err(UNAUTHORIZED);
+        return Err(FORBIDDEN);
     }
     req.extensions_mut().insert(role);
     Ok(next.run(req).await)
@@ -317,8 +323,29 @@ fn can_read(app: &App, headers: &HeaderMap) -> bool {
     role(app, headers).is_ok()
 }
 
-async fn pipelines(State(app): State<Shared>) -> Result<Response, Error> {
-    let body = app.store.export_pipelines().await?;
+#[derive(Deserialize)]
+struct PipelineHistory {
+    limit: Option<u32>,
+    before: Option<String>,
+    project: Option<String>,
+}
+
+fn check_limit(limit: Option<u32>) -> Result<(), Error> {
+    if limit.is_some_and(|n| !(1..=1000).contains(&n)) {
+        return Err(Error(StatusCode::BAD_REQUEST, "expected limit 1..1000"));
+    }
+    Ok(())
+}
+
+async fn pipelines(
+    State(app): State<Shared>,
+    Query(q): Query<PipelineHistory>,
+) -> Result<Response, Error> {
+    check_limit(q.limit)?;
+    let body = app
+        .store
+        .export_pipelines(q.limit, q.before, q.project)
+        .await?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
@@ -444,13 +471,11 @@ struct History {
 }
 
 async fn list(State(app): State<Shared>, Query(q): Query<History>) -> Result<Response, Error> {
+    check_limit(q.limit)?;
     let Some(limit) = q.limit else {
         let body = app.store.export(q.before).await?;
         return Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response());
     };
-    if !(1..=1000).contains(&limit) {
-        return Err(Error(StatusCode::BAD_REQUEST, "expected limit 1..1000"));
-    }
     Ok(Json(app.store.list(limit, q.before, q.include_active).await?).into_response())
 }
 

@@ -158,6 +158,10 @@ fn inspect(dir: &Path, resolve: bool) -> Vec<Record> {
         .collect()
 }
 
+pub(in crate::server) fn valid_registry(dir: &Path) -> bool {
+    inspect(dir, false).iter().all(|p| p.issue.is_none())
+}
+
 pub(crate) fn check_projects(dir: &Path, resolve: bool, json: bool) -> Result<()> {
     let projects = inspect(dir, resolve);
     let ok = projects.iter().all(|p| p.issue.is_none());

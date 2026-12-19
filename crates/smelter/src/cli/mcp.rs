@@ -120,12 +120,12 @@ impl Endpoint {
 const TOOLS: &[(&str, &str, Endpoint)] = &[
     (
         "list_runs",
-        "List command attempts in reverse creation order",
+        "List attempts newest first (default 50). Pass the last run_id as before for older records.",
         Endpoint::List("runs"),
     ),
     (
         "list_pipelines",
-        "List pipeline snapshots and results",
+        "List snapshots and all attempts newest first (default 50). Pass the last pipeline_id as before for older records.",
         Endpoint::List("pipelines"),
     ),
     (
@@ -222,6 +222,13 @@ fn tools(role: Role) -> Vec<Value> {
         if matches!(endpoint, Endpoint::Log) {
             properties["offset"] = json!({"type":"integer","minimum":0});
         }
+        if matches!(endpoint, Endpoint::List("runs" | "pipelines")) {
+            properties["limit"]=json!({"type":"integer","minimum":1,"maximum":1000,"default":50});
+            properties["before"]=json!({"type":"string","format":"uuid"});
+            if matches!(endpoint,Endpoint::List("pipelines")){
+                properties["project"]=json!({"type":"string","pattern":"^[A-Za-z0-9_-]+$"});
+            }
+        }
         if matches!(endpoint, Endpoint::Ask) {
             properties["question"] = json!({"type":"string","minLength":1,"maxLength":1024});
             required.push("question");
@@ -250,6 +257,9 @@ fn route(api: &Api, role: Role, params: &Value) -> Option<RequestBuilder> {
     let args = params.get("arguments").unwrap_or(&empty).as_object()?;
     if !args.keys().all(|key| {
         Some(key.as_str()) == endpoint.key()
+            || (matches!(key.as_str(), "limit" | "before")
+                && matches!(endpoint, Endpoint::List("runs" | "pipelines")))
+            || (key == "project" && matches!(endpoint, Endpoint::List("pipelines")))
             || (key == "offset" && matches!(endpoint, Endpoint::Log))
             || (key == "question" && matches!(endpoint, Endpoint::Ask))
             || (key == "confirm_publish" && endpoint.can_confirm(role))
@@ -262,6 +272,23 @@ fn route(api: &Api, role: Role, params: &Value) -> Option<RequestBuilder> {
         None => false,
     };
     Some(match endpoint {
+        Endpoint::List(path @ ("runs" | "pipelines")) => {
+            let limit = args.get("limit").map_or(Some(50), Value::as_u64)?;
+            if !(1..=1000).contains(&limit) {
+                return None;
+            }
+            let mut req = api.get(path).query(&[("limit", limit)]);
+            if let Some(before) = args.get("before") {
+                req = req.query(&[(
+                    "before",
+                    Uuid::parse_str(before.as_str()?).ok()?.to_string(),
+                )]);
+            }
+            if let Some(project) = args.get("project") {
+                req = req.query(&[("project", project_name(project.as_str()?).ok()?)]);
+            }
+            req
+        }
         Endpoint::List(path) => api.get(path),
         Endpoint::Pipeline => api.get(&format!("pipelines/{}", id()?)),
         Endpoint::Run => api.get(&format!("runs/{}", id()?)),
@@ -366,6 +393,11 @@ mod tests {
             json!({"name":"get_log","arguments":{"run_id":id,"offset":-1}}),
             json!({"name":"get_metrics","arguments":{"run_id":id,"role":"admin"}}),
             json!({"name":"list_runs","arguments":{"command":"write"}}),
+            json!({"name":"list_runs","arguments":{"project":"demo"}}),
+            json!({"name":"list_runs","arguments":{"limit":0}}),
+            json!({"name":"list_pipelines","arguments":{"limit":1001}}),
+            json!({"name":"list_pipelines","arguments":{"project":"../demo"}}),
+            json!({"name":"list_pipelines","arguments":{"before":"invalid"}}),
             json!({"name":"retry_pipeline","arguments":{"pipeline_id":id,"limit":1000}}),
             json!({"name":"cancel_run"}),
             json!({"name":"ask_build","arguments":{"run_id":id}}),

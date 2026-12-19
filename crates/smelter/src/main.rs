@@ -3,6 +3,6 @@ mod config;
 mod server;
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<std::process::ExitCode> {
     cli::execute().await
 }

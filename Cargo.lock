@@ -1839,6 +1839,7 @@ dependencies = [
  "regex",
  "reqwest",
  "roxmltree",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml_ng",

@@ -4,12 +4,13 @@ mod credentials;
 mod executor;
 mod isolation;
 mod process_tree;
+mod reconnect;
 mod session;
 mod workspace;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 /// Run one Smelter job at a time over an outgoing TLS connection.
 #[derive(Parser)]
@@ -79,14 +80,7 @@ async fn main() -> Result<()> {
     let agent = credentials::Agent::load(&options).await?;
     let worker = workspace::Worker::new(&options, agent.transfers.clone())?;
     tokio::select! {
-        _ = async {
-            loop {
-                if let Err(err) = session::connect(&agent, &worker).await {
-                    eprintln!("Session lost: {err:#}. Reconnecting in 1s.");
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        } => unreachable!(),
+        result = reconnect::run(&agent, &worker) => result,
         result = shutdown() => Ok(result?),
     }
 }

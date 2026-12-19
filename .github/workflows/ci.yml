@@ -35,13 +35,18 @@ jobs:
       - run: node tests/log-contention.mjs
       - run: node tests/recovery.mjs
       - run: node tests/scheduler.mjs
+      - run: node tests/history-pages.mjs
+      - run: node tests/wait.mjs
       - run: node tests/artifacts.mjs
       - run: node tests/m3.mjs
+      - run: node tests/run-actions.mjs
       - run: node tests/install.mjs
       - name: Verify offline backup, recovery, token rotation and failed writes
         run: node tests/operations.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
+      - run: node tests/doctor.mjs
+      - run: node tests/agent-ops.mjs
       - name: Test QA delivery and offline SteamPipe publisher
         run: node tests/m5.mjs
         env:
