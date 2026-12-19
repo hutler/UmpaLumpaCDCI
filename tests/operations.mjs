@@ -176,7 +176,7 @@ try {
 
   // Repeat installation and restoration on the same history. Preserve each
   // disabled file, including the two left by the original restore.
-  const keys = ['extensions.json','events.json','publishers.json','ai.json',
+  const keys = ['extensions.json','extension-resources.json','events.json','publishers.json','ai.json',
     'steam.json','destinations.json','deploy.json'];
   const previousFiles = new Map(restored.disabled.map(name =>
     [name+'.disabled', digest(join(serverDir,name+'.disabled'))]));

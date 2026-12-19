@@ -9,7 +9,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use super::{App, Shared, artifacts};
+use super::{App, Shared, artifacts, store::Dispatch};
 
 const LEASE: Duration = Duration::from_secs(15);
 
@@ -76,8 +76,10 @@ async fn session(
     // from an M0 worker. Never hand it a trusted command during registration.
     let mut ready = false;
     let mut refresh = false;
+    let mut awaiting = false;
+    let mut fresh = false;
     loop {
-        if ready && refresh {
+        if ready && refresh && !awaiting {
             refresh = false;
             if let Some(job) = active {
                 if !job.cancelling
@@ -99,7 +101,23 @@ async fn session(
                     job.cancelling = true;
                     job.deadline = Some(Instant::now() + LEASE);
                 }
-            } else if let Some(run) = app.store.assign(agent).await? {
+            } else {
+                let held = std::mem::take(&mut fresh);
+                let run = match app.store.dispatch(agent, held).await? {
+                    Dispatch::Refresh => {
+                        awaiting = true;
+                        send(socket, ServerMessage::RefreshExtensions).await?;
+                        continue;
+                    }
+                    Dispatch::Idle => {
+                        if held {
+                            send(socket, ServerMessage::ReleaseExtensions).await?;
+                            app.changes.send_replace(());
+                        }
+                        continue;
+                    }
+                    Dispatch::Assign(run) => run,
+                };
                 let attempt_id = run.attempt_id.context("missing attempt id")?;
                 // Install cleanup before any file or network operation can fail.
                 let job = active.insert(Attempt {
@@ -163,13 +181,25 @@ async fn session(
                 refresh = true;
                 app.changes.send_replace(());
             }
+            AgentMessage::Ready { capabilities } => {
+                ensure!(
+                    awaiting && capabilities.extension_registry.is_some(),
+                    "unexpected registry confirmation"
+                );
+                app.store.report(agent, Some(&capabilities)).await?;
+                awaiting = false;
+                fresh = true;
+                refresh = true;
+            }
             AgentMessage::Heartbeat => {
                 if !ready {
                     // Legacy M0 workers start with a heartbeat and have no Hello.
                     ready = true;
                     refresh = true;
                 }
-                deadline = Instant::now() + LEASE;
+                if !awaiting {
+                    deadline = Instant::now() + LEASE;
+                }
                 send(socket, ServerMessage::Heartbeat).await?;
             }
             AgentMessage::Log {

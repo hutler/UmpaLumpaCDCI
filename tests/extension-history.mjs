@@ -56,7 +56,7 @@ try {
   const output=[saved,current,reader('list'),reader('list','--limit','10'),...mcp(saved.run_id)];
   for(const entry of output) {
     assert.match(JSON.stringify(entry),/run_id/);
-    assert.doesNotMatch(JSON.stringify(entry),/history\.private|extension_wire|"extensions"/);
+    assert.doesNotMatch(JSON.stringify(entry),/history\.private|extension_wire|extension_registry|"extensions"/);
   }
   assert.equal(saved.agent_id,original.agent_id);
   assert.equal(saved.capabilities.os,original.capabilities.os);

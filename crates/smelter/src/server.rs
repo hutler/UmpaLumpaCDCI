@@ -463,7 +463,7 @@ async fn connect(
         return Err(Error(StatusCode::CONFLICT, "incompatible agent protocol"));
     }
     let mut response = ws
-        .max_message_size(1024 * 1024)
+        .max_message_size(smelter_protocol::MAX_AGENT_MESSAGE)
         .on_upgrade(move |socket| session::handle(socket, app, agent));
     response.headers_mut().insert(
         PROTOCOL_HEADER,

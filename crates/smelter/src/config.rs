@@ -197,9 +197,10 @@ fn compile(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -> Resu
         jobs,
     } = read(&file)?;
     ensure!(
-        sources
-            .iter()
-            .all(|s| s.revision.is_empty() && s.tree_sha256.is_empty() && s.pin.is_none()),
+        sources.iter().all(|s| s.revision.is_empty()
+            && s.tree_sha256.is_empty()
+            && s.pin.is_none()
+            && matches!(s.provider.as_deref(), None | Some("snapshot"))),
         "source pins are assigned by the resolver"
     );
     ensure!(
@@ -387,10 +388,21 @@ fn validate_schema(plan: &Plan) -> Result<()> {
             .chain(plan.engine.iter().map(|e| e.path.as_str()))
     };
     disjoint(mounts())?;
+    if plan.sources.iter().any(|src| src.provider.is_some()) {
+        ensure!(
+            plan.sources
+                .iter()
+                .all(|src| src.shelf.is_none() && src.pr.is_none()),
+            "snapshot sources cannot accompany untrusted reviews"
+        );
+    }
     for src in &plan.sources {
         ensure!(
             src.kind == "extension"
-                || (src.extension.is_none() && src.pin.is_none() && src.tree_sha256.is_empty()),
+                || (src.extension.is_none()
+                    && src.pin.is_none()
+                    && src.tree_sha256.is_empty()
+                    && src.provider.is_none()),
             "unexpected extension fields on built-in source"
         );
         ensure!(

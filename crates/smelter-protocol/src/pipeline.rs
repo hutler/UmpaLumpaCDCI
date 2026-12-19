@@ -76,6 +76,8 @@ pub struct PullRequest {
 pub struct Source {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<Identity>,
@@ -177,6 +179,21 @@ fn default_timeout() -> u64 {
     3600
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionStatus {
+    Ready,
+    Invalid,
+    TooLarge,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionRegistry {
+    pub revision: String,
+    pub status: ExtensionStatus,
+    pub source_provider: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Capabilities {
@@ -196,6 +213,9 @@ pub struct Capabilities {
     pub extension_wire: Option<u16>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<Identity>,
+    /// Presence negotiates a fresh registry check before extension assignment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_registry: Option<ExtensionRegistry>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

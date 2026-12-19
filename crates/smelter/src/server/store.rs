@@ -8,6 +8,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
 use smelter_protocol::{Capabilities, Registered, Run, Token};
 mod pipelines;
+pub(super) use pipelines::{Dispatch, compatible, extension_support, supports};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},

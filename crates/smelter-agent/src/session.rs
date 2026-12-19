@@ -2,7 +2,8 @@ use crate::{credentials::Agent, workspace::Worker};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use smelter_protocol::{
-    AgentMessage, Assignment, PROTOCOL_HEADER, ServerMessage, WIRE_VERSION, compatible,
+    AgentMessage, Assignment, Capabilities, ExtensionRegistry, ExtensionStatus, MAX_AGENT_MESSAGE,
+    PROTOCOL_HEADER, ServerMessage, WIRE_VERSION, compatible, extensions,
 };
 use std::time::Duration;
 use tokio::{
@@ -144,6 +145,40 @@ impl Attempt {
     }
 }
 
+fn announcement(capabilities: Capabilities, held: bool) -> Result<(String, ExtensionRegistry)> {
+    let mut message = if held {
+        AgentMessage::Ready { capabilities }
+    } else {
+        AgentMessage::Hello { capabilities }
+    };
+    loop {
+        let text = serde_json::to_string(&message)?;
+        let (AgentMessage::Hello { capabilities } | AgentMessage::Ready { capabilities }) =
+            &mut message
+        else {
+            unreachable!()
+        };
+        let registry = capabilities
+            .extension_registry
+            .as_mut()
+            .context("missing extension status")?;
+        if text.len() <= MAX_AGENT_MESSAGE {
+            return Ok((text, registry.clone()));
+        }
+        if !capabilities.cache.is_empty() {
+            // Only a scheduler preference. Prefer keeping all pinned versions.
+            capabilities.cache.clear();
+        } else if !capabilities.extensions.is_empty() {
+            capabilities.extensions.clear();
+            capabilities.extension_wire = None;
+            registry.status = ExtensionStatus::TooLarge;
+            eprintln!("agent message exceeds 1 MiB; all extension assignments suspended");
+        } else {
+            bail!("agent labels and tools exceed 1 MiB");
+        }
+    }
+}
+
 async fn serve<S>(
     mut ws: WebSocketStream<S>,
     worker: &Worker,
@@ -157,22 +192,47 @@ where
     let mut lease = LEASE;
     let mut deadline = Instant::now() + lease;
     let mut active: Option<Attempt> = None;
-    let mut announce = true;
+    let mut previous: Option<ExtensionRegistry> = None;
+    let mut reservation = None;
+    let mut poll = true;
+    let mut confirm = false;
     loop {
-        if announce {
-            let hello = AgentMessage::Hello {
-                capabilities: worker.capabilities(),
-            };
-            timeout_at(
-                deadline,
-                ws.send(Message::Text(serde_json::to_string(&hello)?.into())),
-            )
-            .await??;
-            announce = false;
+        if poll || confirm {
+            let worker = worker.clone();
+            let last = previous.clone().filter(|_| !confirm);
+            let (caps, guard) = tokio::task::spawn_blocking(move || {
+                let guard = if confirm {
+                    worker
+                        .work
+                        .parent()
+                        .and_then(|d| extensions::lock_registry(d).ok())
+                } else {
+                    None
+                };
+                (
+                    worker.capabilities(last.as_ref(), confirm && guard.is_none()),
+                    guard,
+                )
+            })
+            .await?;
+            if let Some(caps) = caps {
+                let (text, registry) = announcement(caps, confirm)?;
+                previous = Some(registry);
+                // Keep the lock across selection, never across execution.
+                if confirm {
+                    reservation = Some(guard);
+                }
+                timeout_at(deadline, ws.send(Message::Text(text.into()))).await??;
+            }
+            poll = false;
+            confirm = false;
         }
         let reply = tokio::select! {
             _ = sleep_until(deadline) => bail!("lease expired"),
-            _ = beat.tick() => AgentMessage::Heartbeat,
+            _ = beat.tick() => {
+                poll = active.is_none() && reservation.is_none();
+                AgentMessage::Heartbeat
+            },
             frame = ws.next() => {
                 let text = match frame.context("server disconnected")?? {
                     Message::Text(text) => text,
@@ -183,10 +243,18 @@ where
                 let message = serde_json::from_str(&text)?;
                 retry.reset();
                 match message {
-                    ServerMessage::Heartbeat => deadline = Instant::now() + lease,
+                    ServerMessage::Heartbeat => {
+                        if reservation.is_none() { deadline = Instant::now() + lease; }
+                    }
+                    ServerMessage::RefreshExtensions => {
+                        ensure!(active.is_none() && reservation.is_none(), "unexpected registry refresh");
+                        confirm = true;
+                    }
+                    ServerMessage::ReleaseExtensions => reservation = None,
                     ServerMessage::Assign {run_id, attempt_id, command, lease_secs, job, ..} => {
                         ensure!(active.is_none(), "multiple concurrent assignments");
                         ensure!((1..=3600).contains(&lease_secs), "invalid lease duration");
+                        reservation = None;
                         lease = Duration::from_secs(lease_secs);
                         deadline = Instant::now() + lease;
                         active = Some(Attempt::start(worker, run_id, attempt_id, command, job)?);
@@ -203,7 +271,8 @@ where
                 let message = message?;
                 if matches!(message, AgentMessage::Finished { .. }) {
                     active = None;
-                    announce = true;
+                    previous = None;
+                    poll = true;
                     lease = LEASE;
                     deadline = Instant::now() + lease;
                 }
@@ -221,6 +290,47 @@ mod tests {
     use crate::executor::tests::fixture;
     use std::fs::File;
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[test]
+    fn hello_and_refresh_bound_the_entire_encoded_message() -> Result<()> {
+        let mut caps = Capabilities {
+            labels: vec!["λ☕".into()],
+            extension_registry: Some(ExtensionRegistry {
+                revision: "a".repeat(64),
+                status: ExtensionStatus::Ready,
+                source_provider: true,
+            }),
+            extension_wire: Some(1),
+            extensions: vec![extensions::Identity {
+                id: "example.source".into(),
+                version: "1.0.0".into(),
+                kind: "source".into(),
+                sha256: "b".repeat(64),
+            }],
+            ..Default::default()
+        };
+        let overhead = announcement(caps.clone(), false)?.0.len();
+        caps.labels[0].push_str(&"X".repeat(MAX_AGENT_MESSAGE - overhead));
+        for held in [false, true] {
+            let (exact, state) = announcement(caps.clone(), held)?;
+            assert_eq!(exact.len(), MAX_AGENT_MESSAGE);
+            assert_eq!(state.status, ExtensionStatus::Ready);
+            let mut cached = caps.clone();
+            cached.cache.push("https://example.invalid".into());
+            assert_eq!(announcement(cached, held)?.0, exact);
+            let mut over = caps.clone();
+            over.labels[0].push('X');
+            let (text, state) = announcement(over.clone(), held)?;
+            assert!(text.len() < MAX_AGENT_MESSAGE);
+            assert_eq!(state.status, ExtensionStatus::TooLarge);
+            let parsed: serde_json::Value = serde_json::from_str(&text)?;
+            assert!(parsed["capabilities"].get("extensions").is_none());
+            assert_eq!(parsed["capabilities"]["labels"][0], over.labels[0]);
+            over.labels[0].push_str(&"Y".repeat(1024));
+            assert!(announcement(over, held).is_err());
+        }
+        Ok(())
+    }
 
     fn test_worker(work: &std::path::Path) -> Worker {
         use clap::Parser;
@@ -265,6 +375,50 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_confirmation_holds_only_a_short_registry_read_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = test_worker(dir.path());
+        let (server, client) = tokio::io::duplex(8192);
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let agent =
+            tokio::spawn(async move { serve(client, &worker, &mut Default::default()).await });
+        timeout(Duration::from_secs(8), async {
+            let frame = server.next().await.unwrap()?.into_data();
+            assert!(matches!(
+                serde_json::from_slice(&frame)?,
+                AgentMessage::Hello { .. }
+            ));
+            let request = serde_json::to_string(&ServerMessage::RefreshExtensions)?;
+            server.send(Message::Text(request.into())).await?;
+            loop {
+                let frame = server.next().await.unwrap()?.into_data();
+                if matches!(serde_json::from_slice(&frame)?, AgentMessage::Ready { .. }) {
+                    break;
+                }
+            }
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .open(dir.path().join("extensions.lock"))?;
+            assert!(matches!(
+                file.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            let release = serde_json::to_string(&ServerMessage::ReleaseExtensions)?;
+            server.send(Message::Text(release.into())).await?;
+            while file.try_lock().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(server);
+            assert!(agent.await?.is_err());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
     }
 
     #[tokio::test]

@@ -251,6 +251,7 @@ async fn external_restore_expires_queue_and_keeps_receipt_binding() -> anyhow::R
     let mut t = Test::new(2).await;
     for target in &mut t.catalog.targets {
         let binding = crate::deployment::External {
+            build_receiver: false,
             identity: smelter_protocol::extensions::Identity {
                 id: "example.delivery".into(),
                 version: "1.0.0".into(),

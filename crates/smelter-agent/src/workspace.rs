@@ -4,7 +4,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use smelter_protocol::{Assignment, Capabilities, EXTENSION_WIRE, Source, extensions, git, lode};
+use smelter_protocol::{
+    Assignment, Capabilities, EXTENSION_WIRE, ExtensionRegistry, ExtensionStatus, Source,
+    extensions, git, lode,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -48,19 +51,45 @@ impl Worker {
         })
     }
 
-    pub fn capabilities(&self) -> Capabilities {
+    pub fn capabilities(
+        &self,
+        previous: Option<&ExtensionRegistry>,
+        lock_failed: bool,
+    ) -> Option<Capabilities> {
         let mut caps = self.capabilities.clone();
-        if let Some(data) = self.work.parent()
-            && let Ok(installed) = extensions::available(data)
-        {
-            caps.extensions = installed
-                .into_iter()
-                .filter(|pin| matches!(pin.kind.as_str(), "source" | "step"))
-                .collect();
-            if !caps.extensions.is_empty() {
-                caps.extension_wire = Some(EXTENSION_WIRE);
+        let snapshot = (!lock_failed)
+            .then(|| {
+                extensions::Snapshot::changed(
+                    self.work.parent().expect("absolute work directory"),
+                    previous.map(|p| p.revision.as_str()),
+                )
+                .ok()
+            })
+            .flatten();
+        let (revision, status) = match snapshot {
+            Some(None) => return None,
+            Some(Some(snapshot)) => {
+                caps.extensions = snapshot
+                    .available()
+                    .into_iter()
+                    .filter(|pin| matches!(pin.kind.as_str(), "source" | "step"))
+                    .collect();
+                if !caps.extensions.is_empty() {
+                    caps.extension_wire = Some(EXTENSION_WIRE);
+                }
+                (snapshot.revision().to_owned(), ExtensionStatus::Ready)
             }
-        }
+            None if previous.is_some_and(|p| p.status == ExtensionStatus::Invalid) => return None,
+            None => {
+                eprintln!("extension registry invalid or busy; extension assignments suspended");
+                (String::new(), ExtensionStatus::Invalid)
+            }
+        };
+        caps.extension_registry = Some(ExtensionRegistry {
+            revision,
+            status,
+            source_provider: true,
+        });
         let disks = Disks::new_with_refreshed_list();
         caps.disk_mb = disks
             .iter()
@@ -79,7 +108,7 @@ impl Worker {
                 }
             }
         }
-        caps
+        Some(caps)
     }
 
     pub async fn run(

@@ -7,6 +7,7 @@
   import QueuePanel from './QueuePanel.svelte';
   import ModulePin from './ModulePin.svelte';
   import Templates from './Templates.svelte';
+  import Modules from './Modules.svelte';
   import { attempts, mergeHistory, reconcile } from './history.ts';
   import ArtifactFile from './ArtifactFile.svelte';
   import { blocks, follow, followLog, tail } from './follow.ts';
@@ -63,7 +64,7 @@
   let shortened = $state(false);
   let output = $state<HTMLPreElement>();
   let editing = $state(false);
-  let page = $state<'Runs'|'Channels'|'Templates'>('Runs');
+  let page = $state<'Runs'|'Channels'|'Templates'|'Modules'>('Runs');
   let queue = $state(false);
   let notices = $state<{text:string;id:string}[]>([]);
   let inbox = $state(false);
@@ -307,7 +308,7 @@
 {:else}
   <main>
     <div class="tabs">
-      {#each ['Runs','Channels','Templates'] as name}
+      {#each ['Runs','Channels','Templates',...(access?.role==='admin'?['Modules']:[])] as name}
         <button aria-pressed={page===name} onclick={() => { page=name as typeof page; inbox=false; editing=false; }}>{name}</button>
       {/each}
       <small>{access?.role}</small>
@@ -349,6 +350,8 @@
       <Delivery {api} projects={catalog} {access} {navigate} {notify} />
     {:else if page==='Templates'}
       <Templates />
+    {:else if page==='Modules' && access?.role==='admin'}
+      <Modules {api} {navigate} />
     {:else}
     {#if listError}<p role="alert">Run list · {listError}</p>{/if}
     {#if statusError}<p role="alert">Run status · {statusError}</p>{/if}

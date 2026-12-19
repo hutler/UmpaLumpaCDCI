@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "kind", "cases"],
+  "properties": {
+    "version": {"const": 1},
+    "kind": {"enum": ["source", "step", "report", "delivery"]},
+    "cases": {"type":"array", "minItems":1, "maxItems":64}
+  },
+  "oneOf": [
+    {"properties":{"kind":{"const":"step"}, "cases":{"type":"array", "items":{"$ref":"#/$defs/step"}}}},
+    {"properties":{"kind":{"const":"report"}, "cases":{"type":"array", "items":{"$ref":"#/$defs/report"}}}},
+    {"properties":{"kind":{"const":"source"}, "cases":{"type":"array", "items":{"$ref":"#/$defs/source"}}}},
+    {"properties":{"kind":{"const":"delivery"}, "cases":{"type":"array", "items":{"$ref":"#/$defs/delivery"}}}}
+  ],
+  "$defs": {
+    "step": {
+      "type":"object", "additionalProperties":false,
+      "required":["recipe","text","expect"],
+      "properties":{
+        "recipe":{"type":"string"}, "text":{"type":"string"},
+        "expect":{
+          "type":"object","additionalProperties":false,"required":["exit_code","files"],
+          "properties":{
+            "exit_code":{"type":"integer","minimum":0,"maximum":255},
+            "files":{"type":"object","maxProperties":16,"additionalProperties":{"type":"string"}}
+          }
+        }
+      }
+    },
+    "report": {
+      "type":"object", "additionalProperties":false,
+      "required":["text","expect"],
+      "properties":{
+        "text":{"type":"string"},
+        "expect":{
+          "type":"object","additionalProperties":false,"required":["passed","failed","skipped"],
+          "properties":{"passed":{"type":"integer"},"failed":{"type":"integer"},"skipped":{"type":"integer"}}
+        }
+      }
+    },
+    "source": {
+      "type":"object","additionalProperties":false,"required":["source","ref","expect"],
+      "properties":{
+        "provider":{"const":"snapshot"},
+        "source":{"type":"string"},"ref":{"type":"string"},
+        "expect":{
+          "type":"object","additionalProperties":false,"required":["revision","tree_sha256"],
+          "properties":{"revision":{"type":"string"},"tree_sha256":{"type":"string"}}
+        }
+      }
+    },
+    "delivery": {
+      "type":"object","additionalProperties":false,"required":["target","text"],
+      "properties":{"target":{"type":"string"},"text":{"type":"string"}}
+    }
+  }
+}

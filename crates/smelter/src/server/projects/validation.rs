@@ -97,13 +97,19 @@ impl Issue {
     }
 }
 
-pub(super) fn plan(data: &Path, file: &Path, publish: bool, resolve: bool) -> Result<Plan, Issue> {
+pub(super) fn plan(
+    data: &Path,
+    file: &Path,
+    publish: bool,
+    resolve: bool,
+    project: &str,
+) -> Result<Plan, Issue> {
     let mut plan = config::preview(file).map_err(Issue::from_config)?;
     if !publish && plan.jobs.values().any(|j| j.publish) {
         return Err(Issue::new("publish_policy", "jobs.publish"));
     }
     if resolve {
-        config::pin_extensions(data, &mut plan).map_err(Issue::from_config)?;
+        config::pin_extensions(data, &mut plan, project).map_err(Issue::from_config)?;
         config::resolve_plan(plan).map_err(Issue::from_config)
     } else {
         Ok(plan)
@@ -149,7 +155,7 @@ fn inspect(dir: &Path, resolve: bool) -> Vec<Record> {
             } else if project.resolve_file(dir, &mut paths).is_err() {
                 Some(Issue::new("invalid_or_duplicate_file", "projects.file"))
             } else {
-                plan(dir, &project.file, project.publish, resolve).err()
+                plan(dir, &project.file, project.publish, resolve, &project.name).err()
             };
             Record {
                 project: if valid {
@@ -169,6 +175,12 @@ pub(in crate::server) fn valid_registry(dir: &Path) -> bool {
 
 pub(crate) fn check_projects(dir: &Path, resolve: bool, json: bool) -> Result<()> {
     let projects = inspect(dir, resolve);
+    if std::env::var_os("SMELTER_BENCH_REGISTRY").is_some() {
+        eprintln!(
+            "registry_reads={}",
+            smelter_protocol::extensions::registry_reads()
+        );
+    }
     let ok = projects.iter().all(|p| p.issue.is_none());
     if json {
         println!(

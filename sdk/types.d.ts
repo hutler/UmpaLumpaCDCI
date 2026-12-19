@@ -10,6 +10,10 @@ export interface Source {
   resolve: Action<{source: string; ref: string}, Snapshot, Snapshot>
   sync: Action<Snapshot & {source: string; run_id: string; attempt_id: string}, Snapshot, Snapshot>
 }
+export interface SnapshotSource {
+  resolve: Action<{source: string; ref: string}, {refs: Record<string, Snapshot>}, Snapshot>
+  sync: Source['sync']
+}
 export interface Step {
   run: Action<{run_id: string; attempt_id: string; recipe: string; input: Artifact},
     {text: string}, {exit_code: number; files: Record<string, string>}>
@@ -32,3 +36,15 @@ export interface Delivery {
   reconcile: Action<Operation, Receipt | {remote_id: null; sha256: null},
     ({state: 'accepted'} & Receipt) | {state: 'absent' | 'unknown'}>
 }
+
+/** Offline author inputs in cases.schema.json. Expected receipts and evidence
+ * are bound by the test host to its fresh operation and the supplied data. */
+export interface CaseByKind {
+  step: {recipe: string; text: string; expect: ReturnType<Step['run']>}
+  report: {text: string; expect: Omit<ReturnType<Report['parse']>, 'evidence'>}
+  source: {source: string; ref: string; provider?: 'snapshot'; expect: Snapshot}
+  delivery: {target: string; text: string}
+}
+export type Cases = {
+  [K in Kind]: {version: 1; kind: K; cases: CaseByKind[K][]}
+}[Kind]

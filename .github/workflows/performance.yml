@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/performance.yml'
       - 'tests/load.mjs'
+      - 'tests/m8-registry.mjs'
+      - 'tests/fixtures/registry.mjs'
       - 'tests/pipeline-history.mjs'
       - 'tests/fixtures/log-timing.mjs'
       - 'tests/harness.mjs'
@@ -34,5 +36,11 @@ jobs:
       - run: cargo build --locked --workspace --release
       - name: Measure 50 local agents and 100000 rows
         run: node tests/load.mjs --bin-dir target/release
+      - name: Measure registry reads and latency
+        run: node tests/m8-registry.mjs --bin-dir target/release
+      - name: Measure 50 agents with extension inventory
+        run: node tests/load.mjs --bin-dir target/release
+        env:
+          SMELTER_BENCH_EXTENSIONS: '1'
       - name: Measure multi-step pipeline history and concurrent submissions
         run: node tests/pipeline-history.mjs --bin-dir target/release
