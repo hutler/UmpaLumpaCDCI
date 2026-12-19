@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_yaml_ng::{self as yaml, Mapping, Value};
 use sha2::{Digest, Sha256};
-use smelter_protocol::{Engine, Job, Plan, PullRequest, Shelf, Source, git, lode};
+use smelter_protocol::{EXTENSION_WIRE, Engine, Job, Plan, PullRequest, Shelf, Source, git, lode};
+mod extensions;
+pub use extensions::{check_pins, pin_extensions};
 
 /// A trigger may pin exactly one mount of an operator-owned project.
 pub enum Pin {
@@ -157,6 +159,10 @@ impl std::fmt::Display for Problem {
 }
 
 pub fn resolve_plan(mut plan: Plan) -> Result<Plan> {
+    ensure!(
+        !plan.has_extensions() || plan.extension_wire == Some(EXTENSION_WIRE),
+        "extensions require a server-managed project"
+    );
     for source in &mut plan.sources {
         if !source.revision.is_empty() {
             continue;
@@ -191,8 +197,10 @@ fn compile(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -> Resu
         jobs,
     } = read(&file)?;
     ensure!(
-        sources.iter().all(|s| s.revision.is_empty()),
-        "revision is assigned by the resolver"
+        sources
+            .iter()
+            .all(|s| s.revision.is_empty() && s.tree_sha256.is_empty() && s.pin.is_none()),
+        "source pins are assigned by the resolver"
     );
     ensure!(
         engine
@@ -235,8 +243,16 @@ fn compile(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -> Resu
             defaults.extend(fields);
             fields = defaults;
         }
+        ensure!(
+            !fields.contains_key("step") || !fields.contains_key("command"),
+            "job {id} cannot contain both step and command"
+        );
         let mut job: Job = yaml::from_value(Value::Mapping(fields))
             .with_context(|| format!("invalid job {id}"))?;
+        ensure!(
+            job.step.iter().all(|s| s.pin.is_none()) && job.report.iter().all(|r| r.pin.is_none()),
+            "extension pins are assigned by the resolver"
+        );
         for argument in &mut job.command {
             *argument = expand(argument, &parameters)?;
         }
@@ -249,6 +265,7 @@ fn compile(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -> Resu
         sources,
         jobs,
         parameters,
+        extension_wire: None,
         config_hash: String::new(),
     };
     validate_schema(&plan)?;
@@ -266,6 +283,7 @@ fn hash(plan: &Plan) -> Result<String> {
     }
     for src in &mut normalized.sources {
         src.revision.clear();
+        src.tree_sha256.clear();
     }
     Ok(format!(
         "{:x}",
@@ -275,6 +293,7 @@ fn hash(plan: &Plan) -> Result<String> {
 
 pub fn validate(plan: &Plan) -> Result<()> {
     validate_schema(plan)?;
+    extensions::validate_pins(plan)?;
     for src in &plan.sources {
         let r = &src.revision;
         if let Some(pr) = &src.pr {
@@ -289,6 +308,7 @@ pub fn validate(plan: &Plan) -> Result<()> {
                 r.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == *r),
                 "invalid Lode revision"
             ),
+            "extension" => extensions::validate_revision(src)?,
             _ => bail!("unknown source type"),
         }
     }
@@ -369,6 +389,11 @@ fn validate_schema(plan: &Plan) -> Result<()> {
     disjoint(mounts())?;
     for src in &plan.sources {
         ensure!(
+            src.kind == "extension"
+                || (src.extension.is_none() && src.pin.is_none() && src.tree_sha256.is_empty()),
+            "unexpected extension fields on built-in source"
+        );
+        ensure!(
             plan.isolated || (src.pr.is_none() && src.shelf.is_none()),
             "reviews require isolation"
         );
@@ -379,6 +404,8 @@ fn validate_schema(plan: &Plan) -> Result<()> {
         match src.kind.as_str() {
             "git" => git::validate(src).context(Problem("git_configuration", "sources.git"))?,
             "lode" => lode::validate(src).context(Problem("lode_configuration", "sources.lode"))?,
+            "extension" => extensions::validate_source(src)
+                .context(Problem("extension_configuration", "sources.extension"))?,
             _ => bail!("unknown source type"),
         }
     }
@@ -397,11 +424,27 @@ fn validate_schema(plan: &Plan) -> Result<()> {
             )?;
         }
         ensure!(identifier(id), "invalid job identifier {id}");
-        ensure!(
-            job.command.first().is_some_and(|s| !s.trim().is_empty())
-                && !job.command.iter().any(|s| s.contains('\0')),
-            "invalid command in {id}"
-        );
+        if let Some(step) = &job.step {
+            extensions::validate_step(job, step)
+                .context(Problem("extension_configuration", "jobs.step"))?;
+            disjoint(
+                mounts()
+                    .chain(job.inputs.iter().map(|i| i.path.as_str()))
+                    .chain(job.artifacts.iter().map(String::as_str)),
+            )?;
+        } else {
+            ensure!(
+                job.command.first().is_some_and(|s| !s.trim().is_empty())
+                    && !job.command.iter().any(|s| s.contains('\0')),
+                "invalid command in {id}"
+            );
+        }
+        if let Some(report) = &job.report {
+            ensure!(
+                extensions::valid_id(&report.extension) && job.artifacts.contains(&report.artifact),
+                "report requires an approved extension and a declared artifact"
+            );
+        }
         ensure!(
             job.timeout_secs > 0 && job.timeout_secs <= 31_536_000,
             "invalid timeout in {id}"
@@ -474,6 +517,45 @@ mod tests {
         let path = dir.path().join("smelter.yml");
         fs::write(&path, text)?;
         load(&path, None, &[])
+    }
+
+    #[test]
+    fn legacy_snapshot_roundtrip_and_hash_are_unchanged() -> Result<()> {
+        let saved = r#"{"version":1,"config_hash":"2d526b973a45fa20f11a2a3cd260b071f1b60f65a32c378c786da15f26bd95be","sources":[],"parameters":{},"jobs":{"demo":{"command":["tool"],"needs":[],"artifacts":[],"inputs":[],"requires":{"labels":[],"os":null,"tools":{},"memory_mb":0,"disk_mb":0,"gpu":false},"timeout_secs":3600,"safe_retry":false,"publish":false}}}"#;
+        let plan: Plan = serde_json::from_str(saved)?;
+        validate(&plan)?;
+        assert_eq!(serde_json::to_string(&plan)?, saved);
+        assert_eq!(parse("version: 1\njobs: {demo: {command: [tool]}}")?, plan);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_registered_project_can_request_pinned_modules() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("step.yml");
+        let valid = "version: 1\njobs:\n  build: {command: [tool], artifacts: [input]}\n  run:\n    needs: [build]\n    inputs: [{from: build, path: input}]\n    artifacts: [result]\n    step: {extension: example.step, recipe: uppercase}\n";
+        fs::write(&file, valid)?;
+        assert!(preview(&file)?.has_extensions());
+        assert!(load(&file, None, &[]).is_err());
+        for field in [
+            "publish: true",
+            "safe_retry: true",
+            "command: []",
+            "report: {extension: example.report, artifact: missing}",
+        ] {
+            fs::write(&file, format!("{valid}    {field}\n"))?;
+            assert!(preview(&file).is_err(), "{field}");
+        }
+        for replacement in [
+            "recipe: ../forbidden",
+            "recipe: uppercase, path: bad",
+            "recipe: uppercase, permissions: [receiver.write]",
+            "recipe: uppercase, pin: {kind: step, id: example.step, version: 1.0.0, sha256: forged}",
+        ] {
+            fs::write(&file, valid.replace("recipe: uppercase", replacement))?;
+            assert!(preview(&file).is_err(), "{replacement}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -59,6 +59,10 @@
             <button class="plain" title={event.attempt_id} onclick={()=>navigate(event.run_id)}>Attempt {event.attempt_id.slice(0,8)} →</button>
           </div>
           {#if event.reason}<p>{reasons[event.reason]??event.reason}</p>{/if}
+          {#if event.extension}
+            {@const pin = event.extension.identity}
+            <code>{pin.id} v{pin.version} · SHA-256 {pin.sha256}</code>
+          {/if}
           <code>SHA-256 {event.sha256}</code>
           <code>QA {event.assignment}</code>
           <code>Operation {event.operation}</code>

@@ -14,7 +14,7 @@ const HASH: &str = "x-smelter-sha256";
 
 /// Resolve each directory before descending into it. Reject parent links,
 /// Windows alternate streams and paths outside this attempt's workspace.
-async fn local_path(root: &Path, path: &str, create: bool) -> Result<PathBuf> {
+pub(super) async fn local_path(root: &Path, path: &str, create: bool) -> Result<PathBuf> {
     let mut result = root.to_owned();
     let mut parts = path.split('/').peekable();
     while let Some(component) = parts.next() {
@@ -81,6 +81,14 @@ pub async fn download(
             "artifact digest differs from the frozen plan"
         );
         let size = response.content_length().context("missing artifact size")?;
+        if job.step.is_some() {
+            ensure!(
+                !input.attempt_id.is_empty()
+                    && !input.sha256.is_empty()
+                    && size <= crate::extension::TEXT_LIMIT as u64,
+                "missing or oversized step input"
+            );
+        }
         let mut out = File::create_new(&dest)
             .await
             .context("artifact input already exists or could not be created")?;

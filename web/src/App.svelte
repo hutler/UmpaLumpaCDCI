@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, onDestroy } from 'svelte';
   import Diagnostics from './Diagnostics.svelte';
+  import ExtensionReport from './ExtensionReport.svelte';
   import GameReport from './GameReport.svelte';
   import Delivery from './Delivery.svelte';
   import QueuePanel from './QueuePanel.svelte';
@@ -434,6 +435,11 @@
                 </details>
               {/if}
             </div>
+          {/if}
+          {#if selected.status === 'succeeded' && selected.attempt_id && selected.name && snapshot?.jobs?.[selected.name]?.report}
+            {#key selected.run_id + selected.attempt_id}
+              <ExtensionReport {api} id={selected.run_id} attempt={selected.attempt_id} />
+            {/key}
           {/if}
           {#each artifacts as artifact (artifact.run_id+'/'+artifact.path)}
             <ArtifactFile {api} file={artifact} />

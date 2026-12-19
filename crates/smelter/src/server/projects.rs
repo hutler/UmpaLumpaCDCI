@@ -246,7 +246,8 @@ async fn start(
     }
     let file = project.file.clone();
     let publish = project.publish;
-    let plan = tokio::task::spawn_blocking(move || validation::plan(&file, publish, true))
+    let data = app.store.logs.parent().ok_or(INVALID)?.to_owned();
+    let plan = tokio::task::spawn_blocking(move || validation::plan(&data, &file, publish, true))
         .await
         .map_err(anyhow::Error::from)?
         .map_err(|issue| issue.http())?;
@@ -270,6 +271,13 @@ pub(super) async fn schedule(
     access: Permission,
 ) -> Result<Json<Pipeline>, Error> {
     crate::config::validate(&plan).map_err(|_| INVALID)?;
+    if plan.has_extensions() {
+        let data = app.store.logs.parent().ok_or(INVALID)?.to_owned();
+        let snapshot = plan.clone();
+        tokio::task::spawn_blocking(move || crate::config::check_pins(&data, &snapshot))
+            .await.map_err(anyhow::Error::from)?
+            .map_err(|_|Error(StatusCode::CONFLICT, "pinned extension unavailable or disabled. Restore the exact version and SHA-256 from the saved plan"))?;
+    }
     let mut tx = app.store.pool.begin().await.map_err(anyhow::Error::from)?;
     if actions::chain_full(&mut tx, &access).await? {
         return Err(LIMIT);

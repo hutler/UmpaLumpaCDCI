@@ -59,6 +59,10 @@
           {/if}
           <b>{s.target.label}</b>
           <small>{s.target.destination} · {s.target.id}</small>
+          {#if s.target.extension}
+            {@const pin = s.target.extension.identity}
+            <small title={pin.sha256}>{pin.id} v{pin.version} · {pin.sha256.slice(0,12)}</small>
+          {/if}
         </label>
         <span>
           {s.status==='idle'&&head?.action==='rollback'&&!s.target.rollback?'Rollback unavailable':s.status}
@@ -89,6 +93,11 @@
         <p>{head.package} · Run {head.run_id.slice(0,8)}</p>
         <code>SHA-256 {head.sha256}</code>
         <ul>{#each pending.targets as s}<li>{s.target.label} · {s.target.destination}
+          {#if s.target.extension}
+            {@const pin = s.target.extension.identity}
+            <small>{pin.id} v{pin.version}</small>
+            <code>Module SHA-256 {pin.sha256}</code>
+          {/if}
           {#if s.operation}<small>New attempt after {s.status} · {s.operation}</small>{/if}
         </li>{/each}</ul>
         <p>Each selected target runs independently. This authorizes the publisher to send the package.</p>

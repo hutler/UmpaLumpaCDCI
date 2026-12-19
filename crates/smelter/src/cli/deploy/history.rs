@@ -57,6 +57,13 @@ pub(super) async fn lookup(
     let page = query.get(api).await?;
     let item = &page["items"][0];
     ensure!(item.is_object(), "no deployment for this assignment");
+    if state.target.extension.is_some() {
+        state.target = state
+            .target
+            .historical(serde_json::from_value(item["extension"].clone())?)?;
+    }
+    state.run_id = item["run_id"].as_str().map(str::to_owned);
+    state.attempt_id = item["attempt_id"].as_str().map(str::to_owned);
     ensure!(
         item["target"] == state.target.id
             && item["assignment"] == id

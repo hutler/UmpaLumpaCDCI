@@ -2,7 +2,7 @@ use super::{Store, now_ms, run};
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use smelter_protocol::{
-    ArtifactInput, Assignment, Capabilities, Pipeline, Plan, Requirements, Run, Status,
+    ArtifactInput, Assignment, Capabilities, Job, Pipeline, Plan, Requirements, Run, Status,
 };
 use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeMap, HashMap};
@@ -59,6 +59,22 @@ fn compatible(agent: &Capabilities, plan: &Plan) -> bool {
                     && s.pr.is_none()
                     && s.shelf.is_none()
             }))
+}
+
+fn extension_support(agent: &Capabilities, plan: &Plan, job: &Job) -> bool {
+    if job.step.as_ref().is_some_and(|s| s.pin.is_none())
+        || plan
+            .sources
+            .iter()
+            .any(|s| s.kind == "extension" && s.pin.is_none())
+    {
+        return false;
+    }
+    plan.agent_extensions(job).all(|pin| {
+        plan.extension_wire == Some(smelter_protocol::EXTENSION_WIRE)
+            && agent.extension_wire == plan.extension_wire
+            && agent.extensions.contains(pin)
+    })
 }
 
 fn score(agent: &Capabilities, plan: &Plan) -> usize {
@@ -285,24 +301,37 @@ impl Store {
         let mut plan: Plan = serde_json::from_str(&json)?;
         let job = plan.jobs.remove(&name).context("invalid stored snapshot")?;
         let mut inputs = Vec::new();
-        if let Some(engine) = plan.engine {
+        if let Some(engine) = plan.engine.filter(|_| job.step.is_none()) {
             inputs.push(ArtifactInput {
                 run_id: engine.run_id,
                 path: engine.path,
                 sha256: engine.sha256,
+                attempt_id: String::new(),
             });
         }
         for input in job.inputs {
-            let run_id=sqlx::query_scalar("SELECT run_id FROM runs WHERE pipeline_id=? AND name=? AND current=1 AND status='succeeded'")
-                .bind(&pipeline_id).bind(input.from).fetch_one(&self.pool).await?;
+            let (run_id, attempt_id, sha256) = if job.step.is_some() {
+                sqlx::query_as::<_, (String, String, String)>(
+                    "SELECT r.run_id,r.attempt_id,COALESCE(a.sha256,'') FROM runs r
+                     LEFT JOIN artifacts a ON a.run_id=r.run_id AND a.attempt_id=r.attempt_id AND a.path=?
+                     WHERE r.pipeline_id=? AND r.name=? AND r.current=1 AND r.status='succeeded'"
+                ).bind(&input.path).bind(&pipeline_id).bind(input.from).fetch_one(&self.pool).await?
+            } else {
+                let run_id=sqlx::query_scalar("SELECT run_id FROM runs WHERE pipeline_id=? AND name=? AND current=1 AND status='succeeded'")
+                    .bind(&pipeline_id).bind(input.from).fetch_one(&self.pool).await?;
+                (run_id, String::new(), String::new())
+            };
             inputs.push(ArtifactInput {
                 run_id,
+                attempt_id,
                 path: input.path,
-                sha256: String::new(),
+                sha256,
             });
         }
         Ok(Some(Box::new(Assignment {
             isolated: plan.isolated,
+            extension_wire: plan.extension_wire,
+            step: job.step,
             name,
             pipeline_id,
             sources: plan.sources,
@@ -368,16 +397,20 @@ impl Store {
                         e.insert(serde_json::from_str(&json)?)
                     }
                 };
-                let requirements = &plan.jobs[&name].requires;
-                if !compatible(me, plan) || !supports(me, requirements) {
+                let job = &plan.jobs[&name];
+                let eligible = |agent: &Capabilities| {
+                    compatible(agent, plan)
+                        && extension_support(agent, plan, job)
+                        && supports(agent, &job.requires)
+                };
+                if !eligible(me) {
                     continue;
                 }
                 let mine = score(me, plan);
-                if available.values().any(|other| {
-                    compatible(other, plan)
-                        && supports(other, requirements)
-                        && score(other, plan) > mine
-                }) {
+                if available
+                    .values()
+                    .any(|other| eligible(other) && score(other, plan) > mine)
+                {
                     continue;
                 }
             } else if available.get(agent).is_some_and(|c| c.isolation) {
@@ -437,9 +470,15 @@ pub(super) async fn lost(tx: &mut SqliteConnection, attempt: &str, reason: &str)
     if let (Some(name), Some(json)) = (name, json) {
         let plan: Plan = serde_json::from_str(&json)?;
         let job = &plan.jobs[&name];
-        retry = job.safe_retry && !job.publish && state == "running" && count == 1;
+        retry = job.safe_retry
+            && !job.publish
+            && job.step.is_none()
+            && state == "running"
+            && count == 1;
         if job.publish {
             message = "publication status unknown; verify before retry"
+        } else if job.step.is_some() {
+            message = "extension step outcome unknown; verify before retry"
         }
     }
     sqlx::query(

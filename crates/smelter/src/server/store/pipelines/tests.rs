@@ -81,6 +81,71 @@ async fn agent(store: &Store, caps: Capabilities) -> Result<String> {
 }
 
 #[tokio::test]
+async fn pinned_steps_require_exact_worker_and_never_repeat_after_loss() -> Result<()> {
+    use smelter_protocol::{StepSpec, extensions::Identity};
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let pin = Identity {
+        id: "example.step".into(),
+        kind: "step".into(),
+        version: "1.0.0".into(),
+        sha256: "a".repeat(64),
+    };
+    let mut spec = plan(&[("plain", &[]), ("step", &["plain"])]);
+    spec.extension_wire = Some(1);
+    let job = spec.jobs.get_mut("step").unwrap();
+    job.command.clear();
+    job.step = Some(StepSpec {
+        extension: pin.id.clone(),
+        recipe: "uppercase".into(),
+        pin: Some(pin.clone()),
+    });
+    job.safe_retry = true; // Defend even if a stale plan somehow contains the flag.
+    let pipeline = db.submit(spec).await?;
+    let old = agent(&db, Capabilities::default()).await?;
+    let plain = db.assign(&old).await?.unwrap();
+    assert_eq!(plain.name.as_deref(), Some("plain"));
+    db.finish(&plain.attempt_id.unwrap(), Some(0), None).await?;
+    assert!(db.assign(&old).await?.is_none());
+    let queue = db.queue_snapshot(&[old].into()).await?;
+    assert_eq!(queue["waiting"][0]["reasons"][0], "extension");
+    assert_eq!(
+        queue["waiting"][0]["missing_extensions"][0],
+        serde_json::json!(pin)
+    );
+    let caps = Capabilities {
+        extension_wire: Some(1),
+        extensions: vec![pin.clone()],
+        m2: true,
+        ..Default::default()
+    };
+    let worker = agent(&db, caps.clone()).await?;
+    let mut wrong_hash = caps.clone();
+    wrong_hash.extensions[0].sha256 = "b".repeat(64);
+    let mut wrong_version = caps.clone();
+    wrong_version.extensions[0].version = "1.0.1".into();
+    let wrong_wire = Capabilities {
+        extension_wire: Some(2),
+        ..caps.clone()
+    };
+    for wrong in [wrong_hash, wrong_version, wrong_wire] {
+        db.report(&worker, Some(&wrong)).await?;
+        assert!(db.assign(&worker).await?.is_none());
+    }
+    db.report(&worker, Some(&caps)).await?;
+    let task = db.assign(&worker).await?.unwrap();
+    let assignment = db.assignment(&task.run_id).await?.unwrap();
+    assert_eq!(assignment.step.unwrap().pin, Some(pin));
+    db.lost(&task.attempt_id.unwrap()).await?;
+    assert!(db.assign(&worker).await?.is_none());
+    let saved = db.pipeline(&pipeline.pipeline_id).await?.unwrap();
+    assert_eq!(saved.status, Status::Lost);
+    assert_eq!(saved.runs.len(), 2);
+    db.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn migration_preserves_legacy_history() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut conn = sqlx::SqliteConnection::connect_with(

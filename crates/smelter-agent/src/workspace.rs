@@ -1,8 +1,10 @@
 //! Never reuse an attempt directory. Only trusted jobs can warm a VCS cache.
-use crate::{Options, artifacts, credentials::Transfers, executor, isolation, process_tree};
+use crate::{
+    Options, artifacts, credentials::Transfers, executor, extension, isolation, process_tree,
+};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use smelter_protocol::{Assignment, Capabilities, Source, git, lode};
+use smelter_protocol::{Assignment, Capabilities, EXTENSION_WIRE, Source, extensions, git, lode};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -48,6 +50,17 @@ impl Worker {
 
     pub fn capabilities(&self) -> Capabilities {
         let mut caps = self.capabilities.clone();
+        if let Some(data) = self.work.parent()
+            && let Ok(installed) = extensions::available(data)
+        {
+            caps.extensions = installed
+                .into_iter()
+                .filter(|pin| matches!(pin.kind.as_str(), "source" | "step"))
+                .collect();
+            if !caps.extensions.is_empty() {
+                caps.extension_wire = Some(EXTENSION_WIRE);
+            }
+        }
         let disks = Disks::new_with_refreshed_list();
         caps.disk_mb = disks
             .iter()
@@ -71,6 +84,7 @@ impl Worker {
 
     pub async fn run(
         &self,
+        run_id: &str,
         id: &str,
         argv: &[String],
         job: Option<&Assignment>,
@@ -99,13 +113,39 @@ impl Worker {
             crate::cleanup::identity(&cwd).ok()
         };
         let t = &self.transfers;
+        let data = self.work.parent().context("missing agent directory")?;
         if let Some(job) = job {
-            if !job.sources.is_empty() {
-                sync_sources(&cwd, &job.sources, isolated).await?;
+            if job.step.is_some() || job.sources.iter().any(|s| s.kind == "extension") {
+                ensure!(
+                    job.extension_wire == Some(EXTENSION_WIRE),
+                    "unsupported extension protocol"
+                );
+                ensure!(
+                    job.step.is_none() || argv.is_empty(),
+                    "unexpected step command"
+                );
+            }
+            if job.sources.iter().any(|s| s.kind != "extension") {
+                let builtins: Vec<_> = job
+                    .sources
+                    .iter()
+                    .filter(|s| s.kind != "extension")
+                    .collect();
+                sync_sources(&cwd, &builtins, isolated).await?;
+            }
+            for source in job.sources.iter().filter(|s| s.kind == "extension") {
+                extension::sync(data, &cwd, source, run_id, id)
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("source extension failed or frozen tree mismatch")
+                    })?;
             }
             artifacts::download(&t.client, &t.server, &t.token, id, job, &cwd).await?;
         }
-        let code = if let Some(image) = &self.isolation_image {
+        let code = if let Some(job) = job.filter(|j| j.step.is_some()) {
+            let code = extension::run(data, &cwd, job, run_id, id, &log).await?;
+            Some(code)
+        } else if let Some(image) = &self.isolation_image {
             isolation::run(image, argv, &cwd, log.clone()).await?
         } else {
             executor::execute(argv, &cwd, log.clone()).await?
@@ -135,7 +175,7 @@ impl Worker {
 
 // Running blocking Git/Lode calls in a separate process gives timeout, cancel
 // and lost-session handling the same process-tree semantics as a compiler.
-async fn sync_sources(cwd: &Path, sources: &[Source], isolated: bool) -> Result<()> {
+async fn sync_sources(cwd: &Path, sources: &[&Source], isolated: bool) -> Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     // Resolve these before changing directories. Lode also runs its update
     // and status commands with yet another working directory.

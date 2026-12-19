@@ -1,6 +1,6 @@
 //! Explicit authorization for a specific immutable QA assignment and destination set.
 use super::{Error, FORBIDDEN, Role, Shared, Store};
-use crate::deployment::{Catalog, Snapshot, State as TargetState, Target, fingerprint};
+use crate::deployment::{Catalog, Scope, Snapshot, State as TargetState, Target, fingerprint};
 use axum::{
     Extension, Json, Router,
     extract::{Query, State},
@@ -145,6 +145,45 @@ struct Filter {
     project: String,
 }
 
+fn bound_profile(target: &Target, extension: Option<&str>) -> anyhow::Result<Target> {
+    match extension {
+        Some(value) => target.historical(serde_json::from_str(value)?),
+        None if target.extension.is_none() => Ok(target.clone()),
+        None => anyhow::bail!("missing extension binding"),
+    }
+}
+
+// A different project, a new target name, or a switch to Folder cannot
+// bypass a pending operation. Older Folder events used the scope as their fingerprint.
+async fn bind(db: &mut SqliteConnection, target: &Target, operation: &str) -> Result<(), Error> {
+    let scope = match target.scope().ok_or(INVALID)? {
+        Scope::Steam { app_id, branch } => format!("steam/{app_id}/{branch}"),
+        Scope::Folder(hash) => hash.to_owned(),
+    };
+    let conflict = sqlx::query(
+        "SELECT 1 FROM (
+            SELECT operation FROM deployment_bindings WHERE scope=?1
+            UNION ALL
+            SELECT operation FROM deployment_events e WHERE status='pending' AND fingerprint=?1
+              AND NOT EXISTS(SELECT 1 FROM deployment_bindings WHERE operation=e.operation)
+         ) b WHERE (SELECT status FROM deployment_events WHERE operation=b.operation
+                    ORDER BY seq DESC LIMIT 1)='pending' LIMIT 1",
+    )
+    .bind(&scope)
+    .fetch_optional(&mut *db)
+    .await?;
+    if conflict.is_some() {
+        return Err(STALE);
+    }
+    sqlx::query("INSERT INTO deployment_bindings(operation,scope,extension) VALUES(?,?,?)")
+        .bind(operation)
+        .bind(&scope)
+        .bind(target.extension.as_ref().map(|ext| json!(ext).to_string()))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 async fn snapshot(
     db: &mut SqliteConnection,
     c: &Catalog,
@@ -177,7 +216,8 @@ async fn snapshot(
     for target in targets {
         // An unresolved operation on an older assignment must also stop the worker.
         let row = sqlx::query(
-            "SELECT d.*,h.last_seen FROM deployment_log d
+            "SELECT d.*,h.last_seen,b.extension FROM deployment_log d
+             LEFT JOIN deployment_bindings b USING(operation)
              LEFT JOIN deployment_heartbeats h USING(operation)
              WHERE d.project=? AND d.target=? ORDER BY d.seq DESC LIMIT 1",
         )
@@ -201,7 +241,8 @@ async fn snapshot(
         if let Some(row) = row {
             let id: String = row.get("assignment");
             let status: &str = row.get("status");
-            let same = row.get::<&str, _>("fingerprint") == target.fingerprint;
+            let same = bound_profile(target, row.get("extension"))
+                .is_ok_and(|bound| row.get::<&str, _>("fingerprint") == bound.fingerprint);
             if status == "pending" || Some(&id) == assignment.as_ref() {
                 state.assignment = Some(id);
                 state.run_id = Some(row.get("run_id"));
@@ -254,7 +295,7 @@ struct History {
 }
 
 fn event(r: SqliteRow) -> Value {
-    json!({
+    let mut event = json!({
         "seq":r.get::<i64,_>("seq"),
         "target":r.get::<String,_>("target"),"assignment":r.get::<String,_>("assignment"),
         "operation":r.get::<String,_>("operation"),"status":r.get::<String,_>("status"),
@@ -263,7 +304,12 @@ fn event(r: SqliteRow) -> Value {
         "run_id":r.get::<String,_>("run_id"),"attempt_id":r.get::<String,_>("attempt_id"),
         "revision":r.get::<String,_>("revision"),"fingerprint":r.get::<String,_>("fingerprint"),
         "reason":r.get::<Option<String>,_>("reason"),"phase":r.get::<Option<String>,_>("phase")
-    })
+    });
+    if let Some(ext) = r.get::<Option<&str>, _>("extension") {
+        event["extension"] = serde_json::from_str::<crate::deployment::External>(ext)
+            .map_or(Value::Null, |e| json!(e));
+    }
+    event
 }
 
 async fn history(
@@ -278,7 +324,7 @@ async fn history(
         ));
     }
     let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT * FROM deployment_log WHERE projection=0 AND project=",
+        "SELECT * FROM deployment_log LEFT JOIN deployment_bindings USING(operation) WHERE projection=0 AND project=",
     );
     query.push_bind(&f.project);
     if let Some(target) = &f.target {
@@ -359,6 +405,15 @@ fn report<'a>(cmd: &'a Command, state: &TargetState) -> Result<Transition<'a>, E
     let status = cmd.status.as_deref().ok_or(INVALID)?;
     let reason = cmd.reason.as_deref();
     if let Some(remote) = cmd.remote_id.as_deref() {
+        if state.target.extension.is_some()
+            && (Some(remote) != cmd.operation.as_deref()
+                || !matches!(
+                    (status, state.phase.as_deref()),
+                    ("uploaded", Some("sending")) | ("reconciled", Some("sending" | "uncertain"))
+                ))
+        {
+            return Err(INVALID);
+        }
         if reason.is_some()
             || !state
                 .target
@@ -601,6 +656,23 @@ async fn change(
         let pending = same && state.status == "pending";
         let preparing = pending && state.phase.as_deref() == Some("preparing");
         let mut operation = cmd.operation.clone().unwrap_or_default();
+        let mut profile = state.target.clone();
+        if !approve && profile.extension.is_some() {
+            // Verification and reconciliation follow the immutable approved pin,
+            // even if the administrator has since activated a new version.
+            let binding =
+                sqlx::query("SELECT extension FROM deployment_bindings WHERE operation=?")
+                    .bind(&operation)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(STALE)?;
+            profile = bound_profile(&profile, binding.get("extension")).map_err(|_| STALE)?;
+            if cmd.fingerprint.as_ref() != Some(&profile.fingerprint)
+                || (!matches!(cmd.action.as_str(), "report" | "verify") && profile != state.target)
+            {
+                return Err(STALE);
+            }
+        }
         let event = match cmd.action.as_str() {
             "approve" => {
                 let expected = cmd.expected.as_ref().and_then(|entries| entries.get(id));
@@ -615,6 +687,7 @@ async fn change(
                     return Err(INVALID);
                 }
                 operation = Uuid::new_v4().to_string();
+                bind(&mut tx, &profile, &operation).await?;
                 Transition::simple("queued")
             }
             "claim" if current_assignment && same && state.status == "queued" => {
@@ -629,13 +702,13 @@ async fn change(
             }
             "report" if pending => report(&cmd, state)?,
             "verify" => {
-                verify(&mut tx, &cmd, actor, &state.target, &operation).await?;
+                verify(&mut tx, &cmd, actor, &profile, &operation).await?;
                 Transition::simple("verified")
             }
             _ => return Err(STALE),
         };
         if !matches!(cmd.action.as_str(), "heartbeat" | "verify") {
-            append(&mut tx, &cmd, actor, &state.target, &operation, &event).await?;
+            append(&mut tx, &cmd, actor, &profile, &operation, &event).await?;
         }
         results.push(json!({"target":id,"operation":operation,"status":event.status}));
     }
