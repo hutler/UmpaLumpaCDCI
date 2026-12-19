@@ -2104,7 +2104,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smelter"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "smelter-agent"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2159,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "smelter-protocol"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "hex",

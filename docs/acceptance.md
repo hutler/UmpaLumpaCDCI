@@ -36,15 +36,15 @@ $env:SMELTER_TEST_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe'
 node tests/m6.mjs --bin-dir C:\SmelterRelease
 ```
 
-Для проверки обновления с 1.0.5 и отката распакуйте оба проверенных
+Для проверки обновления с 1.0.6 и отката распакуйте оба проверенных
 архива одного издателя в отдельные каталоги. В том же сеансе PowerShell
-оставьте ключ и хеш установщика 1.0.6, добавьте путь к пакету 1.0.5 и хеш
+оставьте ключ и хеш установщика 1.1.0, добавьте путь к пакету 1.0.6 и хеш
 его установщика. Запускайте без `SMELTER_TEST_IMAGE`. Тест создаёт
 временные установки сервера, агента и издателя.
 
 ```powershell
 $env:SMELTER_UPGRADE_FROM = 'C:\SmelterPrevious'
-$env:SMELTER_PREVIOUS_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe 1.0.5'
+$env:SMELTER_PREVIOUS_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe 1.0.6'
 try { node tests/m6.mjs --bin-dir C:\SmelterRelease }
 finally { Remove-Item Env:SMELTER_UPGRADE_FROM, Env:SMELTER_PREVIOUS_SETUP_SHA256 }
 ```
