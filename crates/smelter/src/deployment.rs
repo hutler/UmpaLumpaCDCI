@@ -2,7 +2,7 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::{collections::HashSet, fs, path::Path};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +40,39 @@ pub struct Target {
     pub fingerprint: String,
     pub rollback: bool,
 }
+
+/// Two different depots can both switch the same Steam application branch.
+/// Derive this key from the canonical v1 export without changing its wire hash.
+#[derive(PartialEq, Eq, Hash)]
+pub enum Scope<'a> {
+    Steam { app_id: u32, branch: &'a str },
+    Folder(&'a str),
+}
+
+pub fn steam_destination(app_id: u32, depot_id: u32) -> String {
+    format!("App {app_id} / Depot {depot_id} / qa")
+}
+
+impl Target {
+    pub fn scope(&self) -> Option<Scope<'_>> {
+        match self.provider {
+            Provider::Folder => Some(Scope::Folder(&self.fingerprint)),
+            Provider::Steam => {
+                let (app, rest) = self
+                    .destination
+                    .strip_prefix("App ")?
+                    .split_once(" / Depot ")?;
+                let (depot, branch) = rest.split_once(" / ")?;
+                let app_id = app.parse().ok()?;
+                let depot_id = depot.parse().ok()?;
+                (app_id > 0
+                    && depot_id > 0
+                    && self.destination == steam_destination(app_id, depot_id))
+                .then_some(Scope::Steam { app_id, branch })
+            }
+        }
+    }
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
@@ -50,6 +83,21 @@ pub fn fingerprint<T: Serialize>(v: &T) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(v)?)))
 }
 impl Catalog {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let file = dir.join("destinations.json");
+        if !file.try_exists()? {
+            return Ok(Self::default());
+        }
+        Self::read(&file)
+    }
+
+    pub fn read(file: &Path) -> Result<Self> {
+        let catalog: Self = serde_json::from_slice(&fs::read(file)?)
+            .map_err(|_| anyhow::anyhow!("invalid destinations.json"))?;
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.version == 1 && !self.targets.is_empty() && self.targets.len() <= 64,
@@ -58,6 +106,7 @@ impl Catalog {
         let mut ids = HashSet::new();
         let mut fingerprints = HashSet::new();
         let mut destinations = HashSet::new();
+        let mut scopes = HashSet::new();
         for t in &self.targets {
             ensure!(
                 crate::config::identifier(&t.id)
@@ -77,12 +126,27 @@ impl Catalog {
                     && !t.destination.chars().any(char::is_control),
                 "invalid or duplicate deployment target"
             );
+            let scope = t.scope().ok_or_else(|| {
+                anyhow::anyhow!("invalid Steam destination in v1 catalog; re-export deploy.json")
+            })?;
+            ensure!(
+                scopes.insert(scope),
+                "duplicate publication scope: use one target per Steam AppID and branch"
+            );
         }
         Ok(())
     }
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct State {
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub last_seen: Option<i64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
     pub target: Target,
     pub run_id: Option<String>,
     pub attempt_id: Option<String>,
@@ -93,6 +157,8 @@ pub struct State {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub delivery_version: u8,
     pub revision: String,
     pub assignment: Option<String>,
     pub sha256: Option<String>,

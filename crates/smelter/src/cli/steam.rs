@@ -62,7 +62,7 @@ pub(super) struct Config {
     interval_secs: Option<u64>,
 }
 
-use super::deploy::{Delivery, active};
+use super::deploy::{Delivery, Failure, active};
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
@@ -95,6 +95,13 @@ struct Ledger {
 }
 
 impl Ledger {
+    fn matches(&self, c: &Config) -> bool {
+        self.project == c.project
+            && self.app_id == c.app_id
+            && self.depot_id == c.depot_id
+            && self.branch == c.branch
+    }
+
     fn open(dir: &Path, server: &str, c: &Config) -> Result<Self> {
         let path = dir.join("steam-ledger.json");
         if !path.try_exists()? {
@@ -109,11 +116,7 @@ impl Ledger {
         }
         let ledger: Self = serde_json::from_slice(&fs::read(path)?)?;
         ensure!(
-            ledger.server == server
-                && ledger.project == c.project
-                && ledger.app_id == c.app_id
-                && ledger.depot_id == c.depot_id
-                && ledger.branch == c.branch,
+            ledger.server == server && ledger.matches(c),
             "publisher directory belongs to another destination"
         );
         Ok(ledger)
@@ -179,6 +182,7 @@ impl Ledger {
 
 async fn publish(
     api: &Api,
+    publisher: &Path,
     dir: &Path,
     c: &Config,
     ledger: &mut Ledger,
@@ -196,6 +200,9 @@ async fn publish(
         );
     }
     if !preview && let Some(event) = ledger.known(&d.id) {
+        if let Some(grant) = approval {
+            grant.mark_uncertain();
+        }
         ensure!(
             event.delivery.sha256 == d.sha256,
             "assignment digest changed"
@@ -208,11 +215,15 @@ async fn publish(
         .prefix("staging-")
         .tempdir_in(dir)?;
     let package = stage.path().join("package");
-    d.fetch(api, &package).await?;
+    d.fetch(api, &package)
+        .await
+        .context(Failure("package_unavailable"))?;
     let sha = &d.sha256;
     let root = stage.path().join("content");
-    content::stage(&package, &root, c.filename.as_deref())?;
-    let (files, manifest_sha256) = content::manifest(&root)?;
+    content::stage(&package, &root, c.filename.as_deref())
+        .context(Failure("package_unavailable"))?;
+    let (files, manifest_sha256) =
+        content::manifest(&root).context(Failure("package_unavailable"))?;
     let old = ledger.events.iter().rev().find(|e| {
         &e.delivery.sha256 == sha && e.build_id.is_some() && !matches!(e.stage, Stage::Pending)
     });
@@ -231,19 +242,20 @@ async fn publish(
         );
     }
     // A rollback is not an implicit re-upload. It requires the original BuildID.
-    ensure!(
-        d.action != "rollback" || restore.is_some(),
-        "no known Steam BuildID for this rollback"
-    );
+    if d.action == "rollback" && restore.is_none() {
+        return Err(anyhow::anyhow!("no known Steam BuildID for this rollback")
+            .context(Failure("steam_configuration")));
+    }
     fs::create_dir(stage.path().join("output"))?;
     fs::write(stage.path().join("app.vdf"), script)?;
-    let transport = valve::Transport::prepare(c, dir, stage.path(), restore)?;
+    let transport = valve::Transport::prepare(c, publisher, dir, stage.path(), restore)
+        .context(Failure("steam_configuration"))?;
     ensure!(
         active(api, &c.project).await?.as_ref() == Some(&d),
         "assignment changed while staging"
     );
     if let Some(grant) = approval {
-        grant.recheck(api).await?;
+        grant.start_effect(api).await?;
     } else {
         legacy_allowed(api, dir, &c.project).await?;
     }
@@ -312,10 +324,14 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
             assignment,
             directory,
         } => {
-            let event = verify_install(&mut ledger, dir, &assignment.to_string(), &directory)?;
+            let event =
+                verify_install(&mut ledger, dir, &assignment.to_string(), &directory, None)?;
             println!("{}", serde_json::to_string(&event)?);
         }
-        Operation::Preview => println!("{}", publish(api, dir, &c, &mut ledger, true, None).await?),
+        Operation::Preview => println!(
+            "{}",
+            publish(api, dir, dir, &c, &mut ledger, true, None).await?
+        ),
         Operation::Once { confirm } | Operation::Watch { confirm } => {
             ensure!(confirm, "live Steam publishing requires --confirm");
             ensure!(
@@ -324,7 +340,10 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
             );
             loop {
                 legacy_allowed(api, dir, &c.project).await?;
-                println!("{}", publish(api, dir, &c, &mut ledger, false, None).await?);
+                println!(
+                    "{}",
+                    publish(api, dir, dir, &c, &mut ledger, false, None).await?
+                );
                 if matches!(op, Operation::Once { .. }) {
                     break;
                 }
@@ -350,9 +369,21 @@ fn read_config(dir: &Path) -> Result<Config> {
             && (10..=86400).contains(&delay),
         "only a private qa branch and valid app, depot and project are supported"
     );
+    ensure!(
+        c.filename
+            .as_deref()
+            .is_none_or(|name| content::valid(name) && !name.contains('/')),
+        "invalid depot filename"
+    );
     Ok(c)
 }
-fn verify_install(ledger: &mut Ledger, dir: &Path, id: &str, directory: &Path) -> Result<Event> {
+fn verify_install(
+    ledger: &mut Ledger,
+    dir: &Path,
+    id: &str,
+    directory: &Path,
+    expected_build: Option<&str>,
+) -> Result<Event> {
     ensure!(
         ledger.pending().is_none(),
         "reconcile the pending Steam operation first"
@@ -361,13 +392,21 @@ fn verify_install(ledger: &mut Ledger, dir: &Path, id: &str, directory: &Path) -
         .known(id)
         .context("unknown Steam assignment")?
         .clone();
+    if let Some(expected) = expected_build {
+        ensure!(
+            event.build_id.is_some_and(|id| id.to_string() == expected),
+            "Steam BuildID mismatch"
+        );
+    }
     let (n, digest) = content::manifest(directory)?;
     ensure!(
         n == event.files && digest == event.manifest_sha256,
         "installed depot differs from the verified package"
     );
-    event.stage = Stage::Verified;
-    ledger.record(dir, event.clone())?;
+    if !matches!(event.stage, Stage::Verified) {
+        event.stage = Stage::Verified;
+        ledger.record(dir, event.clone())?;
+    }
     Ok(event)
 }
 
@@ -395,15 +434,46 @@ async fn legacy_allowed(api: &Api, dir: &Path, project: &str) -> Result<()> {
 pub(super) fn profile(dir: &Path, project: &str) -> Result<(Config, String)> {
     let config = read_config(dir)?;
     ensure!(config.project == project, "Steam project mismatch");
-    let label = format!("App {} / Depot {} / qa", config.app_id, config.depot_id);
+    let label = crate::deployment::steam_destination(config.app_id, config.depot_id);
     Ok((config, label))
 }
 
 pub(super) struct Adapter {
+    pub root: PathBuf,
     pub dir: PathBuf,
     pub config: Config,
 }
 impl Adapter {
+    /// Validate upload prerequisites without executing a program or modifying the journal.
+    pub fn check(&self) -> Result<Option<&'static str>, &'static str> {
+        if !valve::executable_available(&self.config.steamcmd) {
+            return Err("steam_executable_unavailable");
+        }
+        valve::upload_user(&self.root, &self.dir).map_err(|_| "steam_user_invalid")?;
+        let file = self.dir.join("steam-ledger.json");
+        if file.try_exists().map_err(|_| "steam_ledger_invalid")? {
+            let bytes = fs::read(file).map_err(|_| "steam_ledger_invalid")?;
+            let ledger: Ledger =
+                serde_json::from_slice(&bytes).map_err(|_| "steam_ledger_invalid")?;
+            if !ledger.matches(&self.config) {
+                return Err("steam_ledger_mismatch");
+            }
+            if ledger.pending().is_some() {
+                return Err("steam_pending");
+            }
+        }
+        if !self
+            .dir
+            .join("steam-web.token")
+            .try_exists()
+            .map_err(|_| "steam_key_invalid")?
+        {
+            return Ok(Some("steam_restore_not_configured"));
+        }
+        valve::restore_key(&self.root, &self.dir).map_err(|_| "steam_key_invalid")?;
+        Ok(None)
+    }
+
     fn open(&self, api: &Api) -> Result<Ledger> {
         let ledger = Ledger::open(&self.dir, &api.base, &self.config)?;
         let file = self.dir.join("steam-ledger.json");
@@ -422,13 +492,15 @@ impl Adapter {
         grant: &super::deploy::Approval<'_>,
         preview: bool,
     ) -> Result<Value> {
-        let mut ledger = self.open(api)?;
-        ensure!(
-            ledger.pending().is_none(),
-            "reconcile pending Steam operation first"
-        );
+        let mut ledger = self.open(api).context(Failure("steam_configuration"))?;
+        if ledger.pending().is_some() {
+            grant.mark_uncertain();
+            return Err(anyhow::anyhow!("reconcile pending Steam operation first")
+                .context(Failure("steam_pending")));
+        }
         let output = publish(
             api,
+            &self.root,
             &self.dir,
             &self.config,
             &mut ledger,
@@ -477,13 +549,60 @@ impl Adapter {
         ensure!(status["remote_id"].as_str() == remote, "remote ID mismatch");
         Ok(status)
     }
-    pub fn verify(&self, api: &Api, id: &str, directory: &Path) -> Result<Value> {
+    pub fn verify(
+        &self,
+        api: &Api,
+        id: &str,
+        directory: &Path,
+        expected_build: &str,
+    ) -> Result<Value> {
         let mut ledger = self.open(api)?;
-        verify_install(&mut ledger, &self.dir, id, directory)?;
+        verify_install(&mut ledger, &self.dir, id, directory, Some(expected_build))?;
         outcome(&ledger, id)
     }
 }
 fn outcome(ledger: &Ledger, id: &str) -> Result<Value> {
     let e = ledger.known(id).context("no recorded Steam upload")?;
     Ok(json!({"status":e.stage,"remote_id":e.build_id.context("missing BuildID")?.to_string()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_checks_the_receipt_and_keeps_a_newer_pending_stop() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let depot = tempfile::tempdir()?;
+        let file = depot.path().join("version");
+        fs::write(&file, b"alpha")?;
+        let (files, manifest_sha256) = content::manifest(depot.path())?;
+        let mut ledger: Ledger = serde_json::from_value(json!({
+            "server":"https://localhost", "project":"test", "app_id":432,"depot_id":433,"branch":"qa",
+            "events":[{"stage":"uploaded","timestamp":0,"files":files,"manifest_sha256":manifest_sha256,
+                "build_id":872,"delivery":{"id":"a","project":"test","channel":"qa","run_id":"run","attempt_id":"attempt",
+                    "sha256":"digest","package":"Tide.zip","size":1,"active":true,"available":true,"action":"assign","actor":"publisher"}}]
+        }))?;
+        let verify = |ledger: &mut Ledger, build| {
+            verify_install(ledger, data.path(), "a", depot.path(), Some(build))
+        };
+        assert!(verify(&mut ledger, "873").is_err());
+        assert_eq!(ledger.events.len(), 1);
+        verify(&mut ledger, "872")?;
+        verify(&mut ledger, "872")?;
+        assert_eq!(ledger.events.len(), 2);
+        fs::write(&file, b"changed")?;
+        assert!(verify(&mut ledger, "872").is_err());
+        fs::write(&file, b"alpha")?;
+        let mut pending = ledger.events[0].clone();
+        pending.delivery.id = "b".into();
+        pending.stage = Stage::Pending;
+        pending.build_id = None;
+        ledger.record(data.path(), pending)?;
+        assert!(verify(&mut ledger, "872").is_err());
+        let saved: Ledger =
+            serde_json::from_slice(&fs::read(data.path().join("steam-ledger.json"))?)?;
+        assert_eq!(saved.pending().unwrap().delivery.id, "b");
+        Ok(())
+    }
 }

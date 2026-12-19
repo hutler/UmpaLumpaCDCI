@@ -1,4 +1,8 @@
 //! Dedicated publisher with explicit, immutable QA approvals.
+pub(super) mod check;
+mod history;
+mod watch;
+
 use super::{Api, response, steam};
 use crate::deployment::{Catalog, Provider, Snapshot, State, Target, fingerprint};
 use anyhow::{Context, Result, bail, ensure};
@@ -9,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use uuid::Uuid;
@@ -17,12 +22,17 @@ use uuid::Uuid;
 pub(super) enum Operation {
     /// Emit the public destinations.json catalog. No network or credentials.
     Export,
+    /// Validate local profiles offline. --probe also tests a temporary write and hard link.
+    Check {
+        #[arg(long)]
+        probe: bool,
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
     Status {
         project: String,
     },
-    History {
-        project: String,
-    },
+    History(history::Query),
     Preview {
         project: String,
     },
@@ -36,6 +46,12 @@ pub(super) enum Operation {
         revision: String,
         #[arg(long, required = true)]
         target: Vec<String>,
+        /// Previous operation from status, TARGET=UUID per retry. Omit for an idle target.
+        #[arg(long)]
+        expected: Vec<String>,
+        /// Reuse this UUID only when resending the identical confirmation.
+        #[arg(long)]
+        request_id: Option<Uuid>,
         #[arg(long)]
         confirm: bool,
     },
@@ -56,6 +72,9 @@ pub(super) enum Operation {
         project: String,
         target: String,
         assignment: Uuid,
+        /// Operation from status, to prevent reconciling a later retry by mistake.
+        #[arg(long)]
+        operation: Uuid,
         #[arg(long, conflicts_with = "not_published")]
         remote_id: Option<String>,
         #[arg(long)]
@@ -68,6 +87,8 @@ pub(super) enum Operation {
         target: String,
         assignment: Uuid,
         directory: PathBuf,
+        #[arg(long)]
+        operation: Option<Uuid>,
     },
 }
 
@@ -126,7 +147,7 @@ fn routes(dir: &Path, strict: bool) -> Result<Vec<Route>> {
             Err(_) => continue,
         }
     }
-    if strict {
+    if strict || !routes.is_empty() {
         catalog(&routes).validate()?;
     }
     Ok(routes)
@@ -161,6 +182,7 @@ fn route(dir: &Path, spec: Local) -> Result<Route> {
             let identity = fingerprint(&("steam", &config, legacy, &spec.id))?;
             (
                 Adapter::Steam(steam::Adapter {
+                    root: dir.to_path_buf(),
                     dir: profile,
                     config,
                 }),
@@ -249,38 +271,56 @@ impl Delivery {
     }
 }
 async fn load(api: &Api, project: &str) -> Result<Snapshot> {
-    response(api.get("deployments").query(&[("project", project)])).await
+    let snap: Snapshot = api
+        .get("deployments")
+        .query(&[("project", project)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(
+        snap.delivery_version == 2,
+        "upgrade the server to Smelter 1.0.6 before using deploy"
+    );
+    Ok(snap)
 }
 async fn send(api: &Api, params: Value) -> Result<Value> {
     response(api.post("deployments").json(&params)).await
 }
 
+#[derive(Debug)]
+pub(super) struct Failure(pub &'static str);
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Failure {}
+
 pub(super) struct Approval<'a> {
+    uncertain: AtomicBool,
     pub snapshot: &'a Snapshot,
     state: &'a State,
     assignment: &'a str,
 }
 impl Approval<'_> {
+    pub fn mark_uncertain(&self) {
+        self.uncertain.store(true, Ordering::Relaxed)
+    }
+    pub async fn start_effect(&self, api: &Api) -> Result<()> {
+        self.transition(api, "start_effect", Value::Null).await?;
+        self.mark_uncertain();
+        Ok(())
+    }
     pub fn id(&self) -> &str {
         self.assignment
-    }
-    pub async fn recheck(&self, api: &Api) -> Result<()> {
-        let current = load(api, &self.state.target.project).await?;
-        ensure!(
-            current.revision == self.snapshot.revision
-                && current.assignment.as_deref() == Some(self.id())
-                && current.sha256 == self.snapshot.sha256
-                && current.targets.iter().any(|t| t.target == self.state.target
-                    && t.operation == self.state.operation
-                    && t.status == "pending"),
-            "approval changed while staging"
-        );
-        Ok(())
     }
     async fn transition(&self, api: &Api, action: &str, outcome: Value) -> Result<()> {
         send(api,json!({"action":action,"project":self.state.target.project,"assignment":self.assignment,
         "revision":self.snapshot.revision,"targets":[self.state.target.id],"operation":self.state.operation,
-        "confirm":true,"status":outcome["status"],"remote_id":outcome["remote_id"]})).await?;
+        "delivery_version":2, "fingerprint":self.state.target.fingerprint,
+        "confirm":true,"reason":outcome["reason"],"status":outcome["status"],"remote_id":outcome["remote_id"]})).await?;
         Ok(())
     }
 }
@@ -313,20 +353,24 @@ async fn folder(api: &Api, path: &Path, grant: &Approval<'_>, preview: bool) -> 
     if preview {
         return Ok(json!({"size":d.size,"sha256":d.sha256,"exists":dest.try_exists()?}));
     }
-    if !dest.try_exists()? {
+    if !dest.try_exists().context(Failure("folder_unavailable"))? {
         let temp = tempfile::Builder::new()
             .prefix(".smelter-")
-            .tempdir_in(path)?;
+            .tempdir_in(path)
+            .context(Failure("folder_unavailable"))?;
         let file = temp.path().join("package");
-        d.fetch(api, &file).await?;
+        d.fetch(api, &file)
+            .await
+            .context(Failure("package_unavailable"))?;
         fs::OpenOptions::new().write(true).open(&file)?.sync_all()?;
-        grant.recheck(api).await?;
+        grant.start_effect(api).await?;
         // Never replace another publication, even if a different worker raced us.
         fs::hard_link(&file, &dest)?;
         #[cfg(unix)]
         fs::File::open(path)?.sync_all()?;
     }
-    verify_file(&dest, &d.sha256)?;
+    grant.mark_uncertain();
+    verify_file(&dest, &d.sha256).context(Failure("folder_conflict"))?;
     Ok(json!({"status":"verified","remote_id":d.id}))
 }
 
@@ -349,6 +393,45 @@ fn lock(dir: &Path) -> Result<fs::File> {
     f.try_lock().context("publisher already running")?;
     Ok(f)
 }
+async fn transfer(route: &Route, grant: &Approval<'_>, api: &Api) -> Result<Value> {
+    grant
+        .transition(api, "claim", Value::Null)
+        .await
+        .context(Failure("claim_unconfirmed"))?;
+    // The timer never grants a lease or restarts delivery. Dropping this future
+    // stops the heartbeat even when a transport is interrupted.
+    let mut transfer = Box::pin(route.run(api, grant, false));
+    let mut timer = tokio::time::interval(Duration::from_secs(15));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer.tick().await;
+    let outcome = loop {
+        tokio::select! {
+            result=&mut transfer=>break result,
+            _=timer.tick()=>{
+                let _=tokio::time::timeout(Duration::from_secs(3), grant.transition(api,"heartbeat",Value::Null)).await;
+            }
+        }
+    };
+    let report = match &outcome {
+        Ok(out) => out.clone(),
+        Err(e) => {
+            let uncertain = grant.uncertain.load(Ordering::Relaxed);
+            let default = if uncertain {
+                "transport_unknown"
+            } else {
+                "preparation_failed"
+            };
+            let code = e.downcast_ref::<Failure>().map_or(default, |f| f.0);
+            json!({"status":if uncertain{"pending"}else{"failed"},"reason":code})
+        }
+    };
+    grant
+        .transition(api, "report", report.clone())
+        .await
+        .context(Failure("receipt_unknown"))?;
+    Ok(report)
+}
+
 async fn deliver(api: &Api, dir: &Path, project: &str, preview: bool) -> Result<bool> {
     let local = routes(dir, false)?;
     let snap = load(api, project).await?;
@@ -360,6 +443,16 @@ async fn deliver(api: &Api, dir: &Path, project: &str, preview: bool) -> Result<
     let mut results = vec![];
     for state in &snap.targets {
         let id = &state.target.id;
+        if !preview && state.status != "queued" {
+            if matches!(
+                state.status.as_str(),
+                "pending" | "failed" | "configuration_changed" | "expired"
+            ) {
+                failures = true
+            }
+            results.push(json!({"target":id,"status":state.status}));
+            continue;
+        }
         let Some(route) = local.iter().find(|r| &r.target.id == id) else {
             results.push(json!({"target":id,"status":"local_profile_unavailable"}));
             failures = true;
@@ -370,40 +463,33 @@ async fn deliver(api: &Api, dir: &Path, project: &str, preview: bool) -> Result<
             failures = true;
             continue;
         }
-        if !preview && state.status != "queued" {
-            if matches!(
-                state.status.as_str(),
-                "pending" | "configuration_changed" | "expired"
-            ) {
-                failures = true
-            }
-            results.push(json!({"target":id,"status":state.status}));
-            continue;
-        }
         let Some(assignment) = snap.assignment.as_deref() else {
             continue;
         };
         let grant = Approval {
+            uncertain: AtomicBool::new(false),
             snapshot: &snap,
             state,
             assignment,
         };
-        let result: Result<Value> = async {
-            if !preview {
-                grant.transition(api, "claim", Value::Null).await?;
-            }
-            let out = route.run(api, &grant, preview).await?;
-            if !preview {
-                grant.transition(api, "report", out.clone()).await?;
-            }
-            Ok(out)
-        }
-        .await;
+        let result = if preview {
+            Box::pin(route.run(api, &grant, true)).await
+        } else {
+            transfer(route, &grant, api).await
+        };
         match result {
-            Ok(out) => results.push(json!({"target":id,"result":out})),
-            Err(_) => {
+            Ok(out) => {
+                if matches!(out["status"].as_str(), Some("pending" | "failed")) {
+                    failures = true;
+                }
+                results.push(json!({"target":id,"result":out}))
+            }
+            Err(err) => {
                 failures = true;
-                results.push(json!({"target":id,"status":"check_history","message":"Inspect the target and reconcile any pending operation before retrying."}))
+                let code = err
+                    .downcast_ref::<Failure>()
+                    .map_or("preparation_failed", |f| f.0);
+                results.push(json!({"target":id,"status":code,"message":"Read deployment history before taking further action."}));
             }
         }
     }
@@ -415,44 +501,80 @@ async fn deliver(api: &Api, dir: &Path, project: &str, preview: bool) -> Result<
     Ok(!failures)
 }
 
-pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> {
-    match &op {
-        Operation::Status { project } => {
-            println!("{}", serde_json::to_string(&load(api, project).await?)?);
-            return Ok(());
-        }
-        Operation::History { project } => {
-            let out: Value = response(
-                api.get("deployments/history")
-                    .query(&[("project", project)]),
-            )
-            .await?;
-            println!("{out}");
-            return Ok(());
-        }
-        _ => {}
-    }
-    let access: Value = response(api.get("access")).await?;
+async fn authorize(api: &Api) -> Result<()> {
+    let access: Value = api
+        .get("access")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     ensure!(
         matches!(access["role"].as_str(), Some("publisher" | "admin")),
         "publisher role required"
     );
+    Ok(())
+}
+
+fn expected_operations(
+    ids: &[String],
+    pairs: &[String],
+) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+    let mut expected: std::collections::BTreeMap<_, _> =
+        ids.iter().map(|id| (id.clone(), None)).collect();
+    ensure!(ids.len() == expected.len(), "duplicate target");
+    for pair in pairs {
+        let (target, operation) = pair
+            .split_once('=')
+            .context("use --expected TARGET=UUID for a retry")?;
+        let slot = expected
+            .get_mut(target)
+            .context("expected operation for unselected target")?;
+        ensure!(slot.is_none(), "duplicate expected operation");
+        *slot = Some(Uuid::parse_str(operation)?.to_string());
+    }
+    Ok(expected)
+}
+
+pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> {
+    match op {
+        Operation::Status { project } => {
+            println!("{}", serde_json::to_string(&load(api, &project).await?)?);
+            return Ok(());
+        }
+        Operation::History(query) => {
+            println!("{}", query.get(api).await?);
+            return Ok(());
+        }
+        Operation::Watch {
+            project,
+            confirm,
+            interval_secs,
+        } => {
+            ensure!(confirm, "deployment requires --confirm");
+            let _guard = lock(dir)?;
+            return watch::run(api, dir, &project, interval_secs).await;
+        }
+        _ => {}
+    }
+    authorize(api).await?;
     if let Operation::Approve {
         project,
         assignment,
         sha256,
         revision,
         target,
+        expected,
+        request_id,
         confirm,
     } = op
     {
         ensure!(confirm, "approval requires --confirm");
-        let out = send(
-            api,
-            json!({"project":project,"assignment":assignment.to_string(),"targets":target,"revision":revision,
-            "sha256":sha256,"action":"approve","confirm":true}),
-        )
-        .await?;
+        let expected = expected_operations(&target, &expected)?;
+        let request_id = request_id.unwrap_or_else(Uuid::new_v4).to_string();
+        load(api, &project).await?;
+        let out=send(api,json!({"project":project,"assignment":assignment.to_string(),"targets":target,"revision":revision,
+            "request_id":request_id,"expected":expected,"sha256":sha256,"action":"approve","confirm":true})).await?;
         println!("{out}");
         return Ok(());
     }
@@ -471,17 +593,6 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
                 "some destinations require review"
             )
         }
-        Operation::Watch {
-            project,
-            confirm,
-            interval_secs,
-        } => {
-            ensure!(confirm, "deployment requires --confirm");
-            loop {
-                deliver(api, dir, &project, false).await?;
-                tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-            }
-        }
         Operation::Reconcile {
             ref project,
             ref target,
@@ -495,43 +606,53 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
             ..
         } => {
             let snapshot = load(api, project).await?;
-            let state = snapshot
+            let id = assignment.to_string();
+            let mut state = snapshot
                 .targets
                 .iter()
                 .find(|s| &s.target.id == target)
-                .context("unknown target")?;
+                .context("unknown target")?
+                .clone();
             let route = routes(dir, false)?
                 .into_iter()
                 .find(|r| r.target == state.target)
                 .context("local destination mismatch")?;
-            let id = assignment.to_string();
+            if let Operation::Verify { operation, .. } = op {
+                state = history::lookup(api, state, &id, operation).await?;
+            }
             ensure!(state.assignment.as_ref() == Some(&id), "wrong assignment");
             let grant = Approval {
                 snapshot: &snapshot,
-                state,
+                state: &state,
                 assignment: &id,
+                uncertain: AtomicBool::new(false),
             };
             let (action, outcome) = match op {
                 Operation::Reconcile {
                     remote_id,
                     not_published,
                     confirm,
+                    operation,
                     ..
                 } => {
                     ensure!(
                         confirm
                             && not_published != remote_id.is_some()
-                            && state.status == "pending",
-                        "confirm the pending outcome with --remote-id or --not-published"
+                            && state.status == "pending"
+                            && state.operation == Some(operation.to_string()),
+                        "confirm the pending operation with --remote-id or --not-published"
                     );
-                    let result = match &route.adapter {
+                    let mut result = match &route.adapter {
                         Adapter::Steam(adapter) => {
                             adapter.reconcile(api, &id, remote_id.as_deref(), not_published)?
                         }
                         Adapter::Folder(path) => {
                             let file = path.join(&id);
                             if not_published {
-                                ensure!(!file.try_exists()?, "delivery file exists");
+                                ensure!(
+                                    matches!(file.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound),
+                                    "delivery file exists or is inaccessible"
+                                );
                                 json!({"status":"failed"})
                             } else {
                                 ensure!(
@@ -547,20 +668,33 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
                             }
                         }
                     };
+                    if not_published {
+                        result["reason"] = json!("not_published");
+                    }
                     ("report", result)
                 }
                 Operation::Verify { directory, .. } => {
                     ensure!(
                         matches!(
                             state.status.as_str(),
-                            "uploaded" | "reconciled" | "restored"
+                            "uploaded" | "reconciled" | "restored" | "verified"
                         ),
-                        "expected an unverified upload"
+                        "expected an upload"
                     );
                     let Adapter::Steam(adapter) = &route.adapter else {
                         bail!("folder is verified during publication")
                     };
-                    ("verify", adapter.verify(api, &id, &directory)?)
+                    let receipt = adapter.verify(
+                        api,
+                        &id,
+                        &directory,
+                        state.remote_id.as_deref().context("missing BuildID")?,
+                    )?;
+                    ensure!(
+                        state.remote_id.as_deref() == receipt["remote_id"].as_str(),
+                        "wrong local BuildID"
+                    );
+                    ("verify", receipt)
                 }
                 _ => unreachable!(),
             };

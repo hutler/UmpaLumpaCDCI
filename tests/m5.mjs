@@ -74,7 +74,7 @@ try {
   save('projects.json',{projects:[{name:'tide',file:'tide.yml'}]});
   save('tide.yml',{version:1,jobs:{tools:{command:[tool,'--version']}}});
   let server=await h.startServer();
-  h.startAgent('m5');
+  const worker=h.startAgent('m5');
   for(const bad of [{branch:'default'},{branch:'public'},{private_beta:false},{app_id:0}]){
     save('steam.json',{...config,...bad});
     assert.throws(()=>steam('preview'),/only a private qa/);
@@ -160,6 +160,7 @@ try {
     assert.equal(digest(out),row.sha256);
   }
   assert.equal(cli('list').length,2);
+  await h.stop(worker);
   await checkTargets(context,server,back,second);
   console.log('M5 passed: two real Tide packages, QA history, restart, rollback, offline SteamCMD, verification and reconciliation');
 } finally {
