@@ -19,6 +19,7 @@
     disk: 'Insufficient disk space',
     isolation: 'Agent isolation mode mismatch',
     protocol: 'Agent needs a compatible version',
+    extension: 'Agent needs the pinned extension',
     scheduling: 'Waiting for assignment',
   };
   function duration(ms: number) {
@@ -50,6 +51,9 @@
         <strong>Queued {duration(entry.wait_ms)}</strong>
         <code>{run.run_id.slice(0,8)}</code>
         <span>{entry.reasons.map(reason => reasons[reason] ?? 'Waiting for assignment').join(' · ')}</span>
+        {#each entry.missing_extensions ?? [] as pin}
+          <code>{pin.kind} · {pin.id} {pin.version} · wire {entry.extension_wire} · SHA-256 {pin.sha256}</code>
+        {/each}
       </div>
     {/if}
     <details data-testid="agent-list">

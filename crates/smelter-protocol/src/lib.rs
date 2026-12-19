@@ -7,6 +7,7 @@
 //! are ignored, and gaps fail the session. Stale IDs never update another job.
 
 use serde::{Deserialize, Serialize};
+pub mod extensions;
 pub mod git;
 pub mod lode;
 mod pipeline;

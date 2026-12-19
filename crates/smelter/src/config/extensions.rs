@@ -1,0 +1,148 @@
+//! Only the server can bind a registered project's logical IDs to local code.
+use super::{Problem, Result, ensure};
+use anyhow::Context;
+use smelter_protocol::{
+    EXTENSION_WIRE, Job, Plan, Source, StepSpec,
+    extensions::{self as ext, Identity},
+    local,
+};
+use std::path::Path;
+
+pub(super) fn valid_id(id: &str) -> bool {
+    id.len() <= 96
+        && id.contains('.')
+        && id.split('.').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_lowercase())
+                && part.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')
+                })
+        })
+}
+
+pub(super) fn validate_source(src: &Source) -> Result<()> {
+    ensure!(
+        src.extension.as_deref().is_some_and(valid_id)
+            && local::name(&src.url)
+            && local::token(&src.branch),
+        "expected source extension, local name and ref"
+    );
+    ensure!(
+        !src.lfs
+            && !src.submodules
+            && src.sparse.is_empty()
+            && src.patches.is_empty()
+            && src.pr.is_none()
+            && src.include.is_empty()
+            && src.exclude.is_empty()
+            && src.stream.is_none()
+            && src.shelf.is_none(),
+        "unexpected VCS options"
+    );
+    Ok(())
+}
+
+pub(super) fn validate_revision(src: &Source) -> Result<()> {
+    ensure!(
+        local::revision(&src.revision)
+            && src.tree_sha256.len() == 64
+            && src
+                .tree_sha256
+                .bytes()
+                .all(|c| matches!(c,b'0'..=b'9'|b'a'..=b'f')),
+        "expected immutable source revision and tree digest"
+    );
+    Ok(())
+}
+
+pub(super) fn validate_step(job: &Job, step: &StepSpec) -> Result<()> {
+    ensure!(
+        valid_id(&step.extension) && local::name(&step.recipe),
+        "invalid step"
+    );
+    ensure!(
+        job.command.is_empty() && !job.publish && !job.safe_retry,
+        "extension steps cannot run commands, publish or automatically retry"
+    );
+    ensure!(
+        job.inputs.len() == 1
+            && (1..=16).contains(&job.artifacts.len())
+            && job.artifacts.iter().all(|n| local::name(n)),
+        "expected one input and named outputs"
+    );
+    Ok(())
+}
+
+/// Use the same version for every occurrence of an ID in the snapshot.
+pub fn pin_extensions(data: &Path, plan: &mut Plan) -> Result<()> {
+    if !plan.has_extensions() {
+        return Ok(());
+    }
+    let mut pins = std::collections::BTreeMap::<String, Identity>::new();
+    let mut bind = |id: &str, kind: &str| -> Result<Identity> {
+        if let Some(pin) = pins.get(id) {
+            ensure!(pin.kind == kind, "extension kind mismatch");
+            return Ok(pin.clone());
+        }
+        let pin =
+            ext::active(data, id, kind).context(Problem("extension_unavailable", "extension"))?;
+        pins.insert(id.to_owned(), pin.clone());
+        Ok(pin)
+    };
+    plan.extension_wire = Some(EXTENSION_WIRE);
+    for source in &mut plan.sources {
+        if let Some(id) = &source.extension {
+            source.pin = Some(bind(id, "source")?);
+        }
+    }
+    for job in plan.jobs.values_mut() {
+        if let Some(step) = &mut job.step {
+            step.pin = Some(bind(&step.extension, "step")?);
+        }
+        if let Some(report) = &mut job.report {
+            report.pin = Some(bind(&report.extension, "report")?);
+        }
+    }
+    check_pins(data, plan).context(Problem("extension_unavailable", "extension"))?;
+    for source in &mut plan.sources {
+        if source.extension.is_some() {
+            local::resolve(data, source)
+                .context(Problem("extension_resolution", "sources.extension"))?;
+        }
+    }
+    Ok(())
+}
+
+fn visit(plan: &Plan, mut check: impl FnMut(&Identity, &str) -> Result<()>) -> Result<()> {
+    ensure!(
+        plan.extension_wire == plan.has_extensions().then_some(EXTENSION_WIRE),
+        "unsupported extension protocol"
+    );
+    let mut verify = |pin: &Option<Identity>, id: &str, kind: &str, action: &str| -> Result<()> {
+        let pin = pin.as_ref().context("missing extension pin")?;
+        ensure!(pin.kind == kind && pin.id == id, "extension pin mismatch");
+        check(pin, action)
+    };
+    for source in &plan.sources {
+        if let Some(id) = &source.extension {
+            verify(&source.pin, id, "source", "resolve")?;
+            verify(&source.pin, id, "source", "sync")?;
+        }
+    }
+    for job in plan.jobs.values() {
+        if let Some(step) = &job.step {
+            verify(&step.pin, &step.extension, "step", "run")?;
+        }
+        if let Some(report) = &job.report {
+            verify(&report.pin, &report.extension, "report", "parse")?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_pins(plan: &Plan) -> Result<()> {
+    visit(plan, |pin, _| pin.validate())
+}
+
+pub fn check_pins(data: &Path, plan: &Plan) -> Result<()> {
+    visit(plan, |pin, action| ext::check(data, pin, action))
+}

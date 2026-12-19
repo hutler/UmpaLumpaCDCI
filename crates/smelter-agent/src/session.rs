@@ -70,6 +70,7 @@ impl Drop for Attempt {
 impl Attempt {
     fn start(
         worker: &Worker,
+        run_id: String,
         id: String,
         argv: Vec<String>,
         job: Option<Box<Assignment>>,
@@ -87,7 +88,7 @@ impl Attempt {
         let (tx, log) = mpsc::channel(32);
         let task = tokio::spawn(async move {
             let timeout_secs = job.as_ref().map(|j| j.timeout_secs);
-            let run = worker.run(&attempt, &argv, job.as_deref(), tx);
+            let run = worker.run(&run_id, &attempt, &argv, job.as_deref(), tx);
             let timed_run = async {
                 if let Some(seconds) = timeout_secs {
                     timeout(Duration::from_secs(seconds), run)
@@ -183,12 +184,12 @@ where
                 retry.reset();
                 match message {
                     ServerMessage::Heartbeat => deadline = Instant::now() + lease,
-                    ServerMessage::Assign {attempt_id, command, lease_secs, job, ..} => {
+                    ServerMessage::Assign {run_id, attempt_id, command, lease_secs, job, ..} => {
                         ensure!(active.is_none(), "multiple concurrent assignments");
                         ensure!((1..=3600).contains(&lease_secs), "invalid lease duration");
                         lease = Duration::from_secs(lease_secs);
                         deadline = Instant::now() + lease;
-                        active = Some(Attempt::start(worker, attempt_id, command, job)?);
+                        active = Some(Attempt::start(worker, run_id, attempt_id, command, job)?);
                     }
                     ServerMessage::Cancel {attempt_id} => {
                         if let Some(job) = active.as_mut().filter(|job| job.id == attempt_id) {
@@ -246,9 +247,16 @@ mod tests {
     async fn attempt_rejects_path_traversal_and_workspace_reuse() {
         let dir = tempfile::tempdir().unwrap();
         let worker = test_worker(dir.path());
-        assert!(Attempt::start(&worker, "../oops".into(), vec![], None).is_err());
+        assert!(Attempt::start(&worker, "run".into(), "../oops".into(), vec![], None).is_err());
         std::fs::create_dir(worker.work.join("used")).unwrap();
-        let mut job = Attempt::start(&worker, "used".into(), fixture("nonzero"), None).unwrap();
+        let mut job = Attempt::start(
+            &worker,
+            "run".into(),
+            "used".into(),
+            fixture("nonzero"),
+            None,
+        )
+        .unwrap();
         assert!(matches!(
             job.output().await.unwrap(),
             AgentMessage::Finished {

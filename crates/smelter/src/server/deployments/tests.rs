@@ -28,6 +28,7 @@ impl Test {
                     destination: steam_destination(i as u32, 1),
                     fingerprint: fingerprint(&i).unwrap(),
                     rollback: true,
+                    extension: None,
                 })
                 .collect(),
         };
@@ -221,7 +222,7 @@ async fn restore_cancels_legacy_queue_and_preserves_pending() -> anyhow::Result<
     let run = t.status().await.targets.remove(0).run_id.unwrap();
     std::fs::write(t.app.store.log_path(&run), "fixture completed")?;
     // Simulate a 1.0.5 backup with no auxiliary tables.
-    sqlx::raw_sql("DROP VIEW deployment_log; DROP TABLE deployment_detail; DROP TABLE deployment_approvals; DROP TABLE deployment_heartbeats; DROP TABLE deployment_catalogs")
+    sqlx::raw_sql("DROP VIEW deployment_log; DROP TABLE deployment_detail; DROP TABLE deployment_approvals; DROP TABLE deployment_heartbeats; DROP TABLE deployment_catalogs; DROP TABLE deployment_bindings")
         .execute(&t.app.store.pool).await?;
     t.app.store.readers.close().await;
     t.app.store.pool.close().await;
@@ -242,6 +243,77 @@ async fn restore_cancels_legacy_queue_and_preserves_pending() -> anyhow::Result<
     assert_eq!(s.targets[0].status, "pending");
     assert_eq!(s.targets[1].status, "expired");
     assert_eq!(s.targets[1].reason.as_deref(), Some("backup_restored"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_restore_expires_queue_and_keeps_receipt_binding() -> anyhow::Result<()> {
+    let mut t = Test::new(2).await;
+    for target in &mut t.catalog.targets {
+        let binding = crate::deployment::External {
+            identity: smelter_protocol::extensions::Identity {
+                id: "example.delivery".into(),
+                version: "1.0.0".into(),
+                kind: "delivery".into(),
+                sha256: fingerprint(&"module")?,
+            },
+            scope: fingerprint(&("folder", &target.id))?,
+        };
+        target.provider = Provider::External;
+        target.destination = format!("external / {}", target.id);
+        target.rollback = false;
+        target.fingerprint = binding.profile(&target.id, &target.project)?;
+        target.extension = Some(binding);
+    }
+    t.catalog.validate()?;
+    let mut changed = t.catalog.clone();
+    changed.targets[0]
+        .extension
+        .as_mut()
+        .unwrap()
+        .identity
+        .version = "1.0.1".into();
+    assert!(
+        changed.validate().is_err(),
+        "pin changed without updating the fingerprint"
+    );
+    t.activate(&t.catalog).await;
+    t.command(&t.approval().await).await.unwrap();
+    t.send("claim", 0).await;
+    t.send("start_effect", 0).await;
+    let first = t.status().await.targets.remove(0);
+    let root = tempfile::tempdir()?;
+    let backup = root.path().join("backup");
+    let restored = root.path().join("restored");
+    let data = t.dir.path();
+    std::fs::write(
+        t.app.store.log_path(first.run_id.as_ref().unwrap()),
+        "fixture completed",
+    )?;
+    t.app.store.readers.close().await;
+    t.app.store.pool.close().await;
+    std::fs::write(
+        data.join("destinations.json"),
+        serde_json::to_vec(&t.catalog)?,
+    )?;
+    let meta = operations::backup(data, &backup, None).await?;
+    operations::restore(&restored, &backup, meta["sha256"].as_str().unwrap()).await?;
+    std::fs::rename(
+        restored.join("destinations.json.disabled"),
+        restored.join("destinations.json"),
+    )?;
+    let store = Store::open(&restored).await?;
+    let _ = routes(&restored, &store).await?;
+    let mut conn = store.readers.acquire().await?;
+    let restored = snapshot(&mut conn, &t.catalog, "tide").await.unwrap();
+    assert_eq!(restored.targets[0].operation, first.operation);
+    assert_eq!(restored.targets[0].status, "pending");
+    assert_eq!(restored.targets[0].phase.as_deref(), Some("sending"));
+    assert_eq!(restored.targets[1].status, "expired");
+    assert_eq!(
+        restored.targets[1].reason.as_deref(),
+        Some("backup_restored")
+    );
     Ok(())
 }
 

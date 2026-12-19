@@ -9,6 +9,7 @@
 # Local builds and frontend tools
 /target/
 /web/node_modules/
+/sdk/node_modules/
 /web/dist/
 /web/.vite/
 *.tsbuildinfo

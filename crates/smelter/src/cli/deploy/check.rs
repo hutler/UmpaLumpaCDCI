@@ -1,5 +1,5 @@
 //! Offline publisher diagnostics. Keep provider messages and paths out of output.
-use super::{Adapter, Catalog, Settings, SettingsKind, route};
+use super::{Catalog, Settings, route};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::{fs, path::Path};
@@ -21,7 +21,7 @@ impl Check {
     }
 }
 
-fn probe_folder(path: &Path) -> Result<()> {
+pub(super) fn probe_folder(path: &Path) -> Result<()> {
     let staging = tempfile::Builder::new()
         .prefix(".smelter-check-")
         .tempdir_in(path)?;
@@ -68,27 +68,7 @@ fn inspect(dir: &Path, probe: bool, file: Option<&Path>) -> Vec<Check> {
             checks.push(Check::error(target, "duplicate_target_id"));
             continue;
         }
-        let invalid = match &spec.adapter {
-            SettingsKind::Steam { legacy } => {
-                let profile = if *legacy {
-                    dir.to_path_buf()
-                } else {
-                    dir.join("targets").join(&spec.id)
-                };
-                if profile.join("steam.json").is_file() {
-                    "steam_profile_invalid"
-                } else {
-                    "steam_profile_missing"
-                }
-            }
-            SettingsKind::Folder { directory } => {
-                if directory.is_absolute() && directory.is_dir() {
-                    "folder_overlap"
-                } else {
-                    "folder_unavailable"
-                }
-            }
-        };
+        let invalid = spec.adapter.invalid_code(dir, &spec.id);
         match route(dir, spec) {
             Ok(r) => routes.push(r),
             Err(_) => checks.push(Check::error(target, invalid)),
@@ -121,13 +101,7 @@ fn inspect(dir: &Path, probe: bool, file: Option<&Path>) -> Vec<Check> {
             checks.push(Check::error(id, "catalog_mismatch"));
             continue;
         }
-        let result = match &route.adapter {
-            Adapter::Folder(path) if probe => probe_folder(path)
-                .map(|_| None)
-                .map_err(|_| "folder_probe_failed"),
-            Adapter::Folder(_) => Ok(None),
-            Adapter::Steam(adapter) => adapter.check(),
-        };
+        let result = route.adapter.check(probe);
         checks.push(match result {
             Ok(code) => Check {
                 target: id,

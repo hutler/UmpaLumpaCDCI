@@ -24,7 +24,8 @@ export interface Pipeline {
 export interface Queue {
   agents: {id:string; busy:boolean; isolation:boolean; os:string; labels:string[];
     draining?:boolean; ready_to_stop?:boolean; attempt_id?:string|null}[];
-  waiting: {run_id:string; wait_ms:number; reasons:string[]}[];
+  waiting: {run_id:string; wait_ms:number; reasons:string[]; extension_wire?:number;
+    missing_extensions?:{kind:string; id:string; version:string; sha256:string}[]}[];
 }
 
 export interface Artifact {
@@ -53,7 +54,14 @@ export interface GameReport {
   verdict: 'passed'|'failed'; violations: string[];
 }
 
+export interface ExtensionReport {
+  identity: {id:string; version:string; sha256:string};
+  artifact:string;
+  result:{passed:number; failed:number; skipped:number; evidence:{run_id:string; attempt_id:string; sha256:string; bytes:number}[]};
+}
+
 export interface Snapshot {
+  jobs?:Record<string,{report?:{artifact:string; extension:string}}>;
   config_hash: string;
   isolated?: boolean;
   engine?: {run_id: string, path: string, sha256: string};
@@ -78,7 +86,12 @@ export const channels = {
 } as const;
 export type Channel = keyof typeof channels;
 export interface DeliveryPage {items:Delivery[]; next:string|null}
+interface DeliveryExtension {
+  identity:{id:string; version:string; sha256:string; kind:'delivery'};
+  scope:string;
+}
 export interface Destination {
+  extension?:DeliveryExtension;
   id:string; label:string; project:string; provider:string; destination:string;
   fingerprint:string; rollback:boolean;
 }
@@ -92,6 +105,7 @@ export interface Deployments {
   revision:string; assignment:string|null; sha256:string|null; action:string|null; targets:TargetState[];
 }
 export interface DeliveryEvent {
+  extension?:DeliveryExtension;
   seq:number; target:string; assignment:string; operation:string; status:string;
   actor:string; created_at:number; remote_id:string|null; reason:string|null; phase:string|null;
   run_id:string; attempt_id:string; sha256:string;
@@ -260,6 +274,8 @@ export function client(token: string) {
       return read;
     },
     logs: (id: string, offset: number, signal?:AbortSignal) => request<LogChunk>('runs/' + id + '/log?offset=' + offset,'GET',undefined,signal),
+    extensionReport: (id:string, attempt:string, signal:AbortSignal) =>
+      request<ExtensionReport>('runs/'+id+'/extension-report?attempt_id='+encodeURIComponent(attempt),'GET',undefined,signal),
     artifacts: (id: string, signal?:AbortSignal) => request<RunFile[]>('runs/' + id + '/artifacts','GET',undefined,signal),
     pipeline: (id: string, signal?:AbortSignal) => request<Pipeline>('pipelines/' + id,'GET',undefined,signal),
     cancel: (id: string) => request<Run>('runs/' + id + '/cancel', 'POST'),

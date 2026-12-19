@@ -2,6 +2,7 @@ mod artifacts;
 mod cleanup;
 mod credentials;
 mod executor;
+mod extension;
 mod isolation;
 mod process_tree;
 mod reconnect;
@@ -55,14 +56,27 @@ fn parse_tool(value: &str) -> Result<(String, String), String> {
     Ok((name.into(), version.into()))
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<std::process::ExitCode> {
+    if smelter_protocol::extensions::worker_mode() {
+        return Ok(if smelter_protocol::extensions::worker().is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        });
+    }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "__smelter-sync")
     {
-        return workspace::sync_worker();
+        workspace::sync_worker()?;
+    } else {
+        run()?;
     }
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn run() -> Result<()> {
     let options = Options::parse();
     if let Some(action) = options.action {
         return cleanup::run(&options.data_dir, action);

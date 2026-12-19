@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {checkRecovery} from './deployment-recovery.mjs';
+import {checkExternal} from './m7-delivery.mjs';
 import {mkdirSync,readFileSync,renameSync,unlinkSync,writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
@@ -252,6 +253,7 @@ export async function checkTargets(ctx,server,back,build){
   deploy('reconcile','tide','office',next.id,'--operation',claim.operation,'--remote-id',next.id,'--confirm');
   assert.equal(read('history')[0].status,'verified');
   assert.equal(calls(),4);
+  server=await checkExternal(ctx,server,build,targets,controls(ctx));
   await checkRecovery(ctx,server,build);
   console.log('Deployment targets passed: migration, independent delivery, recovery, verification, audit');
 }

@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {isDeepStrictEqual as same} from 'node:util';
 import {createRequire} from 'node:module';
 
-const Ajv = createRequire(import.meta.url)('ajv/dist/2020');
+const Ajv = createRequire(new URL('../../../sdk/package.json', import.meta.url))('ajv/dist/2020');
 const load = name => JSON.parse(readFileSync(new URL(name + '.json', import.meta.url), 'utf8'));
 const valid = new Ajv({strict: true}).compile(load('contract.schema'));
 const examples = ['delivery', 'source', 'step', 'report'].map(load);

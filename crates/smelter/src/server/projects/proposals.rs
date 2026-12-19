@@ -64,6 +64,10 @@ fn prepare(project: &Project, after: &str) -> Result<tempfile::NamedTempFile> {
     temp.as_file().sync_all()?;
     let plan = crate::config::preview(temp.path())?;
     ensure!(
+        !plan.has_extensions(),
+        "extensions require manual configuration"
+    );
+    ensure!(
         !plan.jobs.values().any(|j| j.publish),
         "publish is not allowed"
     );

@@ -153,7 +153,12 @@ fn walk(root: &Path, destination: Option<&Path>, budget: u64, backup: bool) -> R
                 .context("non-UTF8 backup path")?
                 .replace(std::path::MAIN_SEPARATOR, "/");
             ensure!(!name.contains('\\'), "unsupported path");
-            if backup && matches!(name.as_str(), "server.lock" | "smelter.db-shm") {
+            if backup
+                && matches!(
+                    name.as_str(),
+                    "server.lock" | "extensions.lock" | "smelter.db-shm"
+                )
+            {
                 continue;
             }
             let meta = regular(&item.path())?;
@@ -432,6 +437,7 @@ pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Va
         .context("restore: validate database and inventory")?;
     let mut disabled = vec![];
     for name in [
+        "extensions.json",
         "events.json",
         "publishers.json",
         "ai.json",
@@ -516,8 +522,14 @@ mod tests {
         .execute(&mut db)
         .await?;
         db.close().await?;
+        fs::write(data.join("extensions.json"), "{}")?;
+        fs::write(data.join("extensions.lock"), "")?;
         let info = backup(&data, &copy, None).await?;
         restore(&restored, &copy, info["sha256"].as_str().unwrap()).await?;
+        assert!(data.join("extensions.json").exists());
+        assert!(!restored.join("extensions.json").exists());
+        assert!(!restored.join("extensions.lock").exists());
+        assert_eq!(fs::read(restored.join("extensions.json.disabled"))?, b"{}");
         for (dir, version, state) in [(&data, 1, "queued"), (&restored, 9, "cancelled")] {
             let mut db = database(dir).await?;
             assert_eq!(

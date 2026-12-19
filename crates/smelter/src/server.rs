@@ -6,6 +6,7 @@ mod deployments;
 mod diagnostics;
 pub(crate) mod doctor;
 mod events;
+mod extension_report;
 mod game;
 mod log_tail;
 #[cfg(feature = "log-timing")]
@@ -182,6 +183,7 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         .route("/runs", get(list))
         .route("/runs/{id}", get(status))
         .route("/runs/{id}/game", get(game::get))
+        .route("/runs/{id}/extension-report", get(extension_report::get))
         .route("/runs/{id}/cancel", post(cancel))
         .route("/runs/{id}/log", get(log))
         .route("/pipelines", get(pipelines))
@@ -364,6 +366,12 @@ async fn submit(
     State(app): State<Shared>,
     Json(plan): Json<Plan>,
 ) -> Result<Json<Pipeline>, Error> {
+    if plan.has_extensions() {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "extensions require a registered project",
+        ));
+    }
     if plan
         .engine
         .as_ref()

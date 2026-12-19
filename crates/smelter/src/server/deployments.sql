@@ -18,6 +18,14 @@ CREATE INDEX IF NOT EXISTS deployment_project ON deployment_events(project,seq);
 CREATE INDEX IF NOT EXISTS deployment_operation ON deployment_events(operation,seq);
 
 -- Additive tables leave the 1.0.5 event format readable on rollback.
+CREATE TABLE IF NOT EXISTS deployment_bindings (
+ operation TEXT PRIMARY KEY,
+ scope TEXT NOT NULL,
+ extension TEXT
+);
+CREATE INDEX IF NOT EXISTS deployment_receiver ON deployment_bindings(scope,operation);
+CREATE INDEX IF NOT EXISTS deployment_pending ON deployment_events(fingerprint,operation)
+ WHERE status='pending';
 CREATE TABLE IF NOT EXISTS deployment_detail (
  seq INTEGER PRIMARY KEY REFERENCES deployment_events(seq),
  phase TEXT,

@@ -1,4 +1,5 @@
 mod deploy;
+mod extension;
 mod history;
 mod mcp;
 mod steam;
@@ -70,6 +71,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Manage local administrator-approved extension packages.
+    Extension {
+        #[command(subcommand)]
+        operation: extension::Operation,
+    },
     /// Check a local server directory without starting services or contacting sources.
     Doctor(crate::server::doctor::Options),
     /// Inspect, drain or resume one registered agent (admin only).
@@ -329,6 +335,9 @@ pub async fn execute() -> Result<std::process::ExitCode> {
 async fn execute_command(args: Cli) -> Result<()> {
     use crate::server::operations;
     match &args.action {
+        Action::Extension { operation } => {
+            return Box::pin(operation.execute(&args.data_dir)).await;
+        }
         Action::Doctor(options) => {
             return options.run(&args.data_dir, args.json).await;
         }
@@ -525,7 +534,8 @@ async fn execute_command(args: Cli) -> Result<()> {
             }
             return Ok(());
         }
-        Action::Doctor(_)
+        Action::Extension { .. }
+        | Action::Doctor(_)
         | Action::CheckProjects { .. }
         | Action::Init { .. }
         | Action::Backup { .. }

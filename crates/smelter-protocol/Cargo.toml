@@ -10,9 +10,12 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 anyhow.workspace = true
-
+tokio.workspace = true
+sha2.workspace = true
+hex = "0.4"
+uuid = {version = "1", features = ["v4"]}
+rquickjs = "0.15"
+tempfile.workspace = true
+jsonschema = { version = "0.46", default-features = false }
 [target.'cfg(windows)'.dependencies]
-tempfile.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }

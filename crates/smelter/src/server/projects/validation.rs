@@ -81,7 +81,11 @@ impl Issue {
             "missing_or_unreadable_file" => {
                 "project file unavailable. Ask administrator to run check-projects"
             }
-            "git_resolution" | "lode_resolution" => {
+            "extension_unavailable" => {
+                "project extension unavailable. Ask administrator to check installed versions"
+            }
+            "extension_configuration" => "invalid project extension configuration",
+            "git_resolution" | "lode_resolution" | "extension_resolution" => {
                 "source revision unavailable. Ask administrator to run check-projects --resolve"
             }
             "git_configuration" | "lode_configuration" => {
@@ -93,12 +97,13 @@ impl Issue {
     }
 }
 
-pub(super) fn plan(file: &Path, publish: bool, resolve: bool) -> Result<Plan, Issue> {
-    let plan = config::preview(file).map_err(Issue::from_config)?;
+pub(super) fn plan(data: &Path, file: &Path, publish: bool, resolve: bool) -> Result<Plan, Issue> {
+    let mut plan = config::preview(file).map_err(Issue::from_config)?;
     if !publish && plan.jobs.values().any(|j| j.publish) {
         return Err(Issue::new("publish_policy", "jobs.publish"));
     }
     if resolve {
+        config::pin_extensions(data, &mut plan).map_err(Issue::from_config)?;
         config::resolve_plan(plan).map_err(Issue::from_config)
     } else {
         Ok(plan)
@@ -144,7 +149,7 @@ fn inspect(dir: &Path, resolve: bool) -> Vec<Record> {
             } else if project.resolve_file(dir, &mut paths).is_err() {
                 Some(Issue::new("invalid_or_duplicate_file", "projects.file"))
             } else {
-                plan(&project.file, project.publish, resolve).err()
+                plan(dir, &project.file, project.publish, resolve).err()
             };
             Record {
                 project: if valid {

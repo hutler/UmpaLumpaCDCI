@@ -1,6 +1,6 @@
 //! A read-only view of the scheduler. Never serialize the raw Hello frame:
 //! it may include private checkout URLs and tool locations.
-use super::{Capabilities, Plan, Result, Row, Store, compatible, now_ms, unmet};
+use super::{Capabilities, Plan, Result, Row, Store, compatible, extension_support, now_ms, unmet};
 use anyhow::Context;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -24,6 +24,10 @@ fn reasons(slots: &[Slot], job: Option<(&Plan, &str)>, blocked: bool) -> Vec<&'s
     for slot in slots {
         match (job, slot.caps.as_ref()) {
             (Some((plan, name)), Some(c)) if compatible(c, plan) => {
+                if !extension_support(c, plan, &plan.jobs[name]) {
+                    missing.insert("extension");
+                    continue;
+                }
                 let mut failed = unmet(c, &plan.jobs[name].requires).peekable();
                 if failed.peek().is_some() {
                     missing.extend(failed);
@@ -129,10 +133,27 @@ impl Store {
                 None => None,
             };
             let elapsed = now.saturating_sub(row.try_get("created_at")?).max(0);
-            waiting.push(
-                json!({"run_id":row.try_get::<&str,_>("run_id")?,"wait_ms":elapsed,
-                "reasons":reasons(&slots,job,row.try_get("blocked")?)}),
-            );
+            let reasons = reasons(&slots, job, row.try_get("blocked")?);
+            let mut item = json!({"run_id":row.try_get::<&str,_>("run_id")?,
+                "wait_ms":elapsed,"reasons":reasons});
+            if reasons.contains(&"extension")
+                && let Some((plan, name)) = job
+            {
+                // Only expose the required, server-approved identities. Never echo Hello.
+                let missing: BTreeSet<_> = slots
+                    .iter()
+                    .filter_map(|s| s.caps.as_ref())
+                    .filter(|c| compatible(c, plan))
+                    .flat_map(|c| {
+                        plan.agent_extensions(&plan.jobs[name]).filter(move |pin| {
+                            c.extension_wire != plan.extension_wire || !c.extensions.contains(pin)
+                        })
+                    })
+                    .collect();
+                item["missing_extensions"] = json!(missing);
+                item["extension_wire"] = json!(plan.extension_wire);
+            }
+            waiting.push(item);
         }
         Ok(json!({"agents":agents,"waiting":waiting}))
     }

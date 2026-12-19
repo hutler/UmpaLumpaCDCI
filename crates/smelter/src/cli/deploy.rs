@@ -1,17 +1,19 @@
 //! Dedicated publisher with explicit, immutable QA approvals.
+mod adapters;
 pub(super) mod check;
+mod external;
 mod history;
 mod watch;
 
-use super::{Api, response, steam};
-use crate::deployment::{Catalog, Provider, Snapshot, State, Target, fingerprint};
-use anyhow::{Context, Result, bail, ensure};
+use super::{Api, response};
+use crate::deployment::{Catalog, Snapshot, State, Target};
+use adapters::{Action, Route, SettingsKind, route};
+use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -106,26 +108,6 @@ struct Local {
     label: String,
     adapter: SettingsKind,
 }
-#[derive(Deserialize)]
-#[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
-enum SettingsKind {
-    Folder {
-        directory: PathBuf,
-    },
-    Steam {
-        #[serde(default)]
-        legacy: bool,
-    },
-}
-enum Adapter {
-    Folder(PathBuf),
-    Steam(steam::Adapter),
-}
-struct Route {
-    target: Target,
-    adapter: Adapter,
-}
-
 fn routes(dir: &Path, strict: bool) -> Result<Vec<Route>> {
     let settings: Settings =
         serde_json::from_slice(&fs::read(dir.join("deploy.json")).context("missing deploy.json")?)
@@ -152,57 +134,6 @@ fn routes(dir: &Path, strict: bool) -> Result<Vec<Route>> {
     }
     Ok(routes)
 }
-fn route(dir: &Path, spec: Local) -> Result<Route> {
-    let (adapter, provider, destination, identity) = match spec.adapter {
-        SettingsKind::Folder { directory } => {
-            ensure!(
-                directory.is_absolute() && directory.is_dir(),
-                "folder destination must be an existing absolute directory"
-            );
-            let path = directory.canonicalize()?;
-            ensure!(
-                !path.starts_with(dir.canonicalize()?) && !dir.canonicalize()?.starts_with(&path),
-                "keep delivery files outside publisher data"
-            );
-            let identity = fingerprint(&("folder", &path))?;
-            (
-                Adapter::Folder(path),
-                Provider::Folder,
-                format!("folder / {}", spec.id),
-                identity,
-            )
-        }
-        SettingsKind::Steam { legacy } => {
-            let profile = if legacy {
-                dir.to_path_buf()
-            } else {
-                dir.join("targets").join(&spec.id)
-            };
-            let (config, destination) = steam::profile(&profile, &spec.project)?;
-            let identity = fingerprint(&("steam", &config, legacy, &spec.id))?;
-            (
-                Adapter::Steam(steam::Adapter {
-                    root: dir.to_path_buf(),
-                    dir: profile,
-                    config,
-                }),
-                Provider::Steam,
-                destination,
-                identity,
-            )
-        }
-    };
-    let target = Target {
-        id: spec.id,
-        project: spec.project,
-        label: spec.label,
-        provider,
-        destination,
-        fingerprint: identity,
-        rollback: provider.rollback(),
-    };
-    Ok(Route { target, adapter })
-}
 fn catalog(routes: &[Route]) -> Catalog {
     Catalog {
         version: 1,
@@ -210,10 +141,11 @@ fn catalog(routes: &[Route]) -> Catalog {
     }
 }
 pub(super) fn export(dir: &Path) -> Result<()> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&catalog(&routes(dir, true)?))?
-    );
+    let routes = routes(dir, true)?;
+    for r in &routes {
+        r.adapter.exportable()?;
+    }
+    println!("{}", serde_json::to_string_pretty(&catalog(&routes))?);
     Ok(())
 }
 
@@ -325,64 +257,6 @@ impl Approval<'_> {
     }
 }
 
-fn verify_file(path: &Path, sha: &str) -> Result<()> {
-    ensure!(
-        path.symlink_metadata()?.is_file(),
-        "expected regular delivery file"
-    );
-    let mut hash = Sha256::new();
-    io::copy(&mut fs::File::open(path)?, &mut hash)?;
-    ensure!(
-        hex::encode(hash.finalize()) == sha,
-        "folder digest mismatch"
-    );
-    Ok(())
-}
-
-async fn folder(api: &Api, path: &Path, grant: &Approval<'_>, preview: bool) -> Result<Value> {
-    let d = active(api, &grant.state.target.project)
-        .await?
-        .context("no QA assignment")?;
-    ensure!(
-        d.id == grant.id()
-            && Some(&d.sha256) == grant.snapshot.sha256.as_ref()
-            && d.action == "assign",
-        "folder does not support rollback or stale QA"
-    );
-    let dest = path.join(&d.id);
-    if preview {
-        return Ok(json!({"size":d.size,"sha256":d.sha256,"exists":dest.try_exists()?}));
-    }
-    if !dest.try_exists().context(Failure("folder_unavailable"))? {
-        let temp = tempfile::Builder::new()
-            .prefix(".smelter-")
-            .tempdir_in(path)
-            .context(Failure("folder_unavailable"))?;
-        let file = temp.path().join("package");
-        d.fetch(api, &file)
-            .await
-            .context(Failure("package_unavailable"))?;
-        fs::OpenOptions::new().write(true).open(&file)?.sync_all()?;
-        grant.start_effect(api).await?;
-        // Never replace another publication, even if a different worker raced us.
-        fs::hard_link(&file, &dest)?;
-        #[cfg(unix)]
-        fs::File::open(path)?.sync_all()?;
-    }
-    grant.mark_uncertain();
-    verify_file(&dest, &d.sha256).context(Failure("folder_conflict"))?;
-    Ok(json!({"status":"verified","remote_id":d.id}))
-}
-
-impl Route {
-    async fn run(&self, api: &Api, grant: &Approval<'_>, preview: bool) -> Result<Value> {
-        match &self.adapter {
-            Adapter::Folder(path) => folder(api, path, grant, preview).await,
-            Adapter::Steam(adapter) => adapter.run(api, grant, preview).await,
-        }
-    }
-}
-
 fn lock(dir: &Path) -> Result<fs::File> {
     let f = fs::OpenOptions::new()
         .create(true)
@@ -400,7 +274,7 @@ async fn transfer(route: &Route, grant: &Approval<'_>, api: &Api) -> Result<Valu
         .context(Failure("claim_unconfirmed"))?;
     // The timer never grants a lease or restarts delivery. Dropping this future
     // stops the heartbeat even when a transport is interrupted.
-    let mut transfer = Box::pin(route.run(api, grant, false));
+    let mut transfer = route.adapter.invoke(api, grant, Action::Publish);
     let mut timer = tokio::time::interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     timer.tick().await;
@@ -473,7 +347,7 @@ async fn deliver(api: &Api, dir: &Path, project: &str, preview: bool) -> Result<
             assignment,
         };
         let result = if preview {
-            Box::pin(route.run(api, &grant, true)).await
+            route.adapter.invoke(api, &grant, Action::Preview).await
         } else {
             transfer(route, &grant, api).await
         };
@@ -553,7 +427,7 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
         } => {
             ensure!(confirm, "deployment requires --confirm");
             let _guard = lock(dir)?;
-            return watch::run(api, dir, &project, interval_secs).await;
+            return Box::pin(watch::run(api, dir, &project, interval_secs)).await;
         }
         _ => {}
     }
@@ -582,14 +456,14 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
     match op {
         Operation::Preview { project } => {
             ensure!(
-                deliver(api, dir, &project, true).await?,
+                Box::pin(deliver(api, dir, &project, true)).await?,
                 "preview incomplete"
             );
         }
         Operation::Once { project, confirm } => {
             ensure!(confirm, "deployment requires --confirm");
             ensure!(
-                deliver(api, dir, &project, false).await?,
+                Box::pin(deliver(api, dir, &project, false)).await?,
                 "some destinations require review"
             )
         }
@@ -619,6 +493,12 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
                 .context("local destination mismatch")?;
             if let Operation::Verify { operation, .. } = op {
                 state = history::lookup(api, state, &id, operation).await?;
+            } else if let Operation::Reconcile { operation, .. } = op {
+                ensure!(
+                    state.status == "pending" && state.operation == Some(operation.to_string()),
+                    "wrong pending operation"
+                );
+                state = history::lookup(api, state, &id, Some(operation)).await?;
             }
             ensure!(state.assignment.as_ref() == Some(&id), "wrong assignment");
             let grant = Approval {
@@ -642,32 +522,17 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
                             && state.operation == Some(operation.to_string()),
                         "confirm the pending operation with --remote-id or --not-published"
                     );
-                    let mut result = match &route.adapter {
-                        Adapter::Steam(adapter) => {
-                            adapter.reconcile(api, &id, remote_id.as_deref(), not_published)?
-                        }
-                        Adapter::Folder(path) => {
-                            let file = path.join(&id);
-                            if not_published {
-                                ensure!(
-                                    matches!(file.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound),
-                                    "delivery file exists or is inaccessible"
-                                );
-                                json!({"status":"failed"})
-                            } else {
-                                ensure!(
-                                    remote_id.as_ref() == Some(&id),
-                                    "remote id must equal assignment"
-                                );
-                                let d: Value = response(api.get(&format!("channels/{id}"))).await?;
-                                verify_file(
-                                    &file,
-                                    d["sha256"].as_str().context("missing SHA-256")?,
-                                )?;
-                                json!({"status":"verified","remote_id":id})
-                            }
-                        }
-                    };
+                    let mut result = route
+                        .adapter
+                        .invoke(
+                            api,
+                            &grant,
+                            Action::Reconcile {
+                                remote: remote_id.as_deref(),
+                                absent: not_published,
+                            },
+                        )
+                        .await?;
                     if not_published {
                         result["reason"] = json!("not_published");
                     }
@@ -681,18 +546,20 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
                         ),
                         "expected an upload"
                     );
-                    let Adapter::Steam(adapter) = &route.adapter else {
-                        bail!("folder is verified during publication")
-                    };
-                    let receipt = adapter.verify(
-                        api,
-                        &id,
-                        &directory,
-                        state.remote_id.as_deref().context("missing BuildID")?,
-                    )?;
+                    let receipt = route
+                        .adapter
+                        .invoke(
+                            api,
+                            &grant,
+                            Action::Verify {
+                                directory: &directory,
+                                remote: state.remote_id.as_deref().context("missing remote ID")?,
+                            },
+                        )
+                        .await?;
                     ensure!(
                         state.remote_id.as_deref() == receipt["remote_id"].as_str(),
-                        "wrong local BuildID"
+                        "wrong local remote ID"
                     );
                     ("verify", receipt)
                 }

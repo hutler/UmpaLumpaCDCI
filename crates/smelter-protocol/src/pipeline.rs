@@ -1,6 +1,8 @@
-use super::{Run, Status};
+use super::{Run, Status, extensions::Identity};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub mod local;
 
 /// An immutable, fully expanded snapshot. A retry copies it instead of reading YAML.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +19,28 @@ pub struct Plan {
     pub isolated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<Engine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_wire: Option<u16>,
+}
+
+pub const EXTENSION_WIRE: u16 = 1;
+
+impl Plan {
+    pub fn has_extensions(&self) -> bool {
+        self.sources.iter().any(|s| s.extension.is_some())
+            || self
+                .jobs
+                .values()
+                .any(|j| j.step.is_some() || j.report.is_some())
+    }
+
+    /// Requirements are per job. A plain producer can still use an older agent.
+    pub fn agent_extensions<'a>(&'a self, job: &'a Job) -> impl Iterator<Item = &'a Identity> {
+        self.sources
+            .iter()
+            .filter_map(|s| s.pin.as_ref())
+            .chain(job.step.iter().filter_map(|s| s.pin.as_ref()))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +75,12 @@ pub struct PullRequest {
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Identity>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree_sha256: String,
     pub url: String,
     #[serde(default = "main_branch")]
     pub branch: String,
@@ -102,8 +132,31 @@ pub struct Input {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct StepSpec {
+    pub extension: String,
+    pub recipe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Identity>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportSpec {
+    pub extension: String,
+    pub artifact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Identity>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Job {
+    #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<ReportSpec>,
     #[serde(default)]
     pub needs: Vec<String>,
     #[serde(default)]
@@ -139,10 +192,18 @@ pub struct Capabilities {
     pub m2: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub isolation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_wire: Option<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<Identity>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Assignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_wire: Option<u16>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolated: bool,
     pub sources: Vec<Source>,
@@ -155,6 +216,8 @@ pub struct Assignment {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ArtifactInput {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub attempt_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
     pub run_id: String,
