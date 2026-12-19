@@ -130,7 +130,7 @@ async fn restore(target: Endpoint, app: u32, build: u32, key: &str) -> Result<u3
     Ok(build)
 }
 
-fn credential(dir: &Path, file: &str) -> Result<String> {
+fn credential(root: &Path, dir: &Path, file: &str) -> Result<String> {
     let path = dir.join(file);
     let meta = path
         .symlink_metadata()
@@ -154,38 +154,66 @@ fn credential(dir: &Path, file: &str) -> Result<String> {
         "reader.token",
         "ai.token",
     ] {
-        let path = dir.join(reserved);
-        ensure!(
-            !path.try_exists()? || fs::read_to_string(path)?.trim() != value,
-            "refusing to reuse a server token"
-        );
+        for base in [root, dir] {
+            let path = base.join(reserved);
+            ensure!(
+                !path.try_exists()? || fs::read_to_string(path)?.trim() != value,
+                "refusing to reuse a server token"
+            );
+            if root == dir {
+                break;
+            }
+        }
     }
     Ok(value)
+}
+
+pub(super) fn restore_key(root: &Path, dir: &Path) -> Result<String> {
+    let key = credential(root, dir, "steam-web.token").context(
+        "returning to an existing BuildID requires a dedicated Steamworks publisher key",
+    )?;
+    ensure!(
+        key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()),
+        "invalid publisher key"
+    );
+    Ok(key)
+}
+
+pub(super) fn upload_user(root: &Path, dir: &Path) -> Result<String> {
+    credential(root, dir, "steam-user.token")
+}
+
+pub(super) fn executable_available(executable: &Path) -> bool {
+    executable.is_absolute()
+        && fs::metadata(executable).is_ok_and(|metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            metadata.is_file()
+        })
 }
 
 impl Transport {
     pub(super) fn prepare(
         config: &Config,
+        root: &Path,
         dir: &Path,
         stage: &Path,
         restore: Option<u32>,
     ) -> Result<Self> {
         if let Some(build) = restore {
-            let key = credential(dir, "steam-web.token").context(
-                "returning to an existing BuildID requires a dedicated Steamworks publisher key",
-            )?;
-            ensure!(
-                key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()),
-                "invalid publisher key"
-            );
+            let key = restore_key(root, dir)?;
             return Ok(Self::Restore { build, key });
         }
         let executable = &config.steamcmd;
         ensure!(
-            executable.is_absolute() && executable.is_file(),
+            executable_available(executable),
             "SteamCMD must be an absolute path to the dedicated builder"
         );
-        let user = credential(dir, "steam-user.token")?;
+        let user = upload_user(root, dir)?;
         let script = std::path::absolute(stage.join("app.vdf"))?;
         ensure!(
             !script
@@ -255,6 +283,41 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_steam_credentials_are_distinct_from_root_and_profile_tokens() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let profile = root.join("targets").join("store");
+        fs::create_dir_all(&profile)?;
+        let bogus = "0123456789abcdef0123456789abcdef";
+        for dir in [root, profile.as_path()] {
+            for name in ["steam-user.token", "steam-web.token"] {
+                fs::write(dir.join(name), bogus)?;
+            }
+            for base in [root, dir] {
+                for role in [
+                    "admin.token",
+                    "operator.token",
+                    "reader.token",
+                    "publisher.token",
+                    "ai.token",
+                ] {
+                    fs::write(base.join(role), format!(" {bogus}\n"))?;
+                    for err in [
+                        upload_user(root, dir).unwrap_err(),
+                        restore_key(root, dir).unwrap_err(),
+                    ] {
+                        assert!(!format!("{err:#}").contains(bogus));
+                        assert!(format!("{err:#}").contains("refusing to reuse"));
+                    }
+                    fs::write(base.join(role), "distinct_test_role")?;
+                }
+            }
+            assert_eq!(upload_user(root, dir)?, bogus);
+            assert_eq!(restore_key(root, dir)?, bogus);
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn restore_posts_only_the_requested_qa_build_and_requires_confirmation() -> Result<()> {
         use axum::{

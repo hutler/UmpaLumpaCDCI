@@ -19,7 +19,13 @@ node tests/m6.mjs --bin-dir target/release
 ```
 
 Тест M5 проверяет [доставку](deploy.md) в две папки и имитатор SteamCMD,
-включая повтор после сбоя. Он не подключается к Steamworks.
+включая повтор после сбоя. Отдельная установка издателя проверяет 64 папки,
+историю и восстановление связи. Тест не подключается к Steamworks.
+Для проверки отозванной очереди при откате укажите в `SMELTER_PREVIOUS_BIN`
+полный путь к проверенному `smelter.exe` из 1.0.5. Для проверки Channels в двух
+окнах установите `SMELTER_DEPLOY_BROWSER=1`, укажите путь к Chrome в
+`SMELTER_CHROME` и каталог с модулем `playwright-core` в `NODE_PATH`.
+
 Без внешнего ключа последний тест создаёт подписанный временный комплект из
 собранных программ. Чтобы проверить именно распакованный выпуск на Windows,
 используйте PowerShell 7 и не пересобирайте программы
@@ -30,15 +36,15 @@ $env:SMELTER_TEST_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe'
 node tests/m6.mjs --bin-dir C:\SmelterRelease
 ```
 
-Для проверки обновления с 1.0.4 и отката распакуйте оба проверенных
+Для проверки обновления с 1.0.5 и отката распакуйте оба проверенных
 архива одного издателя в отдельные каталоги. В том же сеансе PowerShell
-оставьте ключ и хеш установщика 1.0.5, добавьте путь к пакету 1.0.4 и хеш
+оставьте ключ и хеш установщика 1.0.6, добавьте путь к пакету 1.0.5 и хеш
 его установщика. Запускайте без `SMELTER_TEST_IMAGE`. Тест создаёт
 временные установки сервера, агента и издателя.
 
 ```powershell
 $env:SMELTER_UPGRADE_FROM = 'C:\SmelterPrevious'
-$env:SMELTER_PREVIOUS_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe 1.0.4'
+$env:SMELTER_PREVIOUS_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe 1.0.5'
 try { node tests/m6.mjs --bin-dir C:\SmelterRelease }
 finally { Remove-Item Env:SMELTER_UPGRADE_FROM, Env:SMELTER_PREVIOUS_SETUP_SHA256 }
 ```

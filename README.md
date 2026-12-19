@@ -68,6 +68,6 @@ cargo build --locked --workspace --release
 - **Администратору** — [установка, обновление и откат](docs/install.md), [переход со старых версий](docs/user-guide.md#обновление), [резервные копии и восстановление](docs/operations.md).
 - **Разработчику** — [сборка и тесты](docs/development.md), [приёмка](docs/acceptance.md), [нагрузка](docs/performance.md), [задержки журналов на Windows Server](docs/log-latency.md).
 
-В [Smelter 1.0.5](https://github.com/hutler/UmpaLumpaCDCI/releases/tag/v1.0.5) один проверенный пакет QA можно отправить в Steam и несколько папок без пересборки. В **Channels → QA** выберите цели и подтвердите доставку. Если одна отправка прервётся, после сверки можно повторить только её. [Как подключить цели и перейти с прежнего режима Steam](docs/deploy.md). Протокол 1 и схема SQLite 9 сохранены.
+В Smelter 1.0.6 проверяйте настройки издателя через `deploy check`, а результаты каждого получателя — в **Channels → QA → Deployment history**. После восстановления сервера отправку нужно подтвердить заново. Для неизвестного результата сначала нужна сверка. [Настройка и обновление с 1.0.5](docs/deploy.md). Протокол агента 1 и схема SQLite 9 сохранены.
 
 [MIT](LICENSE) © 2026 hutler.

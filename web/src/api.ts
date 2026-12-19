@@ -83,12 +83,21 @@ export interface Destination {
   fingerprint:string; rollback:boolean;
 }
 export interface TargetState {
+  created_at:number|null; last_seen:number|null; reason:string|null; phase:string|null;
   run_id:string|null; attempt_id:string|null;
   target:Destination; status:string; remote_id:string|null; assignment:string|null; operation:string|null;
 }
 export interface Deployments {
+  delivery_version:number;
   revision:string; assignment:string|null; sha256:string|null; action:string|null; targets:TargetState[];
 }
+export interface DeliveryEvent {
+  seq:number; target:string; assignment:string; operation:string; status:string;
+  actor:string; created_at:number; remote_id:string|null; reason:string|null; phase:string|null;
+  run_id:string; attempt_id:string; sha256:string;
+}
+export interface HistoryFilter {target:string; assignment:string; operation:string}
+export interface HistoryPage {items:DeliveryEvent[];next:number|null}
 export interface ChannelSnapshot {heads:Delivery[]; history:DeliveryPage; green:DeliveryPage}
 export interface Delivery {
   id: string; project: string; channel: Channel; action:'assign'|'rollback'|'clear'|'auto';
@@ -185,9 +194,16 @@ export function client(token: string) {
     },
     deployments: (project:string,signal:AbortSignal) =>
       request<Deployments>('deployments?project='+encodeURIComponent(project),'GET',undefined,signal),
-    approve: (project:string,item:Delivery,revision:string,targets:string[]) =>
+    deploymentHistory: (project:string,filter:HistoryFilter,before:number|undefined,signal:AbortSignal)=>{
+      const query=new URLSearchParams({project,limit:'20'});
+      for(const [key,value] of Object.entries(filter)) if(value.trim()) query.set(key,value.trim());
+      if(before) query.set('before',String(before));
+      return request<HistoryPage>('deployments/history?'+query,'GET',undefined,signal);
+    },
+    approve: (project:string,item:Delivery,revision:string,states:TargetState[],request_id:string) =>
       request('deployments','POST', JSON.stringify({action:'approve',project,assignment:item.id,
-        sha256:item.sha256,revision,targets,confirm:true})),
+        sha256:item.sha256,revision,targets:states.map(s=>s.target.id),request_id,
+        expected:Object.fromEntries(states.map(s=>[s.target.id,s.operation])),confirm:true})),
     queue: (signal?: AbortSignal) => request<Queue>('queue', 'GET', undefined, signal),
     change: (change: Change) => request<Delivery>('channels','POST',JSON.stringify(change)),
     channelFile: async (item: Delivery) => {

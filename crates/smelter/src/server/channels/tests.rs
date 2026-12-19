@@ -3,7 +3,7 @@ use super::*;
 use smelter_protocol::{Capabilities, Job, Plan, Run};
 use std::path::Path;
 
-async fn server(dir: &Path) -> Shared {
+pub(in crate::server) async fn server(dir: &Path) -> Shared {
     std::fs::write(dir.join("game.yml"), "").unwrap();
     std::fs::write(dir.join("other.yml"), "").unwrap();
     std::fs::write(
@@ -112,6 +112,23 @@ async fn publish(app: &Shared, cmd: Change) -> Result<Entry, Error> {
             .await?
             .0,
     )
+}
+
+pub(in crate::server) async fn assign_qa(app: &Shared, bytes: &str) -> String {
+    let source = green(app, bytes).await;
+    let expected = sqlx::query(
+        "SELECT * FROM channel_history WHERE project='tide' AND channel='qa' AND active=1",
+    )
+    .fetch_optional(&app.store.readers)
+    .await
+    .unwrap()
+    .map(Entry::read)
+    .transpose()
+    .unwrap();
+    publish(app, assign(&source, expected.as_ref()))
+        .await
+        .unwrap()
+        .id
 }
 
 async fn clean(app: &Shared) -> Value {
