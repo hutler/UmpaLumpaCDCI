@@ -68,6 +68,6 @@ cargo build --locked --workspace --release
 - **Администратору** — [установка, обновление и откат](docs/install.md), [переход со старых версий](docs/user-guide.md#обновление), [резервные копии и восстановление](docs/operations.md).
 - **Разработчику** — [сборка и тесты](docs/development.md), [приёмка](docs/acceptance.md), [нагрузка](docs/performance.md), [задержки журналов на Windows Server](docs/log-latency.md).
 
-В [Smelter 1.0.3](https://github.com/hutler/UmpaLumpaCDCI/releases/tag/v1.0.3) журнал обновляется независимо от списка запусков. В браузере можно скачать файл конкретной попытки и проверить его SHA-256. Команда [`wait`](docs/automation.md#ожидание-результата-в-ci) возвращает результат сборки для CI. Администратор может [подготовить агента к обслуживанию](docs/operations.md#обслуживание-исполнителя) и проверить сервер командой `doctor`. В MCP история по умолчанию ограничена 50 записями за запрос. Протокол 1 и схема SQLite 9 сохранены.
+В [Smelter 1.0.4](https://github.com/hutler/UmpaLumpaCDCI/releases/tag/v1.0.4) исправлена работа с длинными путями к кэшу Git на Windows. Для временного переноса кэша нужен короткий каталог на том же томе. [Как выбрать каталоги агента](docs/sources.md#пути-на-windows). Протокол 1 и схема SQLite 9 сохранены.
 
 [MIT](LICENSE) © 2026 hutler.

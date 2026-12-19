@@ -69,7 +69,7 @@ function assign(run_id,sha256) {
 
 let depot;
 try {
-  assert.equal(run(bin('smelter'),['--version']),baseline?'smelter 1.0.2':'smelter 1.0.3');
+  assert.equal(run(bin('smelter'),['--version']),baseline?'smelter 1.0.3':'smelter 1.0.4');
   const begin=performance.now();
   const repo=join(dir,'git');
   mkdirSync(repo);
@@ -203,7 +203,7 @@ try {
     await h.stop(worker);
     await h.stop(server);
     installation.switchVersion(candidate);
-    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.3');
+    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.4');
     server=await h.startServer();
     assert.deepEqual(credentials(),roles);
     assert.deepEqual(cli('pipelines'),history);
@@ -233,7 +233,7 @@ try {
   await h.stop(server);
   if(baseline) {
     installation.switchVersion();
-    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.2');
+    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.3');
     server=await h.startServer();
     assert.deepEqual(credentials(),roles);
     assert.deepEqual(cli('details',replay.pipeline_id),replay);
