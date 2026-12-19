@@ -139,6 +139,9 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
+        sqlx::raw_sql(include_str!("deployments.sql"))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE agents SET capabilities=NULL")
             .execute(&mut *tx)
             .await?;

@@ -22,6 +22,9 @@
 *.token
 steam.json
 steam-ledger.json
+steam-ledger.before-deploy.json
+deploy.json
+destinations.json
 *.vdf
 publisher.lock
 *.dpapi

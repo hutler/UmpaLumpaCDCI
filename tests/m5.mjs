@@ -7,6 +7,7 @@ import {request} from 'node:https';
 import {join,resolve} from 'node:path';
 import {setup,until} from './harness.mjs';
 import {cmake} from './fixtures/probe.mjs';
+import {checkMigration,checkTargets} from './deployments.mjs';
 
 const tool=cmake(), windows=process.platform==='win32';
 const source=resolve(import.meta.dirname,'../examples/scene');
@@ -123,6 +124,8 @@ try {
   assert.equal(calls(),1);
   const installed=join(dir,'installed');
   assert.equal(steam('verify',a.id,installed).stage,'verified');
+  const context={h,token,config,save,digest,post,change,steam,calls};
+  server=await checkMigration(context,server,a,'verified');
   writeFileSync(join(installed,'version.txt'),'corrupt');
   assert.throws(()=>steam('verify',a.id,installed),/differs/);
 
@@ -135,9 +138,11 @@ try {
   assert.equal(calls(),2);
   const history=steam('history');
   assert.equal(history.events.at(-1).stage,'pending');
+  server=await checkMigration(context,server,b,'pending');
   assert.doesNotMatch(JSON.stringify(history),/offline_builder|private provider/);
   assert.throws(()=>steam('reconcile',b.id,'--build-id','872','--confirm'),/different content/);
   steam('reconcile',b.id,'--build-id','873','--confirm');
+  server=await checkMigration(context,server,b,'reconciled');
   assert.equal(steam('once','--confirm').build_id,873);
   const back=await post('publisher',change(b.id,{action:'rollback',target_id:a.id}));
   assert.equal(back.sha256,first.sha256);
@@ -155,6 +160,7 @@ try {
     assert.equal(digest(out),row.sha256);
   }
   assert.equal(cli('list').length,2);
+  await checkTargets(context,server,back,second);
   console.log('M5 passed: two real Tide packages, QA history, restart, rollback, offline SteamCMD, verification and reconciliation');
 } finally {
   if(watcher && watcher.exitCode===null && watcher.signalCode===null) watcher.kill();

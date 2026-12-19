@@ -49,9 +49,9 @@ pub(super) enum Operation {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+pub(super) struct Config {
     project: String,
     app_id: u32,
     depot_id: u32,
@@ -62,22 +62,7 @@ struct Config {
     interval_secs: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
-struct Delivery {
-    id: String,
-    project: String,
-    channel: String,
-    run_id: String,
-    attempt_id: String,
-    sha256: String,
-    package: String,
-    size: u64,
-    active: bool,
-    available: bool,
-    action: String,
-    actor: String,
-}
-
+use super::deploy::{Delivery, active};
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
@@ -192,43 +177,24 @@ impl Ledger {
     }
 }
 
-async fn active(api: &Api, c: &Config) -> Result<Option<Delivery>> {
-    let mut list: Vec<Delivery> = response(api.get("channels").query(&[
-        ("project", c.project.as_str()),
-        ("channel", "qa"),
-        ("active", "true"),
-    ]))
-    .await?;
-    ensure!(list.len() <= 1, "ambiguous QA channel");
-    let Some(d) = list.pop() else { return Ok(None) };
-    ensure!(
-        d.active
-            && d.available
-            && d.project == c.project
-            && d.channel == "qa"
-            && matches!(d.actor.as_str(), "publisher" | "admin")
-            && matches!(d.action.as_str(), "assign" | "rollback")
-            && d.sha256.len() == 64
-            && d.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            && d.size > 0,
-        "invalid QA assignment"
-    );
-    Uuid::parse_str(&d.id)?;
-    Uuid::parse_str(&d.run_id)?;
-    Uuid::parse_str(&d.attempt_id)?;
-    Ok(Some(d))
-}
-
 async fn publish(
     api: &Api,
     dir: &Path,
     c: &Config,
     ledger: &mut Ledger,
     preview: bool,
+    approval: Option<&super::deploy::Approval<'_>>,
 ) -> Result<Value> {
-    let Some(d) = active(api, c).await? else {
+    let Some(d) = active(api, &c.project).await? else {
+        ensure!(approval.is_none(), "assignment changed");
         return Ok(json!({"status":"no_assignment"}));
     };
+    if let Some(grant) = approval {
+        ensure!(
+            d.id == grant.id() && Some(&d.sha256) == grant.snapshot.sha256.as_ref(),
+            "assignment changed"
+        );
+    }
     if !preview && let Some(event) = ledger.known(&d.id) {
         ensure!(
             event.delivery.sha256 == d.sha256,
@@ -242,16 +208,13 @@ async fn publish(
         .prefix("staging-")
         .tempdir_in(dir)?;
     let package = stage.path().join("package");
-    let (sha, size) = api.fetch(Uuid::parse_str(&d.id)?, &package).await?;
-    ensure!(
-        sha == d.sha256 && size == d.size,
-        "QA package does not match assignment"
-    );
+    d.fetch(api, &package).await?;
+    let sha = &d.sha256;
     let root = stage.path().join("content");
     content::stage(&package, &root, c.filename.as_deref())?;
     let (files, manifest_sha256) = content::manifest(&root)?;
     let old = ledger.events.iter().rev().find(|e| {
-        e.delivery.sha256 == sha && e.build_id.is_some() && !matches!(e.stage, Stage::Pending)
+        &e.delivery.sha256 == sha && e.build_id.is_some() && !matches!(e.stage, Stage::Pending)
     });
     if let Some(old) = old {
         ensure!(
@@ -276,9 +239,14 @@ async fn publish(
     fs::write(stage.path().join("app.vdf"), script)?;
     let transport = valve::Transport::prepare(c, dir, stage.path(), restore)?;
     ensure!(
-        active(api, c).await?.as_ref() == Some(&d),
+        active(api, &c.project).await?.as_ref() == Some(&d),
         "assignment changed while staging"
     );
+    if let Some(grant) = approval {
+        grant.recheck(api).await?;
+    } else {
+        legacy_allowed(api, dir, &c.project).await?;
+    }
     let mut event = Event {
         timestamp: 0,
         delivery: d,
@@ -322,20 +290,8 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
         .write(true)
         .open(dir.join("publisher.lock"))?;
     lock.try_lock().context("publisher already running")?;
-    let c: Config = serde_json::from_slice(
-        &fs::read(dir.join("steam.json")).context("missing local steam.json")?,
-    )
-    .map_err(|_| anyhow::anyhow!("invalid steam.json"))?;
+    let c = read_config(dir)?;
     let delay = c.interval_secs.unwrap_or(60);
-    ensure!(
-        c.branch == "qa"
-            && c.private_beta
-            && c.app_id > 0
-            && c.depot_id > 0
-            && crate::config::identifier(&c.project)
-            && (10..=86400).contains(&delay),
-        "only a private qa branch and valid app, depot and project are supported"
-    );
     let mut ledger = Ledger::open(dir, &api.base, &c)?;
     match op {
         Operation::History => println!("{}", serde_json::to_string(&ledger)?),
@@ -356,24 +312,10 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
             assignment,
             directory,
         } => {
-            ensure!(
-                ledger.pending().is_none(),
-                "reconcile the pending Steam operation first"
-            );
-            let mut event = ledger
-                .known(&assignment.to_string())
-                .context("unknown Steam assignment")?
-                .clone();
-            let (n, digest) = content::manifest(&directory)?;
-            ensure!(
-                n == event.files && digest == event.manifest_sha256,
-                "installed depot differs from the verified package"
-            );
-            event.stage = Stage::Verified;
-            ledger.record(dir, event.clone())?;
+            let event = verify_install(&mut ledger, dir, &assignment.to_string(), &directory)?;
             println!("{}", serde_json::to_string(&event)?);
         }
-        Operation::Preview => println!("{}", publish(api, dir, &c, &mut ledger, true).await?),
+        Operation::Preview => println!("{}", publish(api, dir, &c, &mut ledger, true, None).await?),
         Operation::Once { confirm } | Operation::Watch { confirm } => {
             ensure!(confirm, "live Steam publishing requires --confirm");
             ensure!(
@@ -381,7 +323,8 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
                 "reconcile the pending Steam operation first"
             );
             loop {
-                println!("{}", publish(api, dir, &c, &mut ledger, false).await?);
+                legacy_allowed(api, dir, &c.project).await?;
+                println!("{}", publish(api, dir, &c, &mut ledger, false, None).await?);
                 if matches!(op, Operation::Once { .. }) {
                     break;
                 }
@@ -390,4 +333,157 @@ pub(super) async fn execute(api: &Api, dir: &Path, op: Operation) -> Result<()> 
         }
     }
     Ok(())
+}
+
+fn read_config(dir: &Path) -> Result<Config> {
+    let c: Config = serde_json::from_slice(
+        &fs::read(dir.join("steam.json")).context("missing local steam.json")?,
+    )
+    .map_err(|_| anyhow::anyhow!("invalid steam.json"))?;
+    let delay = c.interval_secs.unwrap_or(60);
+    ensure!(
+        c.branch == "qa"
+            && c.private_beta
+            && c.app_id > 0
+            && c.depot_id > 0
+            && crate::config::identifier(&c.project)
+            && (10..=86400).contains(&delay),
+        "only a private qa branch and valid app, depot and project are supported"
+    );
+    Ok(c)
+}
+fn verify_install(ledger: &mut Ledger, dir: &Path, id: &str, directory: &Path) -> Result<Event> {
+    ensure!(
+        ledger.pending().is_none(),
+        "reconcile the pending Steam operation first"
+    );
+    let mut event = ledger
+        .known(id)
+        .context("unknown Steam assignment")?
+        .clone();
+    let (n, digest) = content::manifest(directory)?;
+    ensure!(
+        n == event.files && digest == event.manifest_sha256,
+        "installed depot differs from the verified package"
+    );
+    event.stage = Stage::Verified;
+    ledger.record(dir, event.clone())?;
+    Ok(event)
+}
+
+async fn legacy_allowed(api: &Api, dir: &Path, project: &str) -> Result<()> {
+    ensure!(
+        !dir.join("deploy.json").try_exists()?,
+        "multi-target configuration present; use deploy once or watch"
+    );
+    let r = api
+        .get("deployments")
+        .query(&[("project", project)])
+        .send()
+        .await?;
+    if r.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    } // pre-extension server
+    let snapshot: crate::deployment::Snapshot = r.error_for_status()?.json().await?;
+    ensure!(
+        snapshot.targets.is_empty(),
+        "project requires explicit target approval"
+    );
+    Ok(())
+}
+
+pub(super) fn profile(dir: &Path, project: &str) -> Result<(Config, String)> {
+    let config = read_config(dir)?;
+    ensure!(config.project == project, "Steam project mismatch");
+    let label = format!("App {} / Depot {} / qa", config.app_id, config.depot_id);
+    Ok((config, label))
+}
+
+pub(super) struct Adapter {
+    pub dir: PathBuf,
+    pub config: Config,
+}
+impl Adapter {
+    fn open(&self, api: &Api) -> Result<Ledger> {
+        let ledger = Ledger::open(&self.dir, &api.base, &self.config)?;
+        let file = self.dir.join("steam-ledger.json");
+        let backup = self.dir.join("steam-ledger.before-deploy.json");
+        if file.is_file() && !backup.try_exists()? {
+            let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+            temp.write_all(&fs::read(file)?)?;
+            temp.as_file().sync_all()?;
+            temp.persist_noclobber(backup)?;
+        }
+        Ok(ledger)
+    }
+    pub async fn run(
+        &self,
+        api: &Api,
+        grant: &super::deploy::Approval<'_>,
+        preview: bool,
+    ) -> Result<Value> {
+        let mut ledger = self.open(api)?;
+        ensure!(
+            ledger.pending().is_none(),
+            "reconcile pending Steam operation first"
+        );
+        let output = publish(
+            api,
+            &self.dir,
+            &self.config,
+            &mut ledger,
+            preview,
+            Some(grant),
+        )
+        .await?;
+        if preview {
+            return Ok(
+                json!({"files":output["files"],"restore_build_id":output["restore_build_id"]}),
+            );
+        }
+        outcome(&ledger, grant.id())
+    }
+    pub fn reconcile(
+        &self,
+        api: &Api,
+        id: &str,
+        remote: Option<&str>,
+        absent: bool,
+    ) -> Result<Value> {
+        let mut ledger = self.open(api)?;
+        if let Some(remote) = remote {
+            ensure!(
+                crate::deployment::Provider::Steam.accepts("reconciled", remote, id),
+                "expected a positive numeric BuildID"
+            );
+        }
+        if let Some(pending) = ledger.pending() {
+            ensure!(
+                pending.delivery.id == id,
+                "resolve the previous Steam assignment first"
+            );
+            ledger.reconcile(
+                &self.dir,
+                Uuid::parse_str(id)?,
+                remote.map(str::parse).transpose()?,
+                absent,
+            )?;
+        }
+        if absent {
+            ensure!(ledger.known(id).is_none(), "assignment already published");
+            return Ok(json!({"status":"failed"}));
+        }
+        let status = outcome(&ledger, id)?;
+        ensure!(status["remote_id"].as_str() == remote, "remote ID mismatch");
+        Ok(status)
+    }
+    pub fn verify(&self, api: &Api, id: &str, directory: &Path) -> Result<Value> {
+        let mut ledger = self.open(api)?;
+        verify_install(&mut ledger, &self.dir, id, directory)?;
+        outcome(&ledger, id)
+    }
+}
+fn outcome(ledger: &Ledger, id: &str) -> Result<Value> {
+    let e = ledger.known(id).context("no recorded Steam upload")?;
+    Ok(json!({"status":e.stage,"remote_id":e.build_id.context("missing BuildID")?.to_string()}))
 }

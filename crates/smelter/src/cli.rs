@@ -1,3 +1,4 @@
+mod deploy;
 mod history;
 mod mcp;
 mod steam;
@@ -110,6 +111,11 @@ enum Action {
     Steam {
         #[command(subcommand)]
         operation: steam::Operation,
+    },
+    /// Explicit multi-target QA delivery on a dedicated publisher.
+    Deploy {
+        #[command(subcommand)]
+        operation: deploy::Operation,
     },
     /// Show active delivery channels and assignment history.
     Channels {
@@ -387,9 +393,29 @@ async fn execute_command(args: Cli) -> Result<()> {
         }
         _ => {}
     }
+    if matches!(
+        args.action,
+        Action::Deploy {
+            operation: deploy::Operation::Export
+        }
+    ) {
+        return deploy::export(&args.data_dir);
+    }
     let role = args.client_role()?;
     let api = Api::new(&args.data_dir, args.server, role)?;
     let run: Run = match args.action {
+        Action::Deploy { operation } => {
+            if !matches!(
+                operation,
+                deploy::Operation::Status { .. } | deploy::Operation::History { .. }
+            ) {
+                ensure!(
+                    matches!(args.role, Some(Role::Publisher | Role::Admin)),
+                    "specify --role publisher or admin"
+                );
+            }
+            return deploy::execute(&api, &args.data_dir, operation).await;
+        }
         Action::Steam { operation } => {
             ensure!(
                 matches!(args.role, Some(Role::Publisher | Role::Admin)),

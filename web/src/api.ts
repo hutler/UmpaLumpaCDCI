@@ -78,6 +78,17 @@ export const channels = {
 } as const;
 export type Channel = keyof typeof channels;
 export interface DeliveryPage {items:Delivery[]; next:string|null}
+export interface Destination {
+  id:string; label:string; project:string; provider:string; destination:string;
+  fingerprint:string; rollback:boolean;
+}
+export interface TargetState {
+  run_id:string|null; attempt_id:string|null;
+  target:Destination; status:string; remote_id:string|null; assignment:string|null; operation:string|null;
+}
+export interface Deployments {
+  revision:string; assignment:string|null; sha256:string|null; action:string|null; targets:TargetState[];
+}
 export interface ChannelSnapshot {heads:Delivery[]; history:DeliveryPage; green:DeliveryPage}
 export interface Delivery {
   id: string; project: string; channel: Channel; action:'assign'|'rollback'|'clear'|'auto';
@@ -172,6 +183,11 @@ export function client(token: string) {
       if (greenBefore) query.set('green_before',greenBefore);
       return request<ChannelSnapshot>('channels?'+query,'GET',undefined,signal);
     },
+    deployments: (project:string,signal:AbortSignal) =>
+      request<Deployments>('deployments?project='+encodeURIComponent(project),'GET',undefined,signal),
+    approve: (project:string,item:Delivery,revision:string,targets:string[]) =>
+      request('deployments','POST', JSON.stringify({action:'approve',project,assignment:item.id,
+        sha256:item.sha256,revision,targets,confirm:true})),
     queue: (signal?: AbortSignal) => request<Queue>('queue', 'GET', undefined, signal),
     change: (change: Change) => request<Delivery>('channels','POST',JSON.stringify(change)),
     channelFile: async (item: Delivery) => {

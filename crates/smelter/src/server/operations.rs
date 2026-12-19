@@ -375,7 +375,14 @@ pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Va
     );
     validate(tmp.path(), &files).await?;
     let mut disabled = vec![];
-    for name in ["events.json", "publishers.json", "ai.json", "steam.json"] {
+    for name in [
+        "events.json",
+        "publishers.json",
+        "ai.json",
+        "steam.json",
+        "destinations.json",
+        "deploy.json",
+    ] {
         let path = tmp.path().join(name);
         if path.try_exists()? {
             let target = tmp.path().join(format!("{name}.disabled"));
