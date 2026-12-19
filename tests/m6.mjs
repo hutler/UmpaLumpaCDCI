@@ -15,12 +15,12 @@ import {setupLode} from './lode.mjs';
 const tool=cmake(), image=process.env.SMELTER_TEST_IMAGE;
 const source=resolve(process.env.SMELTER_SCENE || join(import.meta.dirname,'../examples/scene'));
 const exe=process.platform==='win32'?'scene.exe':'scene';
-// Optionally exercise a real 1.0.1 -> candidate -> rollback on disposable keys.
+// Exercise the previous release, upgrade and rollback in disposable installations.
 const baseline=process.env.SMELTER_UPGRADE_FROM;
 let candidate,installation;
 const h=await setup(options=>{
   candidate=options.dirBin;
-  installation=installed({...options,dirBin:baseline ? resolve(baseline) : candidate});
+  installation=installed({...options,dirBin:baseline ? resolve(baseline) : candidate,upgrade:Boolean(baseline)});
   return installation;
 });
 const {dir,bin,serverDir,serverUrl,cli}=h;
@@ -69,7 +69,7 @@ function assign(run_id,sha256) {
 
 let depot;
 try {
-  assert.equal(run(bin('smelter'),['--version']),baseline?'smelter 1.0.1':'smelter 1.0.2');
+  assert.equal(run(bin('smelter'),['--version']),baseline?'smelter 1.0.2':'smelter 1.0.3');
   const begin=performance.now();
   const repo=join(dir,'git');
   mkdirSync(repo);
@@ -203,7 +203,7 @@ try {
     await h.stop(worker);
     await h.stop(server);
     installation.switchVersion(candidate);
-    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.2');
+    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.3');
     server=await h.startServer();
     assert.deepEqual(credentials(),roles);
     assert.deepEqual(cli('pipelines'),history);
@@ -233,7 +233,7 @@ try {
   await h.stop(server);
   if(baseline) {
     installation.switchVersion();
-    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.1');
+    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.2');
     server=await h.startServer();
     assert.deepEqual(credentials(),roles);
     assert.deepEqual(cli('details',replay.pipeline_id),replay);

@@ -4,7 +4,8 @@
 
 Для [установки](install.md) из выпуска используйте ключ и SHA-256 установщика
 из проверенного источника. Для автоматической приёмки нужны исходники той же
-версии, Node.js 24+, Git, CMake, компилятор C++17, `lode` и `loded` 0.5.3.
+версии, Node.js 24+, Git, CMake, компилятор C++17, `lode` и `loded`
+(на Windows проверены с 0.5.4, на Linux с 0.5.3).
 Вместо размещения `loded` в PATH можно задать его полный путь в `LODED`.
 Тест поднимает временный депо и свои экземпляры сервера и исполнителей.
 Не используйте боевые учётные данные. После [сборки](../README.md#сборка)
@@ -24,6 +25,19 @@ node tests/m6.mjs --bin-dir target/release
 $env:SMELTER_TEST_PUBLIC_KEY = Read-Host 'Ed25519'
 $env:SMELTER_TEST_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe'
 node tests/m6.mjs --bin-dir C:\SmelterRelease
+```
+
+Для проверки обновления с 1.0.2 и отката распакуйте оба проверенных
+архива одного издателя в отдельные каталоги. В том же сеансе PowerShell
+оставьте ключ и хеш установщика 1.0.3, добавьте путь к пакету 1.0.2 и хеш
+его установщика. Запускайте без `SMELTER_TEST_IMAGE`. Тест создаёт
+временные установки сервера, агента и издателя.
+
+```powershell
+$env:SMELTER_UPGRADE_FROM = 'C:\SmelterPrevious'
+$env:SMELTER_PREVIOUS_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe 1.0.2'
+try { node tests/m6.mjs --bin-dir C:\SmelterRelease }
+finally { Remove-Item Env:SMELTER_UPGRADE_FROM, Env:SMELTER_PREVIOUS_SETUP_SHA256 }
 ```
 
 Для изолированной проверки перед интеграцией нужен Linux с Docker.
