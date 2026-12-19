@@ -55,18 +55,21 @@ jobs:
         shell: pwsh
         run: |
           if ($IsWindows) {
-            $base = 'lode-0.5.3-x86_64-pc-windows-msvc'
+            # The long workspace regression needs the Windows checkout fix in 0.5.4.
+            $version = '0.5.4'
+            $base = "lode-$version-x86_64-pc-windows-msvc"
             $file = "$base.zip"
-            $hash = '133986e3cc08bad71924afb0a9a294344d8e0daaa935e141e2b0ff1f448db75f'
+            $hash = '8b281c24cdfb442818572a5b3ce84c5e3a39cb5497ca5dbc81c3700ec038242d'
             $suffix = '.exe'
           } else {
-            $base = 'lode-0.5.3-x86_64-unknown-linux-musl'
+            $version = '0.5.3'
+            $base = "lode-$version-x86_64-unknown-linux-musl"
             $file = "$base.tar.gz"
             $hash = '5155e8aeb537b736be58348424ee87c5fc06336c41158fa7f8a656145448eb54'
             $suffix = ''
           }
           $archive = Join-Path $env:RUNNER_TEMP $file
-          Invoke-WebRequest "https://github.com/hutler/Lode/releases/download/lode-v0.5.3/$file" -OutFile $archive -MaximumRetryCount 3
+          Invoke-WebRequest "https://github.com/hutler/Lode/releases/download/lode-v$version/$file" -OutFile $archive -MaximumRetryCount 3
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Lode checksum mismatch' }
           tar -xf $archive -C $env:RUNNER_TEMP "$base/lode$suffix" "$base/loded$suffix"
           if ($LASTEXITCODE) { throw 'Lode extraction failed' }

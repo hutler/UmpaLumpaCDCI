@@ -31,8 +31,15 @@ try {
   assert.deepEqual(meta.locks, []);
   assert.equal(meta.changelists[0].name, 'default');
 
+  // Keep the worker's own cwd short enough to start on Windows, but push both
+  // Lode caches past MAX_PATH once Smelter appends the 64-character source key.
+  let agentDir = h.agentDir;
+  if (process.platform === 'win32') {
+    while (agentDir.length < 190) agentDir = join(agentDir, 'длинный путь');
+  }
+
   function run(name, spec, isolated = true, failure) {
-    const cwd = join(h.agentDir, 'work', name);
+    const cwd = join(agentDir, 'work', name);
     mkdirSync(cwd, { recursive: true });
     const result = spawnSync(h.bin('smelter-agent'), ['__smelter-sync'], {
       cwd, input: JSON.stringify([[spec], isolated]), encoding: 'utf8', windowsHide: true, timeout: 30000,
@@ -49,7 +56,7 @@ try {
   assert.equal(readFileSync(join(cwd, 'assets', 'marker.txt'), 'utf8'), 'changed');
   assert(!readdirSync(join(cwd, 'assets')).includes('remove'));
   assert.deepEqual(readdirSync(cwd), ['assets']);
-  assert.deepEqual(readdirSync(h.agentDir), ['work']);
+  assert.deepEqual(readdirSync(agentDir), ['work']);
   run('partial', { ...source, include: ['*.txt'] }, true, /partially/);
   run('stream', { ...source, stream: 'release' }, true, /stream type/);
   run('base', { ...source, revision: String(rev - 1) }, true, /base revision/);
@@ -61,6 +68,15 @@ try {
   for (const id of ['one', 'two']) {
     const cwd = run(id, view, false);
     assert.deepEqual(readdirSync(join(cwd, 'assets')), ['marker.txt']);
+  }
+  if (process.platform === 'win32') {
+    const trusted = join(agentDir, 'cache', 'trusted');
+    const caches = readdirSync(trusted, { withFileTypes: true }).filter(entry => entry.isDirectory());
+    assert.equal(caches.length, 1);
+    const workspace = join(trusted, caches[0].name);
+    assert.ok(workspace.length >= 260);
+    const inspected = h.cli('lode-inspect', '--workspace', workspace, '--url', url);
+    assert.deepEqual(inspected.view.include, ['*.txt']);
   }
   console.log('Verified Lode inspection, reader-only checkout, stream, view, shelf version and base.');
 } finally {
