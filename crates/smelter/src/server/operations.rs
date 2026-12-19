@@ -242,9 +242,49 @@ async fn database(data: &Path) -> Result<SqliteConnection> {
     Ok(db)
 }
 
+// Plan moves against the staged filesystem, including directories and the
+// host's case rules. A 1.1.0 backup can contain both a reinstalled registry
+// and its disabled predecessor. Never replace a previous generation.
+fn quarantine_plan(data: &Path) -> Result<Vec<(&'static str, String)>> {
+    let mut moves = Vec::new();
+    for name in [
+        "extensions.json",
+        "events.json",
+        "publishers.json",
+        "ai.json",
+        "steam.json",
+        "destinations.json",
+        "deploy.json",
+    ] {
+        let path = data.join(name);
+        if !path.try_exists()? {
+            continue;
+        }
+        ensure!(
+            regular(&path)?.is_file(),
+            "expected configuration file: {name}"
+        );
+        let mut target = format!("{name}.disabled");
+        let mut suffix = 0u64;
+        while data.join(&target).try_exists()? {
+            suffix += 1;
+            target = format!("{name}.disabled.{suffix}");
+        }
+        moves.push((name, target));
+    }
+    Ok(moves)
+}
+
 async fn validate(data: &Path, files: &Inventory) -> Result<()> {
     for name in ["admin.token", "key.pem", "cert.pem", "smelter.db"] {
         ensure!(files.contains_key(name), "incomplete server data: {name}");
+    }
+    for name in ROLE_TOKENS {
+        let path = data.join(name);
+        ensure!(
+            !path.try_exists()? || regular(&path)?.is_file(),
+            "expected token file: {name}"
+        );
     }
     let mut db = database(data).await?;
     let logs: Vec<String> =
@@ -301,6 +341,7 @@ pub(crate) async fn backup(data: &Path, out: &Path, limit: Option<u64>) -> Resul
         .sync_all()?;
     let files = walk(&copy, None, budget, false)?;
     validate(&copy, &files).await?;
+    quarantine_plan(&copy).context("backup: check configuration layout")?;
     let body = manifest(&files)?;
     let sha256 = hex::encode(Sha256::digest(&body));
     let bytes = files.values().map(|f| f.size).sum::<u64>();
@@ -435,31 +476,14 @@ pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Va
     validate(tmp.path(), &files)
         .await
         .context("restore: validate database and inventory")?;
-    let mut disabled = vec![];
-    for name in [
-        "extensions.json",
-        "events.json",
-        "publishers.json",
-        "ai.json",
-        "steam.json",
-        "destinations.json",
-        "deploy.json",
-    ] {
-        let path = tmp.path().join(name);
-        if path
-            .try_exists()
-            .context("restore: inspect configuration")?
-        {
-            let target = tmp.path().join(format!("{name}.disabled"));
-            ensure!(
-                !target
-                    .try_exists()
-                    .context("restore: inspect disabled configuration")?,
-                "restore: disabled configuration already exists for {name}"
-            );
-            fs::rename(path, target).context("restore: disable external configuration")?;
-            disabled.push(name);
-        }
+    let moves = quarantine_plan(tmp.path()).context("restore: inspect configuration")?;
+    let mut disabled = Vec::new();
+    let mut disabled_files = BTreeMap::new();
+    for (name, target) in moves {
+        fs::rename(tmp.path().join(name), tmp.path().join(&target))
+            .context("restore: disable external configuration")?;
+        disabled.push(name);
+        disabled_files.insert(name, target);
     }
     let mut report = revoke(tmp.path(), true)
         .await
@@ -477,6 +501,7 @@ pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Va
     revoked.context("restore: revoke pending deployments")?;
     closed.context("restore: close migrated database")?;
     report["disabled"] = json!(disabled);
+    report["disabled_files"] = json!(disabled_files);
     activate(tmp, data).context("restore: activate staged directory")?;
     Ok(report)
 }

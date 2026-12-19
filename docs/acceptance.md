@@ -1,4 +1,4 @@
-# Приёмка Smelter 1.0
+# Приёмка Smelter 1.1.1
 
 ## Воспроизведение
 
@@ -36,18 +36,33 @@ $env:SMELTER_TEST_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe'
 node tests/m6.mjs --bin-dir C:\SmelterRelease
 ```
 
-Для проверки обновления с 1.0.6 и отката распакуйте оба проверенных
+Для проверки обновления с 1.1.0 и отката распакуйте оба проверенных
 архива одного издателя в отдельные каталоги. В том же сеансе PowerShell
-оставьте ключ и хеш установщика 1.1.0, добавьте путь к пакету 1.0.6 и хеш
+оставьте ключ и хеш установщика 1.1.1, добавьте путь к пакету 1.1.0 и хеш
 его установщика. Запускайте без `SMELTER_TEST_IMAGE`. Тест создаёт
 временные установки сервера, агента и издателя.
 
 ```powershell
 $env:SMELTER_UPGRADE_FROM = 'C:\SmelterPrevious'
-$env:SMELTER_PREVIOUS_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe 1.0.6'
+$env:SMELTER_PREVIOUS_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe 1.1.0'
 try { node tests/m6.mjs --bin-dir C:\SmelterRelease }
 finally { Remove-Item Env:SMELTER_UPGRADE_FROM, Env:SMELTER_PREVIOUS_SETUP_SHA256 }
 ```
+
+В CI проверяется SHA-256 архива 1.1.0 для каждой ОС. Временный ключ подписывает
+тестовые копии программ обеих версий. Проверка охватывает обновление и возврат
+трёх ролей с сохранением QA, истории и токенов. Перед изменением реестра узла
+сохраните его [копию для возврата к 1.1.0](extensions/README.md#переход-с-110).
+
+Для проверки старых записей задайте в `SMELTER_UPGRADE_FROM` путь к распакованной
+1.1.0 и запустите `node tests/extension-history.mjs`. Для проверки повторного
+восстановления передайте путь к программе `smelter` из того же архива в
+`SMELTER_BACKUP_110` и выполните `node tests/operations.mjs`. Оба сценария
+работают на временных данных. Для проверки экрана Runs в Chrome задайте
+`SMELTER_CHROME`, `NODE_PATH` с модулем `playwright-core` и
+`SMELTER_RUNS_BROWSER=1`, затем запустите `node tests/m7-pipeline.mjs`.
+Проверяются ширины 390 и 1440 пикселей, очередь, чтение сохранённого плана,
+обычная команда и отключение модуля перед повторным запуском.
 
 Для изолированной проверки перед интеграцией нужен Linux с Docker.
 Закрепите локальный образ по идентификатору, как в

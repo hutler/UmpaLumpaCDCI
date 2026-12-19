@@ -17,6 +17,7 @@ const source=resolve(process.env.SMELTER_SCENE || join(import.meta.dirname,'../e
 const exe=process.platform==='win32'?'scene.exe':'scene';
 // Exercise the previous release, upgrade and rollback in disposable installations.
 const baseline=process.env.SMELTER_UPGRADE_FROM;
+const previousVersion='smelter 1.1.0', targetVersion='smelter 1.1.1';
 let candidate,installation;
 const h=await setup(options=>{
   candidate=options.dirBin;
@@ -69,7 +70,8 @@ function assign(run_id,sha256) {
 
 let depot;
 try {
-  assert.equal(run(bin('smelter'),['--version']),baseline?'smelter 1.0.6':'smelter 1.1.0');
+  assert.equal(run(bin('smelter'),['--version']),baseline?previousVersion:targetVersion);
+  if(baseline) result.upgradePair=[previousVersion,targetVersion];
   const begin=performance.now();
   const repo=join(dir,'git');
   mkdirSync(repo);
@@ -203,9 +205,17 @@ try {
     await h.stop(worker);
     await h.stop(server);
     installation.switchVersion(candidate);
-    assert.equal(run(bin('smelter'),['--version']),'smelter 1.1.0');
+    assert.equal(run(bin('smelter'),['--version']),targetVersion);
     server=await h.startServer();
     assert.deepEqual(credentials(),roles);
+    // The new server strips scheduler-only fields from old attempts on read.
+    for (const {runs} of history) for (const {capabilities:c} of runs) {
+      if (c) {
+        c.cache=[];
+        delete c.extension_wire;
+        delete c.extensions;
+      }
+    }
     assert.deepEqual(cli('pipelines'),history);
     assert.deepEqual(JSON.parse(run(old,['--data-dir',serverDir,'--server',serverUrl,'--json','pipelines'])),history);
     assert.deepEqual(cli('channels','tide'),channels);
@@ -233,7 +243,7 @@ try {
   await h.stop(server);
   if(baseline) {
     installation.switchVersion();
-    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.6');
+    assert.equal(run(bin('smelter'),['--version']),previousVersion);
     server=await h.startServer();
     assert.deepEqual(credentials(),roles);
     assert.deepEqual(cli('details',replay.pipeline_id),replay);

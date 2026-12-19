@@ -1,6 +1,7 @@
 // Real HTTPS, an interrupted local "publish", and restoration into a new directory.
 // No external publication, privileged mounts or host disk exhaustion required.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
@@ -165,13 +166,60 @@ try {
   assert.equal(rotation.roles,4);
   assert.equal(rotation.agents,1);
   assert.equal(rotation.enrollments,1);
-  await h.startServer();
+  server = await h.startServer();
   await revoked(after,agent,ticket);
   assert.deepEqual(cli('channels','tide'),channels);
   assert.deepEqual(cli('logs',id),logs);
   assert.equal(cli('status',blocked).status,'lost');
   assert.equal(cli('status',active).status,'lost');
   assert.ok(!existsSync(marker));
+
+  // Repeat installation and restoration on the same history. Preserve each
+  // disabled file, including the two left by the original restore.
+  const keys = ['extensions.json','events.json','publishers.json','ai.json',
+    'steam.json','destinations.json','deploy.json'];
+  const previousFiles = new Map(restored.disabled.map(name =>
+    [name+'.disabled', digest(join(serverDir,name+'.disabled'))]));
+  const legacy = process.env.SMELTER_BACKUP_110;
+  if (legacy) assert.equal(execFileSync(legacy,['--version'],{encoding:'utf8'}).trim(),'smelter 1.1.0');
+  for (let cycle=0;cycle<3;cycle++) {
+    const queued = cli('run','--',process.execPath,'-v').run_id;
+    await h.stop(server);
+    const pkg = JSON.parse(execFileSync(process.execPath,['sdk/package.mjs','report','example.report',
+      '1.0.'+cycle,'sdk/examples/report.js',join(dir,'pkg-'+cycle)]));
+    const snapshotCli = legacy && cycle===1
+      ? (...args)=>JSON.parse(execFileSync(legacy,['--data-dir',serverDir,'--json',...args]))
+      : cli;
+    snapshotCli('extension','install','--manifest',pkg.manifest,'--module',pkg.module,'--sha256',pkg.sha256,'--confirm');
+    for (const name of keys.slice(1)) save(name,{cycle});
+    const backup = join(dir,'backup-'+cycle);
+    const copy = snapshotCli('backup','--out',backup);
+    assert.equal(copy.sha256,digest(join(backup,'manifest.json')));
+    const old = join(dir,'before-'+cycle);
+    renameSync(serverDir,old);
+    const restoreArgs = ['restore','--from',backup,'--sha256',copy.sha256];
+    const result = cli(...restoreArgs);
+    assert.equal(result.stopped,1);
+    assert.deepEqual(result.disabled,keys);
+    assert.throws(()=>cli(...restoreArgs),/must be new/);
+    for (const name of keys) {
+      const n = cycle + Number(restored.disabled.includes(name));
+      const disabled = name+'.disabled'+(n?'.'+n:'');
+      assert.equal(result.disabled_files[name],disabled);
+      assert.ok(!existsSync(join(serverDir,name)));
+      previousFiles.set(disabled,digest(join(old,name)));
+    }
+    for (const [file,sha] of previousFiles) assert.equal(digest(join(serverDir,file)),sha);
+    server = await h.startServer();
+    assert.equal(cli('status',queued).status,'cancelled');
+    assert.equal(cli('status',active).status,'lost');
+    assert.deepEqual(cli('channels','tide'),channels);
+  }
+  await h.stop(server);
+  mkdirSync(join(serverDir,'extensions.json'));
+  const invalid = join(dir,'invalid-layout');
+  assert.throws(()=>cli('backup','--out',invalid),/expected configuration file/);
+  assert.ok(!existsSync(invalid));
   console.log('Offline recovery verified: WAL, log write failure, size budget, tamper detection, QA SHA-256, token revocation and no retry');
 } finally {
   await h.cleanup();

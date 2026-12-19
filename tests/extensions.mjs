@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setup } from './harness.mjs'
+import { wrongRevision, forgedReceipts, textLimit, textOver, frameOver } from './sdk-vectors.mjs'
 
 const h = await setup()
 const { serverDir, dir, bin } = h
@@ -40,7 +41,43 @@ function frames(bytes) {
   }
   return out
 }
+function checkStandaloneSdk() {
+  // Extract the author kit and already installed dependencies outside the checkout.
+  const out = join(dir, 'unpacked')
+  mkdirSync(out)
+  const archive = join(dir, 'sdk.tar')
+  execFileSync('tar', ['-cf', archive, 'sdk', 'docs/extensions/v1'])
+  execFileSync('tar', ['-xf', archive, '-C', out])
+  const options = { cwd: out, encoding: 'utf8', windowsHide: true, timeout: 15000 }
+  execFileSync(process.execPath, ['sdk/check.mjs'], options)
+  const vectors = [
+    ['source', wrongRevision, /resolve revision or tree_sha256 mismatch/],
+    ...forgedReceipts.map(code => ['delivery', code, /publish remote_id must match operation/]),
+    ['delivery', 'extension.publish = i => ({remote_id:"00000000-0000-4000-8000-000000000004",sha256:i.artifact.sha256})',
+      /publish remote_id must match operation/],
+    ['delivery', 'extension.verify = (_,r) => ({...r,verified:false})', /verify receipt mismatch/],
+    ['delivery', 'extension.reconcile = () => ({state:"absent"})', /reconcile receipt mismatch/],
+    ['delivery', 'extension.reconcile = (i,r) => r.remote_id ? ({...r,state:"accepted"}) : ({state:"unknown"})',
+      /reconcile must confirm absence/],
+    ['step', textLimit],
+    ['step', textOver, /step output exceeds 16384 UTF-8 bytes/],
+    ['step', frameOver, /result exceeds the 65536-byte frame limit/],
+    ['step', textLimit.replace('result:', 'custom_output:')],
+  ]
+  for (const [index, [kind, code, error]] of vectors.entries()) {
+    const example = readFileSync(join(out, 'sdk/examples/' + kind + '.js'), 'utf8')
+    writeFileSync(join(out, 'case.js'), kind === 'step' ? code : example + '\n' + code)
+    const dest = 'case-' + index
+    execFileSync(process.execPath, ['sdk/package.mjs', kind, 'case.' + kind, '1.0.0', 'case.js', dest], options)
+    const result = spawnSync(process.execPath, ['sdk/check.mjs', dest], options)
+    assert.ifError(result.error)
+    assert.equal(result.status, error ? 1 : 0, result.stderr)
+    if (error) assert.match(result.stderr, error)
+    else assert.match(result.stdout, /wire 1 OK/)
+  }
+}
 try {
+  checkStandaloneSdk()
   assert.deepEqual(cli(true, 'list'), [])
   const js = join(dir, 'probe.js')
   const original = readFileSync('sdk/examples/step.js', 'utf8')
@@ -68,13 +105,48 @@ try {
   cli(false, 'install', ...args(p), '--confirm')
   cli(false, 'update', ...args(p), '--confirm')
   const v2 = pack('1.1.0', 'sdk/examples/step.js')
-  cli(true, 'update', ...args(v2), '--confirm')
+  const second = cli(true, 'update', ...args(v2), '--confirm').identity
   assert.deepEqual(cli(true, 'list')[0].previous, [a.identity])
+  const v3 = pack('1.2.0', 'sdk/examples/step.js')
+  const third = cli(true, 'update', ...args(v3), '--confirm').identity
+  assert.deepEqual(cli(true, 'rollback', id, '--confirm').identity, second)
+  cli(true, 'disable', id, '--confirm')
   cli(true, 'disable', id, '--confirm')
   cli(false, 'check', id)
   assert.equal(cli(true, 'rollback', id, '--confirm').enabled, false)
-  assert.deepEqual(cli(true, 'enable', id, '--confirm').identity, a.identity)
   const path = join(serverDir,'extensions.json')
+  const floor = () => {
+    const snapshot = readFileSync(path)
+    assert.match(cli(false, 'rollback', id, '--confirm'), /no previous extension version/)
+    assert.deepEqual(readFileSync(path), snapshot)
+  }
+  floor()
+  assert.deepEqual(cli(true, 'list')[0].archived, [third, second])
+  const next = pack('1.3.0', 'sdk/examples/step.js')
+  assert.equal(cli(true, 'update', ...args(next), '--confirm').enabled, false)
+  assert.deepEqual(cli(true, 'rollback', id, '--confirm').identity, a.identity)
+  floor()
+  // 1.1.0 mixed withdrawn and earlier versions in one array. Never infer their order.
+  const old = JSON.parse(readFileSync(path))
+  delete old[id].rollback
+  writeFileSync(path, JSON.stringify(old))
+  floor()
+  const before = readFileSync(path)
+  cli(false, 'update', ...args({...v2, module:p.module, sha256:p.sha256}), '--confirm')
+  const altered = JSON.parse(readFileSync(v2.manifest))
+  altered.identity.sha256 = p.sha256
+  const other = join(dir,'altered.json')
+  writeFileSync(other, JSON.stringify(altered))
+  assert.match(cli(false, 'update', ...args({...p, manifest:other}), '--confirm'), /archived extension package mismatch/)
+  assert.deepEqual(readFileSync(path), before)
+  const restored = cli(true, 'update', ...args(v2), '--confirm')
+  assert.equal(restored.enabled, false)
+  assert.deepEqual(restored.identity, second)
+  assert.deepEqual(restored.previous, [a.identity])
+  cli(true, 'enable', id, '--confirm')
+  assert.deepEqual(cli(true, 'enable', id, '--confirm').identity, second)
+  assert.deepEqual(cli(true, 'rollback', id, '--confirm').identity, a.identity)
+  floor()
   const bytes = readFileSync(path)
   const tampered = JSON.parse(bytes)
   tampered[id].current.module += ' '

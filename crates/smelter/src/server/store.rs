@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
-use smelter_protocol::{Registered, Run, Token};
+use smelter_protocol::{Capabilities, Registered, Run, Token};
 mod pipelines;
 use sqlx::{
     Row, SqlitePool,
@@ -41,6 +41,22 @@ pub(super) fn digest(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
+// The full Hello belongs only to the scheduler. The immutable pipeline plan
+// already identifies the modules used by a job. Apply on read too for 1.1.0.
+fn history_environment(c: &Capabilities) -> Capabilities {
+    Capabilities {
+        os: c.os.clone(),
+        labels: c.labels.clone(),
+        tools: c.tools.clone(),
+        memory_mb: c.memory_mb,
+        disk_mb: c.disk_mb,
+        gpu: c.gpu,
+        m2: c.m2,
+        isolation: c.isolation,
+        ..Default::default()
+    }
+}
+
 fn run(row: SqliteRow) -> Result<Run> {
     Ok(Run {
         pipeline_id: row.try_get("pipeline_id")?,
@@ -49,7 +65,9 @@ fn run(row: SqliteRow) -> Result<Run> {
         capabilities: row
             .try_get::<Option<&str>, _>("capabilities")?
             .map(serde_json::from_str)
-            .transpose()?,
+            .transpose()?
+            .as_ref()
+            .map(history_environment),
         run_id: row.try_get("run_id")?,
         job_id: row.try_get("job_id")?,
         attempt_id: row.try_get("attempt_id")?,

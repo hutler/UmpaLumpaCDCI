@@ -1,10 +1,11 @@
 // Match every offered action to the mutation on a real loopback server.
-// Publication is a policy flag only. No external service or worker runs here.
+// Publication is a policy flag only. A local agent runs one report job.
 import assert from 'node:assert/strict';
-import {readFileSync,writeFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {readFileSync,renameSync,writeFileSync} from 'node:fs';
 import {request} from 'node:https';
 import {join} from 'node:path';
-import {setup} from './harness.mjs';
+import {setup,until} from './harness.mjs';
 
 const h=await setup();
 try {
@@ -12,9 +13,17 @@ try {
   const save=(file,data)=>writeFileSync(join(serverDir,file),JSON.stringify(data));
   const command=[process.execPath,'--version'];
   const roles=['reader','operator','publisher','admin'];
-  const projects=['normal','release','budget'].map(name=>({name,file:name+'.yml',publish:name==='release'}));
+  const projects=['normal','release','budget','reports'].map(name=>({name,file:name+'.yml',publish:name==='release'}));
   save('projects.json',{projects});
   for (const {file,publish} of projects) save(file,{version:1,jobs:{demo:{command,publish}}});
+  const pkg=JSON.parse(execFileSync(process.execPath,['sdk/package.mjs','report','example.report',
+    '1.0.0','sdk/examples/report.js',join(h.dir,'report')]));
+  const pin=h.cli('extension','install','--manifest',pkg.manifest,'--module',pkg.module,
+    '--sha256',pkg.sha256,'--confirm').identity;
+  save('reports.yml',{version:1,jobs:{demo:{
+    command:[process.execPath,'-e',`require('fs').writeFileSync('report.txt','{"passed":1,"failed":0,"skipped":0}')`],
+    artifacts:['report.txt'],report:{extension:pin.id,artifact:'report.txt'}
+  }}});
   await h.startServer();
   const ca=readFileSync(join(serverDir,'cert.pem'));
   const api=(role,path,expected=200,body)=>new Promise((resolve,reject)=>{
@@ -39,6 +48,37 @@ try {
   const retry=(role,id,code=200,confirm=false)=>post(role,'pipelines/'+id+'/retry'+(confirm?'?confirm_publish=true':''),code);
   const start=(role,name,code=200,confirm=false)=>post(role,'projects/'+name+'/start'+(confirm?'?confirm_publish=true':''),code);
   await api(null,'access',401);
+  const agent=h.startAgent();
+  const first=await start('operator','reports');
+  const report=first.runs[0].run_id;
+  await until(async()=> (await api('reader','runs/'+report)).status==='succeeded');
+  await h.stop(agent);
+  const before=await api('reader','runs');
+  assert.ok((await options('operator',report)).retry);
+  // Disable between hint and submission. No new run or spent retry.
+  h.cli('extension','disable',pin.id,'--confirm');
+  assert.match(await retry('operator',first.pipeline_id,409),/pinned extension unavailable/);
+  for (const role of roles) {
+    const expected={cancel:false,retry:false,publish:false,limited:false};
+    if(role!=='reader') expected.unavailable_pin=pin;
+    assert.deepEqual(await options(role,report),expected);
+    await retry(role,first.pipeline_id,role==='reader'?403:409);
+  }
+  h.cli('extension','enable',pin.id,'--confirm');
+  const registry=join(serverDir,'extensions.json');
+  renameSync(registry,registry+'.off');
+  assert.deepEqual((await options('operator',report)).unavailable_pin,pin);
+  await retry('operator',first.pipeline_id,409);
+  renameSync(registry+'.off',registry);
+  assert.deepEqual(await api('reader','runs'),before);
+  // An offline agent is a queue issue, not a missing server pin.
+  for (const role of ['operator','publisher']) {
+    assert.ok((await options(role,report)).retry);
+    const again=await retry(role,first.pipeline_id);
+    await cancel(role,again.runs[0].run_id);
+  }
+  assert.ok((await options('operator',report)).limited);
+  await retry('operator',first.pipeline_id,429);
   for(const role of roles) {
     const admin=role==='admin', publisher=admin || role==='publisher', writer=role!=='reader';
     if (!admin) await api(role,'runs',403,{command});
