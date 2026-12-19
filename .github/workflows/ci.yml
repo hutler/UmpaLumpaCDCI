@@ -59,18 +59,16 @@ jobs:
       - name: Fetch and verify isolated Lode binaries
         shell: pwsh
         run: |
+          $version = '0.5.4'
           if ($IsWindows) {
-            # The long workspace regression needs the Windows checkout fix in 0.5.4.
-            $version = '0.5.4'
             $base = "lode-$version-x86_64-pc-windows-msvc"
             $file = "$base.zip"
             $hash = '8b281c24cdfb442818572a5b3ce84c5e3a39cb5497ca5dbc81c3700ec038242d'
             $suffix = '.exe'
           } else {
-            $version = '0.5.3'
             $base = "lode-$version-x86_64-unknown-linux-musl"
             $file = "$base.tar.gz"
-            $hash = '5155e8aeb537b736be58348424ee87c5fc06336c41158fa7f8a656145448eb54'
+            $hash = '3561b8c013731856e018b83fc24d43f92b2c57bdcfd31fe0e779aefe68ac5968'
             $suffix = ''
           }
           $archive = Join-Path $env:RUNNER_TEMP $file
@@ -78,7 +76,13 @@ jobs:
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Lode checksum mismatch' }
           tar -xf $archive -C $env:RUNNER_TEMP "$base/lode$suffix" "$base/loded$suffix"
           if ($LASTEXITCODE) { throw 'Lode extraction failed' }
-          Join-Path $env:RUNNER_TEMP $base | Out-File $env:GITHUB_PATH -Append
+          $bin = Join-Path $env:RUNNER_TEMP $base
+          foreach ($tool in 'lode', 'loded') {
+            $actual = & (Join-Path $bin "$tool$suffix") --version
+            if ($LASTEXITCODE -or $actual -ne "$tool $version") { throw "Unexpected $tool version" }
+            Write-Output $actual
+          }
+          $bin | Out-File $env:GITHUB_PATH -Append
       - name: Exercise Windows source and install tests with a deep TEMP
         if: runner.os == 'Windows'
         shell: pwsh
@@ -96,6 +100,14 @@ jobs:
           docker pull alpine:3.22
           echo "SMELTER_TEST_IMAGE=$(docker image inspect -f '{{.Id}}' alpine:3.22)" >> "$GITHUB_ENV"
       - run: node tests/m2.mjs
+      - name: Compile and run two Lode shelf versions on an isolated agent
+        if: runner.os == 'Linux'
+        env:
+          COMPILER: gcc:14-bookworm@sha256:5e927c284bf55a7dc796262e311a0703344f62f41f5621eb56843111b1d37e15
+        run: |
+          docker pull "$COMPILER"
+          image=$(docker image inspect -f '{{.Id}}' "$COMPILER")
+          SMELTER_COMPILER_IMAGE="$image" node tests/shelf-build.mjs
       - name: Verify installed Smelter from change review through QA and replay
         run: node tests/m6.mjs
         env:
