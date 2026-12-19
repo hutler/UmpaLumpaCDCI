@@ -104,7 +104,9 @@ fn size(dir: &Path) -> Result<u64> {
             ensure!(meta.is_file(), "special file");
             // Unix permits unlinking open files. Respect cooperative locks
             // there too, and skip unreadable files on both platforms.
-            fs::File::open(path)?.try_lock_shared()?;
+            let file = fs::File::open(path)?;
+            file.try_lock_shared()?;
+            file.unlock()?;
             bytes = bytes.saturating_add(meta.len());
         }
     }
@@ -230,6 +232,9 @@ pub fn run(
         serde_json::json!({"dry_run":!apply,"keep_last":keep_last,"measured_bytes":bytes,
         "eligible_bytes":eligible,"entries":entries})
     );
+    // On Unix a concurrent fork can briefly keep the file description alive
+    // after close. Release the lock before another cleanup can be invoked.
+    lock.unlock()?;
     ensure!(!failed, "some workspaces could not be removed");
     Ok(())
 }
@@ -257,8 +262,12 @@ fn retry_after_exclusive_lock() -> Result<()> {
     };
     clean()?;
     assert!(dir.join("locked").exists());
+    file.unlock()?;
     drop(file);
     clean()?;
     assert!(!dir.exists());
-    clean()
+    for _ in 0..10 {
+        clean()?;
+    }
+    Ok(())
 }
