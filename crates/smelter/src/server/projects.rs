@@ -271,12 +271,12 @@ pub(super) async fn schedule(
     access: Permission,
 ) -> Result<Json<Pipeline>, Error> {
     crate::config::validate(&plan).map_err(|_| INVALID)?;
-    if plan.has_extensions() {
-        let data = app.store.logs.parent().ok_or(INVALID)?.to_owned();
-        let snapshot = plan.clone();
-        tokio::task::spawn_blocking(move || crate::config::check_pins(&data, &snapshot))
-            .await.map_err(anyhow::Error::from)?
-            .map_err(|_|Error(StatusCode::CONFLICT, "pinned extension unavailable or disabled. Restore the exact version and SHA-256 from the saved plan"))?;
+    let (missing, _registry_guard) = actions::pins(app, &plan, true).await?;
+    if missing.is_some() {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            "pinned extension unavailable or disabled. Restore the exact version and SHA-256 from the saved plan",
+        ));
     }
     let mut tx = app.store.pool.begin().await.map_err(anyhow::Error::from)?;
     if actions::chain_full(&mut tx, &access).await? {

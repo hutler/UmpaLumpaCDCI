@@ -53,7 +53,7 @@ impl Identity {
         Ok(())
     }
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     manifest_version: u16,
@@ -62,7 +62,7 @@ struct Manifest {
     actions: Vec<String>,
     permissions: Vec<String>,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Package {
     manifest: Manifest,
@@ -93,16 +93,28 @@ fn digest(data: &str) -> String {
 struct Entry {
     enabled: bool,
     current: Package,
-    history: Vec<Package>,
+    // 1.1.0 rotated withdrawn packages into history. Its order cannot
+    // establish a safe rollback target, but exact replay pins remain valid.
+    #[serde(rename = "history")]
+    archived: Vec<Package>,
+    #[serde(default)]
+    rollback: Vec<Package>,
 }
 impl Entry {
     fn versions(&self) -> impl Iterator<Item = &Package> {
-        std::iter::once(&self.current).chain(&self.history)
+        std::iter::once(&self.current)
+            .chain(&self.rollback)
+            .chain(&self.archived)
     }
     fn summary(&self) -> Value {
-        json!({"enabled":self.enabled,"identity":self.current.manifest.identity,
- "actions":self.current.manifest.actions,"permissions":self.current.manifest.permissions,
- "previous": self.history.iter().rev().map(|p|&p.manifest.identity).collect::<Vec<_>>()})
+        json!({
+            "enabled": self.enabled,
+            "identity": self.current.manifest.identity,
+            "actions": self.current.manifest.actions,
+            "permissions": self.current.manifest.permissions,
+            "previous": self.rollback.iter().rev().map(|p| &p.manifest.identity).collect::<Vec<_>>(),
+            "archived": self.archived.iter().map(|p| &p.manifest.identity).collect::<Vec<_>>()
+        })
     }
 }
 type Registry = std::collections::BTreeMap<String, Entry>;
@@ -180,13 +192,23 @@ fn package(data: &Path, pin: &Identity, action: &str) -> Result<Package> {
 pub fn check(data: &Path, pin: &Identity, action: &str) -> Result<()> {
     package(data, pin, action).map(drop)
 }
-fn change(data: &Path, update: impl FnOnce(&mut Registry) -> Result<Value>) -> Result<Value> {
+fn registry_lock_file(data: &Path) -> Result<File> {
     fs::create_dir_all(data)?;
-    let lock = File::options()
+    Ok(File::options()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(data.join("extensions.lock"))?;
+        .open(data.join("extensions.lock"))?)
+}
+/// Hold while verifying a frozen plan and committing it to the queue.
+pub fn lock_registry(data: &Path) -> Result<File> {
+    let lock = registry_lock_file(data)?;
+    lock.try_lock_shared().context("extension registry busy")?;
+    Ok(lock)
+}
+fn change(data: &Path, update: impl FnOnce(&mut Registry) -> Result<Value>) -> Result<Value> {
+    let lock = registry_lock_file(data)?;
     lock.try_lock().context("extension registry busy")?;
     let mut reg = load(data)?;
     let value = update(&mut reg)?;
@@ -222,14 +244,26 @@ pub async fn install(
         let id = pkg.manifest.identity.id.clone();
         if update {
             let e = reg.get_mut(&id).context("install extension first")?;
+            let pin = &pkg.manifest.identity;
             ensure!(
-                e.current.manifest.identity.kind == pkg.manifest.identity.kind
-                    && !e
-                        .versions()
-                        .any(|p| p.manifest.identity.version == pkg.manifest.identity.version),
-                "extension kind changed or version already installed"
+                e.current.manifest.identity.kind == pin.kind,
+                "extension kind changed"
             );
-            e.history.push(std::mem::replace(&mut e.current, pkg));
+            if let Some(i) = e
+                .archived
+                .iter()
+                .position(|p| p.manifest.identity.version == pin.version)
+            {
+                ensure!(e.archived[i] == pkg, "archived extension package mismatch");
+                e.archived.remove(i);
+            } else {
+                ensure!(
+                    !e.versions()
+                        .any(|p| p.manifest.identity.version == pin.version),
+                    "extension version already active or available for rollback"
+                );
+            }
+            e.rollback.push(std::mem::replace(&mut e.current, pkg));
         } else {
             ensure!(!reg.contains_key(&id), "extension already registered");
             reg.insert(
@@ -237,7 +271,8 @@ pub async fn install(
                 Entry {
                     enabled: true,
                     current: pkg,
-                    history: vec![],
+                    archived: vec![],
+                    rollback: vec![],
                 },
             );
         }
@@ -256,9 +291,10 @@ pub fn configure(data: &Path, id: &str, op: Change) -> Result<Value> {
             Change::Enable => e.enabled = true,
             Change::Disable => e.enabled = false,
             Change::Rollback => {
-                let prior = e.history.pop().context("no previous extension version")?;
-                e.history
-                    .insert(0, std::mem::replace(&mut e.current, prior));
+                let prior = e.rollback.pop().context(
+                    "no previous extension version. Use update with a verified package to activate an archived version",
+                )?;
+                e.archived.push(std::mem::replace(&mut e.current, prior));
             }
         }
         Ok(e.summary())
@@ -306,12 +342,46 @@ mod tests {
     }
 
     #[test]
+    fn legacy_and_withdrawn_packages_are_replay_only_until_explicitly_updated() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let dir = data.path();
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../docs/extensions/v1/delivery.json"))?;
+        let module = include_str!("../../../sdk/examples/delivery.js");
+        let mut current = json!({"manifest":fixture["manifest"],"module":module});
+        current["manifest"]["identity"]["sha256"] = json!(digest(module));
+        let mut legacy = current.clone();
+        legacy["manifest"]["identity"]["version"] = json!("1.0.1");
+        let pin: Identity = serde_json::from_value(legacy["manifest"]["identity"].clone())?;
+        let path = dir.join("extensions.json");
+        let old = json!({(&pin.id): {"current":current,"history":[legacy],"enabled":true}});
+        fs::write(&path, old.to_string())?;
+        assert!(configure(dir, &pin.id, Change::Rollback).is_err());
+        assert_eq!(fs::read_to_string(&path)?, old.to_string());
+        check(dir, &pin, "reconcile")?;
+        let mut wrong = pin.clone();
+        wrong.sha256 = "0".repeat(64);
+        assert!(check(dir, &wrong, "reconcile").is_err());
+        configure(dir, &pin.id, Change::Disable)?;
+        assert!(available(dir)?.is_empty());
+        assert!(check(dir, &pin, "verify").is_err());
+        configure(dir, &pin.id, Change::Enable)?;
+        assert_eq!(available(dir)?.len(), 2);
+        check(dir, &pin, "verify")?;
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_registration_cannot_replace_the_registry() -> Result<()> {
         let data = tempfile::tempdir()?;
         let path = data.path().join("extensions.json");
         fs::write(&path, "{}")?;
         let lock = File::create(data.path().join("extensions.lock"))?;
         lock.try_lock()?;
+        assert!(lock_registry(data.path()).is_err());
+        drop(lock);
+        let _reader = lock_registry(data.path())?;
+        let _second = lock_registry(data.path())?;
         let result = change(data.path(), |_| panic!("writer entered locked registry"));
         assert!(result.is_err());
         assert_eq!(fs::read(path)?, b"{}");

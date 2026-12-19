@@ -6,11 +6,15 @@ use std::path::{Path, PathBuf};
 #[derive(Subcommand)]
 pub(super) enum Operation {
     List,
-    Check { id: String },
+    /// Probe the active version's handshake and cancellation without executing actions.
+    Check {
+        id: String,
+    },
     Install(Package),
     Update(Package),
     Enable(Edit),
     Disable(Edit),
+    /// Return to the previous activation recorded since 1.1.1, preserving all pinned versions.
     Rollback(Edit),
 }
 #[derive(Args)]

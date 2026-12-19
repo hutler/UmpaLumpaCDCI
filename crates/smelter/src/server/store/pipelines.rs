@@ -61,6 +61,16 @@ fn compatible(agent: &Capabilities, plan: &Plan) -> bool {
             }))
 }
 
+fn supports_pin(
+    agent: &Capabilities,
+    plan: &Plan,
+    pin: &smelter_protocol::extensions::Identity,
+) -> bool {
+    plan.extension_wire == Some(smelter_protocol::EXTENSION_WIRE)
+        && agent.extension_wire == plan.extension_wire
+        && agent.extensions.contains(pin)
+}
+
 fn extension_support(agent: &Capabilities, plan: &Plan, job: &Job) -> bool {
     if job.step.as_ref().is_some_and(|s| s.pin.is_none())
         || plan
@@ -70,11 +80,8 @@ fn extension_support(agent: &Capabilities, plan: &Plan, job: &Job) -> bool {
     {
         return false;
     }
-    plan.agent_extensions(job).all(|pin| {
-        plan.extension_wire == Some(smelter_protocol::EXTENSION_WIRE)
-            && agent.extension_wire == plan.extension_wire
-            && agent.extensions.contains(pin)
-    })
+    plan.agent_extensions(job)
+        .all(|pin| supports_pin(agent, plan, pin))
 }
 
 fn score(agent: &Capabilities, plan: &Plan) -> usize {
@@ -362,9 +369,9 @@ impl Store {
              AND NOT EXISTS (SELECT 1 FROM agent_drain WHERE agent_id=agents.id)
              AND NOT EXISTS (SELECT 1 FROM runs WHERE agent_id=agents.id AND status IN ('running','cancelling'))")
             .bind(agent).fetch_all(&mut *tx).await?;
-        let Some((_, capabilities)) = slots.iter().find(|(id, _)| id == agent) else {
+        if !slots.iter().any(|(id, _)| id == agent) {
             return Ok(None);
-        };
+        }
         let available: HashMap<&str, Capabilities> = slots
             .iter()
             .filter_map(|(id, s)| s.as_ref().map(|s| (id.as_str(), s)))
@@ -422,7 +429,13 @@ impl Store {
             )
             .bind(id())
             .bind(agent)
-            .bind(capabilities)
+            .bind(
+                available
+                    .get(agent)
+                    .map(super::history_environment)
+                    .map(|c| serde_json::to_string(&c))
+                    .transpose()?,
+            )
             .bind(key)
             .fetch_one(&mut *tx)
             .await?;

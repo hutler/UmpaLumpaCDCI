@@ -1,6 +1,7 @@
 <script lang="ts">
   import type {client, Queue, Run} from './api.ts';
   import {poll} from './poll.ts';
+  import ModulePin from './ModulePin.svelte';
 
   let {api, run}: {api: ReturnType<typeof client>; run?: Run} = $props();
   let snapshot = $state<Queue>();
@@ -51,9 +52,14 @@
         <strong>Queued {duration(entry.wait_ms)}</strong>
         <code>{run.run_id.slice(0,8)}</code>
         <span>{entry.reasons.map(reason => reasons[reason] ?? 'Waiting for assignment').join(' · ')}</span>
-        {#each entry.missing_extensions ?? [] as pin}
-          <code>{pin.kind} · {pin.id} {pin.version} · wire {entry.extension_wire} · SHA-256 {pin.sha256}</code>
-        {/each}
+        {#if entry.missing_extensions?.length}
+          <div class="needed">
+            {#if entry.extension_agent_id}Agent <code>{entry.extension_agent_id}</code> · {/if}Wire {entry.extension_wire}
+            {#each entry.missing_extensions as pin}
+              <ModulePin {pin} />
+            {/each}
+          </div>
+        {/if}
       </div>
     {/if}
     <details data-testid="agent-list">
@@ -84,6 +90,7 @@
   .wait, .slot {display:flex; align-items:center; gap:5px 14px; flex-wrap:wrap; overflow-wrap:anywhere}
   .wait {margin-bottom:8px}
   .wait strong {color:#ffd48a}
+  .needed {width:100%; min-width:0}
   code {color:var(--muted)}
   summary {cursor:pointer; color:var(--accent); font-size:.92rem}
   .agents {max-height:180px; overflow:auto; margin-top:10px}

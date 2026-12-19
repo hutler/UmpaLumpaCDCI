@@ -81,6 +81,186 @@ async fn agent(store: &Store, caps: Capabilities) -> Result<String> {
 }
 
 #[tokio::test]
+async fn history_omits_inventory_from_new_and_legacy_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let caps = Capabilities {
+        os: "linux".into(),
+        cache: vec!["private-checkout".into()],
+        extension_wire: Some(1),
+        extensions: (0..3)
+            .map(|i| smelter_protocol::extensions::Identity {
+                id: "private.step".into(),
+                kind: "step".into(),
+                version: format!("1.0.{i}"),
+                sha256: "a".repeat(64),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let worker = agent(&db, caps.clone()).await?;
+    let pipeline = db.submit(plan(&[("plain", &[])])).await?;
+    let assigned = db.assign(&worker).await?.unwrap();
+    let old = serde_json::to_string(&caps)?;
+    let stored: String = sqlx::query_scalar("SELECT capabilities FROM runs WHERE run_id=?")
+        .bind(&assigned.run_id)
+        .fetch_one(&db.pool)
+        .await?;
+    println!(
+        "history environment, three installed versions: {} -> {} bytes",
+        old.len(),
+        stored.len()
+    );
+    assert!(stored.len() < old.len() / 2);
+    assert_eq!(
+        serde_json::from_str::<Capabilities>(&stored)?,
+        Capabilities {
+            os: "linux".into(),
+            ..Default::default()
+        }
+    );
+    // Simulate an existing 1.1.0 row. Filter at the shared read boundary, without rewriting the DB.
+    sqlx::query("UPDATE runs SET capabilities=?")
+        .bind(&old)
+        .execute(&db.pool)
+        .await?;
+    for r in [
+        assigned,
+        db.list(10, None, true).await?.pop().unwrap(),
+        db.pipeline(&pipeline.pipeline_id)
+            .await?
+            .unwrap()
+            .runs
+            .pop()
+            .unwrap(),
+    ] {
+        assert_eq!(serde_json::to_string(&r.capabilities)?, stored);
+    }
+    let raw: String = sqlx::query_scalar("SELECT capabilities FROM runs")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(raw, old);
+    db.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queue_recommends_only_pins_missing_on_one_possible_worker() -> Result<()> {
+    use serde_json::json;
+    use smelter_protocol::{StepSpec, extensions::Identity};
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let pin = |kind: &str| Identity {
+        id: format!("example.{kind}"),
+        kind: kind.into(),
+        version: "1.0.0".into(),
+        sha256: "a".repeat(64),
+    };
+    let source = pin("source");
+    let step = pin("step");
+    let mut spec = plan(&[("convert", &[])]);
+    spec.sources.push(Source {
+        kind: "extension".into(),
+        extension: Some(source.id.clone()),
+        pin: Some(source.clone()),
+        ..Default::default()
+    });
+    spec.extension_wire = Some(1);
+    let job = spec.jobs.get_mut("convert").unwrap();
+    job.command.clear();
+    job.requires.gpu = true;
+    job.step = Some(StepSpec {
+        extension: step.id.clone(),
+        recipe: "uppercase".into(),
+        pin: Some(step.clone()),
+    });
+    let caps = Capabilities {
+        gpu: true,
+        m2: true,
+        extension_wire: Some(1),
+        extensions: vec![source.clone()],
+        ..Default::default()
+    };
+    let a = agent(&db, caps.clone()).await?;
+    let b = agent(
+        &db,
+        Capabilities {
+            gpu: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let online = [a.clone(), b.clone()].into();
+    db.enqueue(&["test".into()]).await?;
+    let busy = db.assign(&a).await?.unwrap();
+    db.submit(spec).await?;
+    let queue = db.queue_snapshot(&online).await?;
+    let item = &queue["waiting"][0];
+    assert_eq!(item["extension_agent_id"], a);
+    assert_eq!(item["missing_extensions"], json!([step]));
+    let mut other = caps.clone();
+    other.extensions = vec![step.clone()];
+    db.report(&b, Some(&other)).await?;
+    let queue = db.queue_snapshot(&online).await?;
+    assert_eq!(queue["waiting"][0]["extension_agent_id"], b);
+    assert_eq!(queue["waiting"][0]["missing_extensions"], json!([source]));
+    other.extensions.push(source.clone());
+    db.report(&a, Some(&other)).await?;
+    let queue = db.queue_snapshot(&online).await?;
+    assert_eq!(queue["waiting"][0]["reasons"], json!(["busy"]));
+    assert!(queue["waiting"][0].get("missing_extensions").is_none());
+    db.finish(&busy.attempt_id.unwrap(), Some(0), None).await?;
+    sqlx::query("INSERT INTO agent_drain(agent_id) VALUES (?)")
+        .bind(&a)
+        .execute(&db.pool)
+        .await?;
+    for bad in [
+        Capabilities {
+            gpu: false,
+            ..caps.clone()
+        },
+        Capabilities {
+            isolation: true,
+            ..caps.clone()
+        },
+    ] {
+        db.report(&b, Some(&bad)).await?;
+        let queue = db.queue_snapshot(&online).await?;
+        let item = &queue["waiting"][0];
+        assert!(item.get("missing_extensions").is_none());
+        assert!(
+            item["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("maintenance"))
+        );
+    }
+    for bad in [
+        Capabilities {
+            extension_wire: Some(2),
+            ..caps.clone()
+        },
+        Capabilities {
+            extensions: vec![Identity {
+                sha256: "b".repeat(64),
+                ..source.clone()
+            }],
+            ..caps.clone()
+        },
+    ] {
+        db.report(&b, Some(&bad)).await?;
+        let queue = db.queue_snapshot(&online).await?;
+        assert_eq!(
+            queue["waiting"][0]["missing_extensions"],
+            json!([source, step])
+        );
+        assert_eq!(queue["waiting"][0]["extension_agent_id"], b);
+    }
+    db.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn pinned_steps_require_exact_worker_and_never_repeat_after_loss() -> Result<()> {
     use smelter_protocol::{StepSpec, extensions::Identity};
     let dir = tempfile::tempdir()?;
@@ -313,7 +493,7 @@ async fn constraints_and_warm_cache_preference_respect_free_slots() -> Result<()
     assert!(db.assign(&cold).await?.is_none());
     assert_eq!(
         db.assign(&warm).await?.unwrap().capabilities.as_ref(),
-        Some(&caps)
+        Some(&super::super::history_environment(&caps))
     );
     assert!(db.assign(&cold).await?.is_some());
     for bad in [

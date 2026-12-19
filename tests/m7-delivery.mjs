@@ -8,6 +8,7 @@ import {existsSync,mkdirSync,readFileSync,readdirSync,renameSync,unlinkSync,writ
 import {createServer,request} from 'node:https';
 import {join,resolve} from 'node:path';
 import {promisify} from 'node:util';
+import {forgedReceipts} from './sdk-vectors.mjs';
 
 // Drop an actual TLS response to start_effect, or the request carrying a completed receipt.
 // Wait for the chosen protocol action, never for a guessed timing window.
@@ -206,21 +207,23 @@ export async function checkExternal(ctx,server,build,targets,{deploy,read,once,a
   assert.equal(state().status,'uploaded');
   assert.equal(read('history').find(e=>e.operation===accepted).status,'verified');
   assert.equal(read().assignment,next.id);
-  // Even a well-formed response cannot substitute the digest chosen by the publisher.
-  const forged=install('1.0.3',source+'\nextension.publish = i => ({remote_id:i.operation,sha256:"0".repeat(64)})');
-  server=await enable(server,catalog(forged));
+  // Neither the operation ID nor the digest may be substituted by a well-formed reply.
   const last=await post('publisher',change(next.id,{action:'assign',...build}));
-  approve('lab');
-  const bad=state().operation;
-  assert.throws(once,/review/);
-  assert.equal(state().phase,'uncertain');
-  assert.ok(existsSync(join(journal,bad+'.intent')));
-  assert.ok(!existsSync(join(journal,bad+'.receipt')));
-  assert.ok(!existsSync(join(directory,bad)));
-  external('rollback',id,'--confirm');
-  server=await enable(server,catalog(third));
-  assert.throws(()=>approve('lab'),/409/);
-  deploy('reconcile','tide','lab',last.id,'--operation',bad,'--not-published','--confirm');
+  for (const [i,code] of forgedReceipts.entries()) {
+    const forged=install('1.0.'+(3+i),source+'\n'+code);
+    server=await enable(server,catalog(forged));
+    approve('lab');
+    const bad=state().operation;
+    assert.throws(once,/review/);
+    assert.equal(state().phase,'uncertain');
+    assert.ok(existsSync(join(journal,bad+'.intent')));
+    assert.ok(!existsSync(join(journal,bad+'.receipt')));
+    assert.ok(!existsSync(join(directory,bad)));
+    external('rollback',id,'--confirm');
+    server=await enable(server,catalog(third));
+    assert.throws(()=>approve('lab'),/409/);
+    deploy('reconcile','tide','lab',last.id,'--operation',bad,'--not-published','--confirm');
+  }
   const back=await post('publisher',change(last.id,{action:'rollback',target_id:row.id}));
   assert.throws(()=>approve('lab','studio_m7'),/422/);
   assert.ok(read().targets.every(t=>t.status==='idle'));

@@ -5,11 +5,12 @@
   import GameReport from './GameReport.svelte';
   import Delivery from './Delivery.svelte';
   import QueuePanel from './QueuePanel.svelte';
+  import ModulePin from './ModulePin.svelte';
   import Templates from './Templates.svelte';
   import { attempts, mergeHistory, reconcile } from './history.ts';
   import ArtifactFile from './ArtifactFile.svelte';
   import { blocks, follow, followLog, tail } from './follow.ts';
-  import { limitMessage, LimitError, active, client, commandText, parseCommand, type Access, type Project, type RunFile, type Actions, type Run, type Pipeline } from './api.ts';
+  import { ConflictError, limitMessage, LimitError, active, client, commandText, parseCommand, type Access, type Project, type RunFile, type Actions, type Run, type Pipeline } from './api.ts';
 
   let password = $state('');
   let access = $state<Access>();
@@ -29,6 +30,7 @@
   let fileError = $state('');
   let actionError = $state('');
   let actions = $state<Actions>();
+  let actionRevision = $state(0);
   let listReady = $state(false);
   let opening = $state<string>();
   let runs = $state<Run[]>([]);
@@ -53,6 +55,7 @@
   let selected = $state<Run>();
   let details = $state<Pipeline>();
   const snapshot = $derived(details?.plan);
+  const job = $derived(selected?.name ? snapshot?.jobs?.[selected.name] : undefined);
   let artifacts = $state<RunFile[]>([]);
   let log = $state('');
   const lines=$derived(blocks(log));
@@ -176,13 +179,16 @@
     const id=selected?.run_id;
     const status=selected?.status;
     const pipelineStatus=details?.status;
+    // A module may be disabled between the last poll and POST /retry.
+    void actionRevision;
     if (!session || !id || access?.role==='reader') return;
     const controller=new AbortController();
     const {signal}=controller;
     follow(signal,()=>session.actions(id,signal),info=>{
       actionError='';
       actions=info;
-      return status && !active(status) && pipelineStatus && !active(pipelineStatus) && info.retry ? 10000 : undefined;
+      return status && !active(status) && pipelineStatus && !active(pipelineStatus)
+        && (info.retry || info.unavailable_pin) ? 10000 : undefined;
     },e=>{actions=undefined;actionError=message(e)});
     return ()=>controller.abort();
   });
@@ -230,6 +236,10 @@
       } catch(e) {
         if (epoch!==generation) return;
         if (e instanceof LimitError && actions && actions.retry && !editing) actions={...actions,limited:true,retry:false};
+        if (e instanceof ConflictError && actions?.retry && !editing) {
+          actions=undefined;
+          actionRevision++;
+        }
         throw e;
       }
     });
@@ -361,7 +371,7 @@
                 navigate(run.run_id);
               }}>
               <span class="summary"><span class="badge {run.status}">{run.status}</span><code>{run.run_id.slice(0, 8)}</code></span>
-              <span class="ellipsis" title={commandText(run)}>{run.name ?? commandText(run)}</span>
+              <span class="ellipsis" title={commandText(run) || run.name}>{run.name ?? commandText(run)}</span>
               {#if run.pipeline_id}<small>Pipeline {run.pipeline_id.slice(0, 8)}</small>{/if}
               <small>{new Date(run.created_at).toLocaleString()}</small>
             </a>
@@ -383,7 +393,14 @@
               <button disabled={busy} class="danger" onclick={() => cancel(selected!.run_id)}>Cancel run</button>
             {/if}
           </div>
-          <code class="command">{commandText(selected)}</code>
+          {#if job?.step?.pin}
+            <ModulePin pin={job.step.pin} recipe={job.step.recipe} />
+          {:else if job?.step}
+            <code class="command">Step · {job.step.extension} · Recipe {job.step.recipe}</code>
+          {:else if selected.command.length}
+            <code class="command">{commandText(selected)}</code>
+          {/if}
+          {#if job?.report?.pin}<ModulePin pin={job.report.pin} />{/if}
           <div class="meta">
             <span>{new Date(selected.created_at).toLocaleString()}</span>
             {#if selected.agent_id}<span title={selected.agent_id}>Agent {selected.agent_id.slice(0, 8)}</span>{/if}
@@ -403,6 +420,12 @@
                 <code title={snapshot.config_hash}>Config {snapshot.config_hash.slice(0, 10)}</code>
               </div>
               {#if actions?.limited}<p role="status">{limitMessage}</p>{/if}
+              {#if actions?.unavailable_pin}
+                <div role="status">
+                  Retry unavailable. Ask an administrator to restore or enable this exact module on the server.
+                  <ModulePin pin={actions.unavailable_pin} />
+                </div>
+              {/if}
               <div class="siblings" data-testid="pipeline-runs">
                 {#each attempts(details.runs) as {run:sibling, previous} (sibling.run_id)}
                   <button class="badge {sibling.status}" aria-current={sibling.run_id === selected.run_id ? 'step' : undefined}
@@ -413,11 +436,15 @@
               </div>
               {#if snapshot.isolated}<p>Isolated execution · No network</p>{/if}
               {#each snapshot.sources as source}
-                <p>{source.path} · {source.kind} / {source.branch}
-                  {#if source.shelf} · Shelf {source.shelf.id}@{source.shelf.version} · Base{/if}
-                  {#if source.pr} · PR #{source.pr.number} · Head{/if}
-                  · <code>{source.revision}</code>
-                </p>
+                {#if source.pin}
+                  <ModulePin pin={source.pin} revision={source.revision} tree={source.tree_sha256} />
+                {:else}
+                  <p>{source.path} · {source.kind} / {source.branch}
+                    {#if source.shelf} · Shelf {source.shelf.id}@{source.shelf.version} · Base{/if}
+                    {#if source.pr} · PR #{source.pr.number} · Head{/if}
+                    · <code>{source.revision}</code>
+                  </p>
+                {/if}
                 {#if source.pr}
                   <details>
                     <summary>Pull request snapshot</summary>

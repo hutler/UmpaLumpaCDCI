@@ -5,8 +5,10 @@ import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {request} from 'node:https';
 import {join} from 'node:path';
+import {createRequire} from 'node:module';
 import {setup, until} from './harness.mjs';
 import {setupLode} from './lode.mjs';
+import {wrongRevision,textLimit,textOver,frameOver} from './sdk-vectors.mjs';
 
 const h = await setup();
 const {dir, agentDir, serverDir, serverUrl, cli} = h;
@@ -59,6 +61,29 @@ const terminal = async (p,status='succeeded') => {
   return result;
 };
 const task = (p,name='convert') => p.runs.find(r=>r.name===name);
+async function browserRun(p, scenario, role='reader') {
+  if (!process.env.SMELTER_RUNS_BROWSER) return;
+  const {chromium}=createRequire(import.meta.url)('playwright-core');
+  const browser=await chromium.launch({executablePath:process.env.SMELTER_CHROME,headless:true});
+  try {
+    const errors=[];
+    const page=await browser.newPage({ignoreHTTPSErrors:true});
+    page.setDefaultTimeout(15000);
+    page.on('pageerror',err=>errors.push(err.message));
+    const run=task(p) ?? p.runs[0];
+    await page.goto(serverUrl+'/runs/'+run.run_id);
+    await page.locator('#token').fill(readFileSync(join(serverDir,role+'.token'),'utf8').trim());
+    await page.locator('#token').press('Enter');
+    await scenario(page);
+    for (const width of [390,1440]) {
+      await page.setViewportSize({width,height:900});
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+      assert.ok(await page.getByTestId('module-pin').evaluateAll(cards=>cards.every(c=>c.scrollWidth<=c.clientWidth)));
+    }
+    if(role==='reader') assert.equal(await page.getByText('Retry pipeline').count(),0);
+    assert.deepEqual(errors,[]);
+  } finally { await browser.close(); }
+}
 const result = async p => {
   const done=await terminal(p);
   const {run_id,exit_code}=task(done);
@@ -136,10 +161,21 @@ try {
   }
   save('game.yml',plan);
   await post('pipelines',400,first.plan);
+  const partial=cli('queue').agents[0].id;
+  const empty=h.startAgent('empty');
+  await until(()=>cli('queue').agents.length===2);
   const waiting=await until(()=>cli('queue').waiting.find(w=>
     w.run_id===task(first).run_id && w.reasons.includes('extension')));
+  assert.equal(waiting.extension_agent_id,partial);
   assert.deepEqual(waiting.missing_extensions,[first.plan.jobs.convert.step.pin]);
   assert.equal(waiting.extension_wire,1);
+  await browserRun(first,async page=>{
+    const wait=page.getByTestId('queue-wait');
+    await wait.getByText(partial).waitFor();
+    await wait.getByText(step.sha256).waitFor();
+    assert.equal(await wait.getByText(source.sha256).count(),0);
+  });
+  await h.stop(empty);
   await h.stop(agent);
   install(agentDir,step);
   agent=h.startAgent();
@@ -167,11 +203,33 @@ try {
   const replay=cli('retry',first.pipeline_id);
   assert.deepEqual(replay.plan,first.plan);
   assert.equal(await result(replay),one);
+  const saved=cli('--role','reader','details',replay.pipeline_id);
+  assert.deepEqual(saved.plan,first.plan);
+  for (const run of saved.runs) assert.equal(run.capabilities.extensions,undefined);
+  assert.doesNotMatch(JSON.stringify(saved),new RegExp(update.sha256));
+  await browserRun(saved,async page=>{
+    const cards=page.getByTestId('module-pin');
+    for (const value of ['example.step','uppercase','example.source',step.sha256,source.sha256,snapshot.tree_sha256])
+      await cards.getByText(value,{exact:true}).waitFor();
+    assert.equal(await cards.getByText(update.sha256).count(),0);
+    assert.doesNotMatch((await cards.allTextContents()).join(''),/assets|private|extension-sources/);
+  });
   const next=await start();
   const two='NEXT-V2'+(depot?'-TWO':'');
   assert.equal(await result(next),'2-'+two);
   assert.equal(next.plan.jobs.convert.step.pin.version,'2.0.0');
-  extension(serverDir,'disable','example.step');
+  if (process.env.SMELTER_RUNS_BROWSER) {
+    await browserRun(next,async page=>{
+      const retry=page.getByRole('button',{name:'Retry pipeline'});
+      await retry.waitFor();
+      extension(serverDir,'disable','example.step');
+      const conflict=page.waitForResponse(r=>r.url().endsWith('/retry') && r.status()===409);
+      await retry.click();
+      await conflict;
+      await page.getByRole('status').getByText(update.sha256).waitFor();
+      await retry.waitFor({state:'hidden'});
+    },'admin');
+  } else extension(serverDir,'disable','example.step');
   await post('pipelines/'+next.pipeline_id+'/retry',409);
   await start(422);
   extension(serverDir,'enable','example.step');
@@ -216,6 +274,32 @@ try {
     if(behavior==='throw')assert.doesNotMatch(JSON.stringify(stopped)+cli('logs',stopped.run_id).text,/private-error-canary/);
     assert.deepEqual(cli('artifacts',stopped.run_id),[]);
   }
+  // Same malformed source and UTF-8/transport boundaries as the unpacked SDK.
+  const invalid=join(dir,'invalid-source.js');
+  writeFileSync(invalid,readFileSync(source.module,'utf8')+'\n'+wrongRevision);
+  install(serverDir,pack('source','2.0.0',invalid),'update');
+  save('game.yml',{...plan,sources:[sources[1]]});
+  await start(422);
+  extension(serverDir,'rollback','example.source');
+  plan.jobs.convert.step.recipe='uppercase';
+  plan.jobs.convert.timeout_secs=30;
+  for (const [i,js] of [textLimit,textOver,frameOver].entries()) {
+    await h.stop(agent);
+    const file=join(dir,'boundary.js');
+    writeFileSync(file,js);
+    const pkg=pack('step','3.0.'+i,file);
+    for (const data of [serverDir,agentDir]) install(data,pkg,'update');
+    agent=h.startAgent();
+    plan.jobs.convert.artifacts=i===2?['one','two','three','four']:['result'];
+    save('game.yml',plan);
+    const p=await start();
+    if (!i) assert.equal(await result(p),'я'.repeat(8192));
+    else {
+      const failed=task(await terminal(p,'failed'));
+      assert.match(failed.reason,i===1?/step output verification failed/:/step extension failed/);
+      assert.deepEqual(cli('artifacts',failed.run_id),[]);
+    }
+  }
   // A corrupt local registry must disable the extensions without disabling
   // ordinary command jobs. Misconfigured workers must not report stale pins.
   await h.stop(agent);
@@ -229,7 +313,11 @@ try {
   writeFileSync(join(serverDir,'extensions.json'),'{bad registry');
   await start(422);
   save('game.yml',{version:1,jobs:{plain:{command:[process.execPath,'--version']}}});
-  await terminal(await start());
+  const plain=await terminal(await start());
+  await browserRun(plain,async page=>{
+    await page.locator('.command').filter({hasText:'--version'}).waitFor();
+    assert.equal(await page.getByTestId('module-pin').count(),0);
+  });
   console.log('M7 source + Git'+(depot?' + Lode':'')+', pinned steps, cancellation, timeout, '+
     (image?'isolated execution':'isolation scheduling')+' passed');
 } finally {

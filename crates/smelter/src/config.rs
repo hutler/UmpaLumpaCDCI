@@ -12,7 +12,7 @@ use serde_yaml_ng::{self as yaml, Mapping, Value};
 use sha2::{Digest, Sha256};
 use smelter_protocol::{EXTENSION_WIRE, Engine, Job, Plan, PullRequest, Shelf, Source, git, lode};
 mod extensions;
-pub use extensions::{check_pins, pin_extensions};
+pub use extensions::{pin_extensions, unavailable_pin};
 
 /// A trigger may pin exactly one mount of an operator-owned project.
 pub enum Pin {

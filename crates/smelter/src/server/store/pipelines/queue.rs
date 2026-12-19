@@ -1,6 +1,9 @@
 //! A read-only view of the scheduler. Never serialize the raw Hello frame:
 //! it may include private checkout URLs and tool locations.
-use super::{Capabilities, Plan, Result, Row, Store, compatible, extension_support, now_ms, unmet};
+use super::{
+    Capabilities, Plan, Result, Row, Store, compatible, extension_support, now_ms, supports_pin,
+    unmet,
+};
 use anyhow::Context;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -24,13 +27,13 @@ fn reasons(slots: &[Slot], job: Option<(&Plan, &str)>, blocked: bool) -> Vec<&'s
     for slot in slots {
         match (job, slot.caps.as_ref()) {
             (Some((plan, name)), Some(c)) if compatible(c, plan) => {
-                if !extension_support(c, plan, &plan.jobs[name]) {
-                    missing.insert("extension");
-                    continue;
-                }
                 let mut failed = unmet(c, &plan.jobs[name].requires).peekable();
                 if failed.peek().is_some() {
                     missing.extend(failed);
+                    continue;
+                }
+                if !slot.draining && !extension_support(c, plan, &plan.jobs[name]) {
+                    missing.insert("extension");
                     continue;
                 }
             }
@@ -139,19 +142,29 @@ impl Store {
             if reasons.contains(&"extension")
                 && let Some((plan, name)) = job
             {
-                // Only expose the required, server-approved identities. Never echo Hello.
-                let missing: BTreeSet<_> = slots
+                // Choose one viable worker. A union over workers can ask for
+                // modules already present on every candidate except one.
+                let job = &plan.jobs[name];
+                let best = slots
                     .iter()
-                    .filter_map(|s| s.caps.as_ref())
-                    .filter(|c| compatible(c, plan))
-                    .flat_map(|c| {
-                        plan.agent_extensions(&plan.jobs[name]).filter(move |pin| {
-                            c.extension_wire != plan.extension_wire || !c.extensions.contains(pin)
-                        })
+                    .filter(|s| !s.draining)
+                    .filter_map(|s| {
+                        let c = s.caps.as_ref()?;
+                        if !compatible(c, plan) || !super::supports(c, &job.requires) {
+                            return None;
+                        }
+                        let pins: BTreeSet<_> = plan
+                            .agent_extensions(job)
+                            .filter(|pin| !supports_pin(c, plan, pin))
+                            .collect();
+                        Some((s, pins))
                     })
-                    .collect();
-                item["missing_extensions"] = json!(missing);
-                item["extension_wire"] = json!(plan.extension_wire);
+                    .min_by_key(|(slot, pins)| (pins.len(), slot.busy));
+                if let Some((slot, pins)) = best {
+                    item["extension_agent_id"] = json!(slot.id);
+                    item["missing_extensions"] = json!(pins);
+                    item["extension_wire"] = json!(plan.extension_wire);
+                }
             }
             waiting.push(item);
         }

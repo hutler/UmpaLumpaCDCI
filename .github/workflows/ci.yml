@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -34,6 +34,31 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --workspace
+      - name: Verify the previous Windows or Linux release for compatibility tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($IsWindows) {
+            $file = 'Smelter-1.1.0-windows-x64.zip'
+            $hash = '9599c22ead2ef4261a835ddf5e1ff0c24997553d2a6b7e54d702a8abda4006b5'
+            $exe = 'smelter.exe'
+          } else {
+            $file = 'Smelter-1.1.0-linux-x64.tar.gz'
+            $hash = '8240c0d721fb66c1328052ee9e4790930b40d8a32d5c8d162cf573fc7e1da2b0'
+            $exe = 'smelter'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'smelter-previous'
+          $archive = Join-Path $env:RUNNER_TEMP $file
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Invoke-WebRequest "https://github.com/hutler/UmpaLumpaCDCI/releases/download/v1.1.0/$file" -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.1.0 archive' }
+          tar -xf $archive -C $dir
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          "SMELTER_BACKUP_110=$(Join-Path $dir $exe)" | Out-File $env:GITHUB_ENV -Append
+          "PREVIOUS_PACKAGE=$dir" | Out-File $env:GITHUB_ENV -Append
+      - run: node tests/extension-history.mjs
+        env:
+          SMELTER_UPGRADE_FROM: ${{ env.PREVIOUS_PACKAGE }}
       - run: node tests/extensions.mjs
       - run: node tests/m7-reports.mjs
       - run: node tests/e2e.mjs
@@ -118,3 +143,9 @@ jobs:
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
+      - name: Verify three installed roles through 1.1.0 upgrade and rollback
+        run: node tests/m6.mjs
+        env:
+          CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
+          SMELTER_TEST_IMAGE: ''
+          SMELTER_UPGRADE_FROM: ${{ env.PREVIOUS_PACKAGE }}

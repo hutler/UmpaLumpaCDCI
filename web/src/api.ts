@@ -21,11 +21,13 @@ export interface Pipeline {
   runs: Run[];
 }
 
+export interface Pin {kind:string; id:string; version:string; sha256:string}
+
 export interface Queue {
   agents: {id:string; busy:boolean; isolation:boolean; os:string; labels:string[];
     draining?:boolean; ready_to_stop?:boolean; attempt_id?:string|null}[];
   waiting: {run_id:string; wait_ms:number; reasons:string[]; extension_wire?:number;
-    missing_extensions?:{kind:string; id:string; version:string; sha256:string}[]}[];
+    extension_agent_id?:string; missing_extensions?:Pin[]}[];
 }
 
 export interface Artifact {
@@ -37,7 +39,7 @@ export interface RunFile extends Artifact {
   run_id: string;
   attempt_id: string;
 }
-export interface Actions {cancel:boolean;retry:boolean;publish:boolean;limited:boolean}
+export interface Actions {cancel:boolean;retry:boolean;publish:boolean;limited:boolean;unavailable_pin?:Pin}
 
 export interface GameReport {
   run_id: string; attempt_id: string;
@@ -61,12 +63,16 @@ export interface ExtensionReport {
 }
 
 export interface Snapshot {
-  jobs?:Record<string,{report?:{artifact:string; extension:string}}>;
+  jobs?:Record<string,{
+    step?:{extension:string; recipe:string; pin?:Pin};
+    report?:{artifact:string; extension:string; pin?:Pin};
+  }>;
   config_hash: string;
   isolated?: boolean;
   engine?: {run_id: string, path: string, sha256: string};
   sources: {
     kind: string, branch: string, revision: string, path: string,
+    pin?:Pin, tree_sha256?:string,
     pr?: {number: number, base: string, head: string, tree: string},
     shelf?: {id: number, version: number},
   }[];

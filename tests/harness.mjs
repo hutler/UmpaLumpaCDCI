@@ -76,7 +76,7 @@ export async function setup(provision) {
     return child;
   }
 
-  function startAgent(label, extra = []) {
+  function startAgent(label, extra = [], executable) {
     const instance = installation?.agents[label || 'trusted'];
     const data = instance?.data ?? (label ? join(dir, 'agent-' + label) : agentDir);
     const args = ['--server', serverUrl, '--data-dir', data, '--ca', join(serverDir, 'cert.pem'), ...extra];
@@ -86,7 +86,7 @@ export async function setup(provision) {
       cli('token', '--out', file);
       args.push('--token-file', file);
     }
-    return start('smelter-agent', args, instance?.path);
+    return start('smelter-agent', args, executable ?? instance?.path);
   }
 
   async function stop(child) {

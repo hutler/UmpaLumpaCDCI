@@ -102,7 +102,9 @@ pub fn pin_extensions(data: &Path, plan: &mut Plan) -> Result<()> {
             report.pin = Some(bind(&report.extension, "report")?);
         }
     }
-    check_pins(data, plan).context(Problem("extension_unavailable", "extension"))?;
+    if unavailable_pin(data, plan)?.is_some() {
+        anyhow::bail!(Problem("extension_unavailable", "extension"));
+    }
     for source in &mut plan.sources {
         if source.extension.is_some() {
             local::resolve(data, source)
@@ -143,6 +145,19 @@ pub(super) fn validate_pins(plan: &Plan) -> Result<()> {
     visit(plan, |pin, _| pin.validate())
 }
 
-pub fn check_pins(data: &Path, plan: &Plan) -> Result<()> {
-    visit(plan, |pin, action| ext::check(data, pin, action))
+/// Return only a pin from this saved plan. Registry contents, paths and
+/// filesystem errors must never be exposed to a caller checking availability.
+pub fn unavailable_pin(data: &Path, plan: &Plan) -> Result<Option<Identity>> {
+    let mut missing = None;
+    let mut checked = std::collections::BTreeSet::new();
+    visit(plan, |pin, action| {
+        if missing.is_none()
+            && checked.insert((pin.clone(), action.to_owned()))
+            && ext::check(data, pin, action).is_err()
+        {
+            missing = Some(pin.clone());
+        }
+        Ok(())
+    })?;
+    Ok(missing)
 }
