@@ -133,7 +133,8 @@ node tests/operations.mjs
 
 Для отдельных проверок Lode установите `lode` и
 `loded` в PATH (или задайте абсолютный путь к серверу в `LODED`). Используется
-временный depot на loopback. CI проверяет SHA-256 пакетов Lode 0.5.3 до распаковки.
+временный depot на loopback. CI проверяет SHA-256 пакетов Lode перед распаковкой.
+На Windows CI использует Lode 0.5.4 для проверки длинных путей, на Linux — 0.5.3.
 
 ```sh
 node tests/lode.mjs

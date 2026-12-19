@@ -74,7 +74,7 @@ pub fn validate(source: &Source) -> Result<()> {
     Ok(())
 }
 
-fn call(server: &str, cwd: Option<&Path>, args: &[&str]) -> Result<Value> {
+fn call(server: &str, workspace: Option<&Path>, args: &[&str]) -> Result<Value> {
     let mut cmd = Command::new("lode");
     // Smelter supports host-scoped saved sessions and token files only.
     cmd.env_remove("LODE_TOKEN");
@@ -87,8 +87,9 @@ fn call(server: &str, cwd: Option<&Path>, args: &[&str]) -> Result<Value> {
             "refusing to forward Lode token to another server"
         );
     }
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
+    if let Some(dir) = workspace {
+        // Windows can reject a long process working directory before Lode starts.
+        cmd.arg("-C").arg(dir);
     }
     let result = cmd
         .args(["--json", "--server", server])
