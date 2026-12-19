@@ -59,7 +59,7 @@ jobs:
       - run: node tests/extension-history.mjs
         env:
           SMELTER_UPGRADE_FROM: ${{ env.PREVIOUS_PACKAGE }}
-      - name: Verify the 1.1.1 agent for mixed-version dispatch
+      - name: Verify 1.1.1 for mixed-version dispatch and upgrade tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -79,6 +79,7 @@ jobs:
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.1.1 archive' }
           tar -xf $archive -C $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
+          "UPGRADE_PACKAGE=$dir" | Out-File $env:GITHUB_ENV -Append
           "SMELTER_OLD_AGENT=$(Join-Path $dir $exe)" | Out-File $env:GITHUB_ENV -Append
       - run: node tests/extensions.mjs
       - run: node tests/sdk-author.mjs
@@ -168,9 +169,9 @@ jobs:
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
-      - name: Verify three installed roles through 1.1.0 upgrade and rollback
+      - name: Verify three installed roles through 1.1.1 upgrade and rollback
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
           SMELTER_TEST_IMAGE: ''
-          SMELTER_UPGRADE_FROM: ${{ env.PREVIOUS_PACKAGE }}
+          SMELTER_UPGRADE_FROM: ${{ env.UPGRADE_PACKAGE }}
