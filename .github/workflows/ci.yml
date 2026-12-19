@@ -79,6 +79,13 @@ jobs:
           tar -xf $archive -C $env:RUNNER_TEMP "$base/lode$suffix" "$base/loded$suffix"
           if ($LASTEXITCODE) { throw 'Lode extraction failed' }
           Join-Path $env:RUNNER_TEMP $base | Out-File $env:GITHUB_PATH -Append
+      - name: Exercise Windows source and install tests with a deep TEMP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = (Join-Path $env:RUNNER_TEMP 'Сборки Windows\Smelter workspace').PadRight(161, 'x')
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          "TEMP=$dir", "TMP=$dir" | Out-File $env:GITHUB_ENV -Append
       - run: node tests/lode.mjs
       - run: node tests/stabilization.mjs
       - run: node tests/m1.mjs --vcs lode

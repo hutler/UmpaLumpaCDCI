@@ -1,7 +1,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -26,6 +26,16 @@ async function freePort() {
   return port;
 }
 
+// MSBuild nests compiler probes below the job directory. Node also has to
+// launch installed EXEs below a 64-character version directory. Use a short
+// per-user root on Windows without changing TEMP/TMP for child tools.
+export function testDirectory(prefix) {
+  const local = process.platform === 'win32' && process.env.LOCALAPPDATA;
+  const temp = tmpdir();
+  const root = local && isAbsolute(local) && local.length < temp.length ? local : temp;
+  return mkdtempSync(join(root, prefix));
+}
+
 export async function setup(provision) {
   const { values } = parseArgs({ options: {
     'bin-dir': { type: 'string' }, vcs: { type: 'string', default: 'git' },
@@ -34,7 +44,7 @@ export async function setup(provision) {
   const file = name => name + (process.platform === 'win32' ? '.exe' : '');
   const listen = '127.0.0.1:' + await freePort();
   const serverUrl = 'https://' + listen;
-  const dir = mkdtempSync(join(tmpdir(), 'smelter test '));
+  const dir = testDirectory('sm test ');
   let installation;
   const bin = name => installation?.programs[name] ?? join(dirBin, file(name));
   let serverDir = join(dir, 'server');

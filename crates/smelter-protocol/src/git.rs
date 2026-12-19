@@ -99,6 +99,8 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
 
 fn git_input(dir: Option<&Path>, args: &[&str], input: Option<&str>) -> Result<String> {
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longpaths=true"]);
     if let Some(path) = dir {
         cmd.current_dir(path);
     }
@@ -184,9 +186,60 @@ pub fn resolve(source: &Source) -> Result<String> {
 
 pub fn sync(source: &Source, cache_dir: &Path, dest: &Path) -> Result<()> {
     validate(source)?;
-    let sha = &source.revision;
-    ensure!(oid(sha), "expected a complete Git object ID");
+    ensure!(oid(&source.revision), "expected a complete Git object ID");
     ensure!(!dest.try_exists()?, "Git destination must be fresh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        // Git for Windows opens repository metadata before core.longpaths
+        // takes effect. Leave room for refs/smelter/<64 hex digits>.lock.
+        let deep = |p: &Path| p.as_os_str().encode_wide().count() + 84 >= 260;
+        if deep(cache_dir) || deep(dest) {
+            return sync_staged(source, cache_dir, dest);
+        }
+    }
+    checkout(source, cache_dir, dest)
+}
+
+// Keep Git's own cwd short. The sync worker owns the cache exclusively until
+// it writes the ready marker. Move the bare repository back even on failure.
+#[cfg(windows)]
+fn sync_staged(source: &Source, cache: &Path, dest: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    fs::create_dir_all(cache)?;
+    ensure!(cache.symlink_metadata()?.is_dir(), "invalid Git cache");
+    fs::create_dir_all(dest.parent().context("missing Git destination parent")?)?;
+    // Keep staging on the agent volume whenever the cache parent is short.
+    let parent = cache.parent().context("missing cache parent")?;
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    let base = if parent.as_os_str().encode_wide().count() <= 150 {
+        parent
+    } else {
+        &local
+    };
+    let scratch = tempfile::Builder::new()
+        .prefix("sm-git-")
+        .tempdir_in(base)?;
+    let objects = scratch.path().join("cache");
+    let tree = scratch.path().join("tree");
+    let hint = "use a short agent data directory on the same volume as LOCALAPPDATA";
+    fs::rename(cache, &objects).context(hint)?;
+    let result = checkout(source, &objects, &tree);
+    if let Err(error) = fs::rename(&objects, cache) {
+        let kept = scratch.keep();
+        return Err(error)
+            .with_context(|| format!("could not restore Git cache from {}", kept.display()));
+    }
+    result?;
+    fs::rename(tree, dest).context(hint)?;
+    Ok(())
+}
+
+fn checkout(source: &Source, cache_dir: &Path, dest: &Path) -> Result<()> {
+    let sha = &source.revision;
     let format = if sha.len() == 64 {
         "--object-format=sha256"
     } else {
@@ -326,6 +379,40 @@ mod tests {
         fs::write(path.join("marker"), "one\n")?;
         git(Some(path), &["add", "marker"])?;
         git(Some(path), &["commit", "-m", "fixture"])?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn long_cache_and_checkout_reuse_pinned_git_objects() -> Result<()> {
+        let root = tempfile::tempdir_in(
+            std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir),
+        )?;
+        let repo = root.path().join("repo");
+        fixture(&repo)?;
+        let mut s = source(repo.to_str().unwrap().into());
+        s.revision = resolve(&s)?;
+        let mut deep = root.path().to_owned();
+        while deep.as_os_str().len() < 260 {
+            deep.push("long path");
+        }
+        let cache = deep.join("кэш");
+        let first = deep.join("checkout");
+        sync(&s, &cache, &first)?;
+        assert_eq!(fs::read_to_string(first.join("marker"))?, "one\n");
+        assert!(cache.join("HEAD").is_file());
+        fs::rename(&repo, root.path().join("offline"))?;
+        fs::write(first.join("marker"), "dirty")?;
+        assert!(sync(&s, &cache, &first).is_err());
+        let mut missing = s.clone();
+        missing.revision = "a".repeat(40);
+        assert!(sync(&missing, &cache, &deep.join("missing")).is_err());
+        assert!(cache.join("HEAD").is_file());
+        let retry = deep.join("retry");
+        sync(&s, &cache, &retry)?;
+        assert_eq!(fs::read_to_string(retry.join("marker"))?, "one\n");
         Ok(())
     }
 

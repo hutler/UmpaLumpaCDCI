@@ -11,16 +11,14 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
-import { until } from './harness.mjs';
+import { testDirectory, until } from './harness.mjs';
 
 const { values } = parseArgs({ options: { 'bin-dir': { type: 'string' } } });
 const bin = resolve(values['bin-dir'] ?? join(import.meta.dirname, '../target/debug'));
@@ -29,7 +27,7 @@ const file = (name) => name + (process.platform === 'win32' ? '.exe' : '');
 const opts = { windowsHide: true, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] };
 const call = (exe, ...args) => execFileSync(exe, args, opts).trim();
 const release = (...args) => call(process.execPath, signer, ...args);
-const temp = mkdtempSync(join(tmpdir(), 'smelter install '));
+const temp = testDirectory('smelter install ');
 const server = join(temp, 'server'),
   agent = join(temp, 'agent'),
   publisher = join(temp, 'publisher');
