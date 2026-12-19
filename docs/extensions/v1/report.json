@@ -1,0 +1,84 @@
+{
+  "manifest": {
+    "manifest_version": 1,
+    "identity": {
+      "id": "example.report",
+      "version": "1.0.0",
+      "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "kind": "report"
+    },
+    "wire": [1],
+    "actions": ["parse"],
+    "permissions": ["report.read"]
+  },
+  "valid": [
+    {"type": "hello", "request": "00000000-0000-4000-8000-000000000013", "wire": [1], "required": ["parse"]},
+    {
+      "type": "ready",
+      "request": "00000000-0000-4000-8000-000000000013",
+      "wire": 1,
+      "identity": {
+        "id": "example.report",
+        "version": "1.0.0",
+        "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "kind": "report"
+      },
+      "supports": ["parse"]
+    },
+    {
+      "type": "execute",
+      "request": "00000000-0000-4000-8000-000000000013",
+      "action": "parse",
+      "timeout_ms": 30000,
+      "input": {
+        "report": {
+          "run_id": "00000000-0000-4000-8000-000000000001",
+          "attempt_id": "00000000-0000-4000-8000-000000000002",
+          "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "bytes": 256
+        }
+      }
+    },
+    {"type": "progress", "request": "00000000-0000-4000-8000-000000000013", "percent": 50, "stage": "processing"},
+    {
+      "type": "result",
+      "request": "00000000-0000-4000-8000-000000000013",
+      "action": "parse",
+      "output": {
+        "passed": 12,
+        "failed": 1,
+        "skipped": 0,
+        "evidence": [
+          {
+            "run_id": "00000000-0000-4000-8000-000000000001",
+            "attempt_id": "00000000-0000-4000-8000-000000000002",
+            "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "bytes": 256
+          }
+        ]
+      }
+    }
+  ],
+  "invalid": {
+    "replace": 4,
+    "frame": {
+      "type": "result",
+      "request": "00000000-0000-4000-8000-000000000013",
+      "action": "parse",
+      "output": {
+        "passed": 12,
+        "failed": 1,
+        "skipped": 0,
+        "evidence": [
+          {
+            "run_id": "00000000-0000-4000-8000-000000000001",
+            "attempt_id": "00000000-0000-4000-8000-000000000555",
+            "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "bytes": 256
+          }
+        ]
+      }
+    },
+    "expect": "foreign_attempt"
+  }
+}

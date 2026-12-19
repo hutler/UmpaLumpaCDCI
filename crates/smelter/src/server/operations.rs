@@ -49,12 +49,26 @@ fn regular(path: &Path) -> Result<fs::Metadata> {
     Ok(meta)
 }
 
+fn require_new(dest: &Path) -> Result<()> {
+    match dest.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+        Ok(_) => anyhow::bail!("destination must be new"),
+    }
+}
+
+// tempfile wraps creation errors with the full private staging path.
+fn temp_error(err: io::Error) -> io::Error {
+    if err.raw_os_error().is_some() {
+        err
+    } else {
+        err.kind().into()
+    }
+}
+
 fn stage(source: &Path, dest: &Path) -> Result<TempDir> {
     ensure!(regular(source)?.is_dir(), "expected a directory");
-    ensure!(
-        matches!(dest.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound),
-        "destination must be new"
-    );
+    require_new(dest)?;
     let absolute = std::path::absolute(dest)?;
     let parent = absolute
         .parent()
@@ -64,7 +78,7 @@ fn stage(source: &Path, dest: &Path) -> Result<TempDir> {
         !parent.starts_with(source.canonicalize()?),
         "destination inside source"
     );
-    let tmp = tempfile::tempdir_in(parent)?;
+    let tmp = tempfile::tempdir_in(parent).map_err(temp_error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -81,10 +95,38 @@ fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// Windows rejects a directory rename while even a shareable child file
+// is open (5) or the directory itself is locked (32). Retry only this
+// local rename, never the copy, migrations or token rotation.
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path, mut wait: impl FnMut(std::time::Duration)) -> Result<()> {
+    let mut delays = [20, 40, 80, 160, 320].into_iter();
+    loop {
+        require_new(to)?;
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if matches!(err.raw_os_error(), Some(5 | 32))
+                    && let Some(ms) = delays.next()
+                {
+                    wait(std::time::Duration::from_millis(ms));
+                    continue;
+                }
+                return Err(err.into());
+            }
+        }
+    }
+}
+
 fn activate(tmp: TempDir, path: &Path) -> Result<()> {
     sync_dir(tmp.path())?;
-    ensure!(!path.try_exists()?, "destination exists");
-    fs::rename(tmp.path(), path)?;
+    #[cfg(windows)]
+    rename_new(tmp.path(), path, std::thread::sleep)?;
+    #[cfg(not(windows))]
+    {
+        require_new(path)?;
+        fs::rename(tmp.path(), path)?;
+    }
     sync_dir(
         std::path::absolute(path)?
             .parent()
@@ -207,7 +249,7 @@ async fn validate(data: &Path, files: &Inventory) -> Result<()> {
     for id in logs {
         ensure!(
             files.contains_key(&format!("logs/{id}.log")),
-            "missing completed log for {id}"
+            "missing completed log"
         );
     }
     if sqlx::query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'")
@@ -224,7 +266,7 @@ async fn validate(data: &Path, files: &Inventory) -> Result<()> {
                 files
                     .get(&format!("artifacts/{sha}"))
                     .is_some_and(|e| e.sha256 == sha && size >= 0 && e.size == size as u64),
-                "artifact missing or damaged: {sha}"
+                "artifact missing or damaged"
             );
         }
     }
@@ -323,7 +365,7 @@ async fn revoke(data: &Path, restoring: bool) -> Result<Value> {
             .rows_affected();
     let mut staged = vec![];
     for name in ROLE_TOKENS {
-        let mut token = NamedTempFile::new_in(data)?;
+        let mut token = NamedTempFile::new_in(data).map_err(temp_error)?;
         token.write_all(secret().as_bytes())?;
         token.as_file().sync_all()?;
         staged.push((token, data.join(name)));
@@ -356,24 +398,38 @@ pub(crate) async fn rotate(data: &Path) -> Result<Value> {
 }
 
 pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Value> {
-    let tmp = stage(from, data)?;
+    let tmp = stage(from, data).context("restore: prepare destination")?;
     let input = from.join("data");
-    ensure!(regular(&input)?.is_dir(), "missing backup payload");
+    ensure!(
+        regular(&input)
+            .context("restore: inspect payload")?
+            .is_dir(),
+        "restore: missing backup payload"
+    );
     let path = from.join("manifest.json");
-    ensure!(regular(&path)?.is_file(), "missing backup manifest");
+    ensure!(
+        regular(&path)
+            .context("restore: inspect manifest")?
+            .is_file(),
+        "restore: missing backup manifest"
+    );
     let mut hash = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut hash)?;
+    let mut manifest_file = File::open(path).context("restore: open manifest")?;
+    io::copy(&mut manifest_file, &mut hash).context("restore: read manifest")?;
+    drop(manifest_file);
     ensure!(
         hex::encode(hash.finalize()).eq_ignore_ascii_case(sha256),
-        "wrong manifest SHA-256"
+        "restore: wrong manifest SHA-256"
     );
-    walk(&input, Some(tmp.path()), u64::MAX, false)?;
-    let files = walk(tmp.path(), None, u64::MAX, false)?;
+    walk(&input, Some(tmp.path()), u64::MAX, false).context("restore: copy payload")?;
+    let files = walk(tmp.path(), None, u64::MAX, false).context("restore: hash staged files")?;
     ensure!(
         hex::encode(Sha256::digest(manifest(&files)?)).eq_ignore_ascii_case(sha256),
-        "backup files differ from manifest"
+        "restore: backup files differ from manifest"
     );
-    validate(tmp.path(), &files).await?;
+    validate(tmp.path(), &files)
+        .await
+        .context("restore: validate database and inventory")?;
     let mut disabled = vec![];
     for name in [
         "events.json",
@@ -384,28 +440,54 @@ pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Va
         "deploy.json",
     ] {
         let path = tmp.path().join(name);
-        if path.try_exists()? {
+        if path
+            .try_exists()
+            .context("restore: inspect configuration")?
+        {
             let target = tmp.path().join(format!("{name}.disabled"));
             ensure!(
-                !target.try_exists()?,
-                "disabled configuration already exists for {name}"
+                !target
+                    .try_exists()
+                    .context("restore: inspect disabled configuration")?,
+                "restore: disabled configuration already exists for {name}"
             );
-            fs::rename(path, target)?;
+            fs::rename(path, target).context("restore: disable external configuration")?;
             disabled.push(name);
         }
     }
-    let mut report = revoke(tmp.path(), true).await?;
+    let mut report = revoke(tmp.path(), true)
+        .await
+        .context("restore: revoke access and pending work")?;
     // Exercise the real migrations before publishing the directory. All
     // pending attempts have already been stopped, so this cannot retry work.
-    let store = Store::open(tmp.path()).await?;
+    let store = Store::open(tmp.path())
+        .await
+        .context("restore: migrate database")?;
     // Re-enabling a catalog must never resurrect permission from a backup.
     // Store::open installs the journal even for backups predating deployments.
-    super::deployments::restore(&store).await?;
-    store.pool.close().await;
+    let revoked = super::deployments::restore(&store).await;
+    let closed = close_writer(&store.pool).await;
+    drop(store);
+    revoked.context("restore: revoke pending deployments")?;
+    closed.context("restore: close migrated database")?;
     report["disabled"] = json!(disabled);
-    activate(tmp, data)?;
+    activate(tmp, data).context("restore: activate staged directory")?;
     Ok(report)
 }
+
+// The final transaction returns the single writer asynchronously. In
+// SQLx 0.8 the return task can pass its closed check before pool.close(),
+// then enqueue an idle connection after the pool's final drain. Reacquire
+// that writer and wait for SQLite shutdown before publishing the directory.
+// Store's two lazy read pools are never used by offline migrations.
+async fn close_writer(pool: &sqlx::SqlitePool) -> Result<()> {
+    pool.acquire().await?.close().await?;
+    pool.close().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod activation_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,81 @@
+{
+  "manifest": {
+    "manifest_version": 1,
+    "identity": {
+      "id": "example.step",
+      "version": "1.0.0",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "kind": "step"
+    },
+    "wire": [1],
+    "actions": ["run"],
+    "permissions": ["workspace.read", "output.write"]
+  },
+  "valid": [
+    {"type": "hello", "request": "00000000-0000-4000-8000-000000000012", "wire": [1], "required": ["run"]},
+    {
+      "type": "ready",
+      "request": "00000000-0000-4000-8000-000000000012",
+      "wire": 1,
+      "identity": {
+        "id": "example.step",
+        "version": "1.0.0",
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "kind": "step"
+      },
+      "supports": ["run"]
+    },
+    {
+      "type": "execute",
+      "request": "00000000-0000-4000-8000-000000000012",
+      "action": "run",
+      "timeout_ms": 30000,
+      "input": {
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "attempt_id": "00000000-0000-4000-8000-000000000002",
+        "input": {
+          "run_id": "00000000-0000-4000-8000-000000000005",
+          "attempt_id": "00000000-0000-4000-8000-000000000006",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bytes": 32768
+        },
+        "recipe": "compress"
+      }
+    },
+    {"type": "progress", "request": "00000000-0000-4000-8000-000000000012", "percent": 50, "stage": "processing"},
+    {
+      "type": "result",
+      "request": "00000000-0000-4000-8000-000000000012",
+      "action": "run",
+      "output": {
+        "exit_code": 0,
+        "outputs": [
+          {
+            "name": "bundle",
+            "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+            "bytes": 512
+          }
+        ]
+      }
+    }
+  ],
+  "invalid": {
+    "replace": 4,
+    "frame": {
+      "type": "result",
+      "request": "00000000-0000-4000-8000-000000000012",
+      "action": "run",
+      "output": {
+        "exit_code": 0,
+        "outputs": [
+          {
+            "name": "../unexpected",
+            "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+            "bytes": 512
+          }
+        ]
+      }
+    },
+    "expect": "invalid_frame"
+  }
+}

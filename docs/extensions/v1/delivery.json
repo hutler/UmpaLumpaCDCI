@@ -1,0 +1,65 @@
+{
+  "manifest": {
+    "manifest_version": 1,
+    "identity": {
+      "id": "example.delivery",
+      "version": "1.0.0",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "kind": "delivery"
+    },
+    "wire": [1],
+    "actions": ["preview", "prepare", "publish", "verify", "reconcile", "rollback"],
+    "permissions": ["package.read", "receipt.read", "receiver.write"]
+  },
+  "valid": [
+    {"type": "hello", "request": "00000000-0000-4000-8000-000000000010", "wire": [1], "required": ["publish"]},
+    {
+      "type": "ready",
+      "request": "00000000-0000-4000-8000-000000000010",
+      "wire": 1,
+      "identity": {
+        "id": "example.delivery",
+        "version": "1.0.0",
+        "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "kind": "delivery"
+      },
+      "supports": ["preview", "prepare", "publish", "verify", "reconcile", "rollback"]
+    },
+    {
+      "type": "execute",
+      "request": "00000000-0000-4000-8000-000000000010",
+      "action": "publish",
+      "timeout_ms": 30000,
+      "input": {
+        "artifact": {
+          "run_id": "00000000-0000-4000-8000-000000000001",
+          "attempt_id": "00000000-0000-4000-8000-000000000002",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bytes": 32768
+        },
+        "target": "office",
+        "scope": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "assignment": "00000000-0000-4000-8000-000000000003",
+        "profile": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "operation": "00000000-0000-4000-8000-000000000004"
+      }
+    },
+    {"type": "progress", "request": "00000000-0000-4000-8000-000000000010", "percent": 50, "stage": "processing"},
+    {
+      "type": "result",
+      "request": "00000000-0000-4000-8000-000000000010",
+      "action": "publish",
+      "output": {"remote_id": "qa-872", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    }
+  ],
+  "invalid": {
+    "replace": 4,
+    "frame": {
+      "type": "result",
+      "request": "00000000-0000-4000-8000-000000000010",
+      "action": "publish",
+      "output": {"remote_id": "qa-872", "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}
+    },
+    "expect": "receipt_mismatch"
+  }
+}

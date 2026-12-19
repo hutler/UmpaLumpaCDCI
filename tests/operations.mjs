@@ -119,13 +119,20 @@ try {
   assert.ok(snap.files>5 && snap.bytes>500);
   assert.throws(()=>cli('backup','--out',snapshot),/must be new/);
   const restore = (hash=snap.sha256)=>cli('restore','--from',snapshot,'--sha256',hash);
-  assert.throws(()=>restore(),/must be new/);
+  const failure = (pattern, hash) => assert.throws(()=>restore(hash), err=>{
+    const message = err.stderr.toString();
+    assert.match(message,pattern);
+    for (const secret of [dir,snapshot,serverDir,...oldKeys]) assert.ok(!message.includes(secret));
+    return true;
+  });
+  failure(/restore: prepare destination[\s\S]*must be new/);
   renameSync(serverDir,join(dir,'old-server'));
-  assert.throws(()=>restore('0'.repeat(64)),/manifest SHA/);
+  failure(/restore: wrong manifest SHA/,'0'.repeat(64));
+  assert.ok(!existsSync(serverDir));
   const blob=join(snapshot,'data','artifacts',assignment.sha256);
   const bytes=readFileSync(blob);
   writeFileSync(blob,'damage');
-  assert.throws(()=>restore(),/differ from manifest/);
+  failure(/restore: backup files differ from manifest/);
   assert.ok(!existsSync(serverDir));
   writeFileSync(blob,bytes);
   const restored = restore();
