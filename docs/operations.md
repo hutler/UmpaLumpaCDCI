@@ -133,8 +133,9 @@ smelter --data-dir "$HOME/SmelterServer/data" restore --from /mnt/backup/server-
   Повторных попыток при восстановлении нет, даже для `safe_retry`.
 - Ожидающие отправки статусов помечаются `superseded`, необработанные
   события пропускаются. Счётчики `stopped`, `checks` и `events` показывают
-  затронутые записи. Файлы `events.json`, `publishers.json`, `ai.json` и
-  `steam.json` при наличии получают суффикс `.disabled`. Совпадение с уже
+  затронутые записи. Файлы `events.json`, `publishers.json`, `ai.json`,
+  `steam.json`, `destinations.json` и `deploy.json` при наличии получают
+  суффикс `.disabled`. Совпадение с уже
   существующим именем вызывает ошибку. Внешний издатель работает отдельно.
 - Токены ролей заменяются, регистрационные и агентские токены отзываются.
   В ответе видны только количества `roles`, `agents` и `enrollments`.

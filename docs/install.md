@@ -104,10 +104,11 @@ export PATH="$(dirname "$worker"):$PATH"
 обладают правами исполнителя, для недоверенного кода требуется
 [изоляция](sources.md).
 
-Для Steam установите `--component publisher` в отдельный закрытый каталог
+Для [доставки в Steam и папки](deploy.md) установите `--component publisher` в отдельный закрытый каталог
 на доверенной машине. В его `data` перенесите из каталога сервера только
 `cert.pem` и `publisher.token`. Команда `path` вернёт путь к клиенту
-`smelter` для вызова `--data-dir …/data --role publisher steam …`.
+`smelter` для вызова `--data-dir …/data --role publisher deploy …`.
+Для прежнего режима Steam используйте `steam` вместо `deploy`.
 Храните настройки Steam и журнал публикации отдельно от заданий сборки.
 
 ## Обновление и откат
