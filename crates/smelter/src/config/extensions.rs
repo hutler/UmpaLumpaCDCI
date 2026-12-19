@@ -42,6 +42,12 @@ pub(super) fn validate_source(src: &Source) -> Result<()> {
 }
 
 pub(super) fn validate_revision(src: &Source) -> Result<()> {
+    if let Some(binding) = &src.provider {
+        ensure!(
+            local::snapshot_binding(binding).is_some() && local::snapshot_revision(&src.revision),
+            "expected a frozen snapshot provider and index"
+        );
+    }
     ensure!(
         local::revision(&src.revision)
             && src.tree_sha256.len() == 64
@@ -73,20 +79,16 @@ pub(super) fn validate_step(job: &Job, step: &StepSpec) -> Result<()> {
 }
 
 /// Use the same version for every occurrence of an ID in the snapshot.
-pub fn pin_extensions(data: &Path, plan: &mut Plan) -> Result<()> {
+pub fn pin_extensions(data: &Path, plan: &mut Plan, project: &str) -> Result<()> {
     if !plan.has_extensions() {
         return Ok(());
     }
-    let mut pins = std::collections::BTreeMap::<String, Identity>::new();
-    let mut bind = |id: &str, kind: &str| -> Result<Identity> {
-        if let Some(pin) = pins.get(id) {
-            ensure!(pin.kind == kind, "extension kind mismatch");
-            return Ok(pin.clone());
-        }
-        let pin =
-            ext::active(data, id, kind).context(Problem("extension_unavailable", "extension"))?;
-        pins.insert(id.to_owned(), pin.clone());
-        Ok(pin)
+    let registry =
+        ext::Snapshot::load(data).context(Problem("extension_unavailable", "extension"))?;
+    let bind = |id: &str, kind: &str| -> Result<Identity> {
+        registry
+            .active(id, kind)
+            .context(Problem("extension_unavailable", "extension"))
     };
     plan.extension_wire = Some(EXTENSION_WIRE);
     for source in &mut plan.sources {
@@ -102,12 +104,14 @@ pub fn pin_extensions(data: &Path, plan: &mut Plan) -> Result<()> {
             report.pin = Some(bind(&report.extension, "report")?);
         }
     }
-    if unavailable_pin(data, plan)?.is_some() {
+    if missing_pin(Some(&registry), plan)?.is_some() {
         anyhow::bail!(Problem("extension_unavailable", "extension"));
     }
+    // Execution must check the live registry again, including revocations.
+    drop(registry);
     for source in &mut plan.sources {
         if source.extension.is_some() {
-            local::resolve(data, source)
+            local::resolve(data, source, project)
                 .context(Problem("extension_resolution", "sources.extension"))?;
         }
     }
@@ -148,12 +152,20 @@ pub(super) fn validate_pins(plan: &Plan) -> Result<()> {
 /// Return only a pin from this saved plan. Registry contents, paths and
 /// filesystem errors must never be exposed to a caller checking availability.
 pub fn unavailable_pin(data: &Path, plan: &Plan) -> Result<Option<Identity>> {
+    let registry = plan
+        .has_extensions()
+        .then(|| ext::Snapshot::load(data).ok())
+        .flatten();
+    missing_pin(registry.as_ref(), plan)
+}
+
+fn missing_pin(registry: Option<&ext::Snapshot>, plan: &Plan) -> Result<Option<Identity>> {
     let mut missing = None;
     let mut checked = std::collections::BTreeSet::new();
     visit(plan, |pin, action| {
         if missing.is_none()
             && checked.insert((pin.clone(), action.to_owned()))
-            && ext::check(data, pin, action).is_err()
+            && registry.is_none_or(|snapshot| snapshot.check(pin, action).is_err())
         {
             missing = Some(pin.clone());
         }

@@ -37,6 +37,7 @@ pub(super) async fn routes(dir: &Path, store: &Store) -> anyhow::Result<Router<S
     activate(store, &catalog, "catalog_changed").await?;
     Ok(Router::new()
         .route("/deployments", get(list).post(change))
+        .route("/extensions", get(super::projects::overview))
         .route("/deployments/history", get(history))
         .layer(Extension(catalog)))
 }
@@ -405,8 +406,8 @@ fn report<'a>(cmd: &'a Command, state: &TargetState) -> Result<Transition<'a>, E
     let status = cmd.status.as_deref().ok_or(INVALID)?;
     let reason = cmd.reason.as_deref();
     if let Some(remote) = cmd.remote_id.as_deref() {
-        if state.target.extension.is_some()
-            && (Some(remote) != cmd.operation.as_deref()
+        if let Some(extension) = &state.target.extension
+            && (!extension.accepts_receipt(remote, cmd.operation.as_deref())
                 || !matches!(
                     (status, state.phase.as_deref()),
                     ("uploaded", Some("sending")) | ("reconciled", Some("sending" | "uncertain"))

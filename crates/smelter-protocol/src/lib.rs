@@ -11,6 +11,7 @@ pub mod extensions;
 pub mod git;
 pub mod lode;
 mod pipeline;
+pub mod resources;
 pub use pipeline::*;
 
 /// Both sides check this during the HTTP upgrade, before any assignment.
@@ -92,10 +93,16 @@ pub struct LogChunk {
     pub eof: bool,
 }
 
+pub const MAX_AGENT_MESSAGE: usize = 1024 * 1024;
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMessage {
     Hello {
+        capabilities: Capabilities,
+    },
+    /// Only in response to RefreshExtensions. Same encoded overhead as Hello.
+    Ready {
         capabilities: Capabilities,
     },
     Heartbeat,
@@ -115,6 +122,8 @@ pub enum AgentMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     Heartbeat,
+    RefreshExtensions,
+    ReleaseExtensions,
     Assign {
         run_id: String,
         job_id: String,

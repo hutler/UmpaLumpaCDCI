@@ -312,8 +312,25 @@ async fn pinned_steps_require_exact_worker_and_never_repeat_after_loss() -> Resu
         db.report(&worker, Some(&wrong)).await?;
         assert!(db.assign(&worker).await?.is_none());
     }
+    let mut negotiated = caps.clone();
+    negotiated.extension_registry = Some(smelter_protocol::ExtensionRegistry {
+        revision: "1".repeat(64),
+        status: ExtensionStatus::Ready,
+        source_provider: true,
+    });
+    db.report(&worker, Some(&negotiated)).await?;
+    assert!(matches!(
+        db.dispatch(&worker, false).await?,
+        Dispatch::Refresh
+    ));
+    negotiated.extensions.clear();
+    db.report(&worker, Some(&negotiated)).await?;
+    assert!(matches!(db.dispatch(&worker, true).await?, Dispatch::Idle));
+    // An M7 agent has no challenge support and must still handle legacy pins.
     db.report(&worker, Some(&caps)).await?;
-    let task = db.assign(&worker).await?.unwrap();
+    let Dispatch::Assign(task) = db.dispatch(&worker, false).await? else {
+        panic!("legacy agent not assigned")
+    };
     let assignment = db.assignment(&task.run_id).await?.unwrap();
     assert_eq!(assignment.step.unwrap().pin, Some(pin));
     db.lost(&task.attempt_id.unwrap()).await?;
@@ -323,6 +340,31 @@ async fn pinned_steps_require_exact_worker_and_never_repeat_after_loss() -> Resu
     assert_eq!(saved.runs.len(), 2);
     db.pool.close().await;
     Ok(())
+}
+
+#[test]
+fn snapshot_source_requires_explicit_support() {
+    let mut spec = plan(&[("compile", &[])]);
+    spec.sources.push(Source {
+        kind: "extension".into(),
+        provider: Some("snapshot".into()),
+        ..Default::default()
+    });
+    let mut agent = Capabilities {
+        m2: true,
+        ..Default::default()
+    };
+    assert!(!compatible(&agent, &spec));
+    agent.extension_registry = Some(smelter_protocol::ExtensionRegistry {
+        revision: "c".repeat(64),
+        status: ExtensionStatus::Ready,
+        source_provider: false,
+    });
+    assert!(!compatible(&agent, &spec));
+    agent.extension_registry.as_mut().unwrap().source_provider = true;
+    assert!(compatible(&agent, &spec));
+    agent.extension_registry.as_mut().unwrap().status = ExtensionStatus::Invalid;
+    assert!(!compatible(&agent, &spec));
 }
 
 #[tokio::test]

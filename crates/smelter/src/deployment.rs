@@ -39,8 +39,29 @@ impl Provider {
 pub struct External {
     pub identity: smelter_protocol::extensions::Identity,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub build_receiver: bool,
 }
 impl External {
+    pub fn destination(&self, id: &str) -> String {
+        let kind = if self.build_receiver {
+            "build receiver"
+        } else {
+            "external"
+        };
+        format!("{kind} / {id}")
+    }
+    pub fn accepts_receipt(&self, remote: &str, operation: Option<&str>) -> bool {
+        operation.is_some_and(|op| {
+            if self.build_receiver {
+                remote != op
+                    && uuid::Uuid::parse_str(remote)
+                        .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == remote)
+            } else {
+                remote == op
+            }
+        })
+    }
     pub fn profile(&self, id: &str, project: &str) -> Result<String> {
         fingerprint(&("external", self, id, project))
     }
@@ -76,9 +97,11 @@ impl Target {
     /// An implementation update can finish an old operation only at the same receiver.
     pub fn historical(&self, original: External) -> Result<Self> {
         ensure!(
-            self.extension.as_ref().is_some_and(
-                |ext| ext.identity.id == original.identity.id && ext.scope == original.scope
-            ),
+            self.extension
+                .as_ref()
+                .is_some_and(|ext| ext.identity.id == original.identity.id
+                    && ext.scope == original.scope
+                    && ext.build_receiver == original.build_receiver),
             "extension or receiver changed"
         );
         original.identity.validate()?;
@@ -180,7 +203,7 @@ impl Catalog {
                         && t.id.bytes().all(|b| b.is_ascii_lowercase()
                             || b.is_ascii_digit()
                             || matches!(b, b'_' | b'-'))
-                        && t.destination == format!("external / {}", t.id)
+                        && t.destination == ext.destination(&t.id)
                         && t.fingerprint == ext.profile(&t.id, &t.project)?,
                     "invalid external delivery profile"
                 );

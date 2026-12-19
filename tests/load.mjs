@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {readFileSync, statfsSync, statSync, writeFileSync} from 'node:fs';
+import {mkdirSync, readFileSync, statfsSync, statSync, writeFileSync} from 'node:fs';
 import {Agent, request} from 'node:https';
 import * as os from 'node:os';
 import {join} from 'node:path';
@@ -12,8 +12,10 @@ import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {setup, until} from './harness.mjs';
 import {logTiming} from './fixtures/log-timing.mjs';
+import {registry} from './fixtures/registry.mjs';
 
 const workers=50, history=100_000, count=20, pollMs=25;
+const registryVersions=process.env.SMELTER_BENCH_EXTENSIONS==='1'?32:0;
 const round=n=>Math.round(n*100)/100;
 const mb=bytes=>round(bytes/1e6);
 function stats(samples) {
@@ -123,6 +125,16 @@ async function connected() {
   try {
     const q=db.prepare('SELECT count(*) n FROM agents WHERE capabilities IS NOT NULL');
     await until(()=>q.get().n===workers,60000);
+    const caps=db.prepare("SELECT capabilities FROM agents WHERE capabilities IS NOT NULL").all();
+    for (const {capabilities} of caps) {
+      const current=JSON.parse(capabilities);
+      assert.equal(current.extensions?.length ?? 0,registryVersions);
+      assert.equal(current.extension_registry?.status,'ready');
+    }
+    return {
+      capabilityBytes:caps.reduce((n,r)=>n+Buffer.byteLength(r.capabilities),0),
+      registeredDbMB:mb(db.prepare('PRAGMA page_count').get().page_count * db.prepare('PRAGMA page_size').get().page_size),
+    };
   } finally { db.close(); }
 }
 
@@ -206,15 +218,23 @@ try {
   const report={os:os.version(),kernel:os.release(),arch:os.arch(),cpu:os.cpus()[0].model.trim(),
     logical:os.availableParallelism(),ramMB:mb(os.totalmem()),node:process.version,
     smelter:execFileSync(bin('smelter'),['--version'],{encoding:'utf8',windowsHide:true}).trim(),
-    workers,history,pollMs};
+    workers,history,pollMs,registryVersions};
   await h.stop(await h.startServer());
   seed(dbFile);
   report.dbMB=mb(statSync(dbFile).size);
   report.bootMs=await timed(launch);
   const agents=[];
+  if (registryVersions) {
+    const bytes=registry('step',registryVersions);
+    for (let i=0;i<workers;i++) {
+      const data=join(dir,'agent-load-'+i);
+      mkdirSync(data);
+      writeFileSync(join(data,'extensions.json'),bytes);
+    }
+  }
   report.connectMs=await timed(async()=>{
     for (let i=0;i<workers;i++) agents.push(h.startAgent('load-'+i));
-    await connected();
+    Object.assign(report,await connected());
   });
   await sleep(2500);
   report.idleMB=memory(server,agents);

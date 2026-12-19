@@ -2,6 +2,7 @@
 //! The module receives metadata only. The host reads and hashes the actual bytes.
 use super::Source;
 use crate::extensions;
+use crate::resources::{Role, SourceGrant};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -15,6 +16,8 @@ use std::{
 
 const SOURCE_LIMIT: usize = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
+mod snapshot;
+pub use snapshot::{snapshot_binding, snapshot_revision};
 
 pub fn name(s: &str) -> bool {
     s.len() <= 64
@@ -158,37 +161,67 @@ impl Tree {
             files: BTreeMap::new(),
         };
         tree.scan(&root.join(id), "", stage, 0)?;
+        Ok(tree.hash())
+    }
+
+    fn hash(&self) -> String {
         let mut sha = Sha256::new();
-        for (path, (size, digest)) in tree.files {
+        for (path, (size, digest)) in &self.files {
             sha.update((path.len() as u32).to_be_bytes());
             sha.update(path.as_bytes());
-            sha.update((size as u64).to_be_bytes());
+            sha.update((*size as u64).to_be_bytes());
             sha.update(digest);
         }
-        Ok(format!("{:x}", sha.finalize()))
+        format!("{:x}", sha.finalize())
     }
 }
 
 /// Called once per new project snapshot. Never called by retries.
-pub fn resolve(data: &Path, source: &mut Source) -> Result<()> {
+pub fn resolve(data: &Path, source: &mut Source, project: &str) -> Result<()> {
     let pin = source.pin.as_ref().context("missing source pin")?;
     ensure!(token(&source.branch), "invalid source ref");
-    let dir = root(data, &source.url)?;
+    let grant = match source.provider.as_deref() {
+        None => None,
+        Some("snapshot") => Some(SourceGrant::open(
+            data,
+            Role::Server,
+            project,
+            &source.url,
+            pin,
+        )?),
+        _ => anyhow::bail!("unexpected source provider"),
+    };
+    let dir = match &grant {
+        Some(grant) => grant.root().to_owned(),
+        None => root(data, &source.url)?,
+    };
     let refs = dir.join("refs");
     ensure!(metadata(&refs)?.is_dir(), "invalid source refs");
     let bytes = read(&refs.join(&source.branch), 130)?;
     let id = std::str::from_utf8(&bytes)?.trim_end_matches(['\n', '\r']);
-    let digest = Tree::digest(&dir, id, None)?;
+    let digest = if grant.is_some() {
+        snapshot::index(&dir, id)?.hash()
+    } else {
+        Tree::digest(&dir, id, None)?
+    };
     let resource = json!({"revision":id,"tree_sha256":digest});
     let output = extensions::invoke_blocking(
         data,
         pin,
         "resolve",
         json!({"source":source.url,"ref":source.branch}),
-        resource.clone(),
+        if grant.is_some() {
+            json!({"refs":{(source.branch.as_str()):resource}})
+        } else {
+            resource.clone()
+        },
         TIMEOUT,
     )?;
     ensure!(output == resource, "source resolution mismatch");
+    if let Some(grant) = grant {
+        grant.check()?;
+        source.provider = Some(format!("snapshot:{project}:{}", grant.fingerprint()));
+    }
     source.revision = id.to_owned();
     source.tree_sha256 = digest;
     Ok(())
@@ -207,6 +240,18 @@ pub async fn stage(
         pin.kind == "source" && source.extension.as_ref() == Some(&pin.id),
         "wrong source pin"
     );
+    let grant = if let Some(binding) = &source.provider {
+        let (project, fingerprint) =
+            snapshot_binding(binding).context("invalid provider binding")?;
+        let grant = SourceGrant::open(data, Role::Agent, project, &source.url, pin)?;
+        ensure!(
+            grant.fingerprint() == fingerprint,
+            "source binding mismatch"
+        );
+        Some(grant)
+    } else {
+        None
+    };
     let input = json!({"source":source.url,"revision":source.revision,"tree_sha256":source.tree_sha256,
         "run_id":run,"attempt_id":attempt});
     let resource = json!({"revision":source.revision,"tree_sha256":source.tree_sha256});
@@ -217,10 +262,16 @@ pub async fn stage(
     let name = source.url.clone();
     let expected = source.tree_sha256.clone();
     tokio::task::spawn_blocking(move || {
-        let dir = root(&data, &name)?;
         let stage = tempfile::tempdir_in(&data)?;
-        let hash = Tree::digest(&dir, &id, Some(stage.path()))?;
-        ensure!(hash == expected, "source tree hash mismatch");
+        if let Some(grant) = grant {
+            grant.check()?;
+            snapshot::materialize(grant.root(), &id, &expected, stage.path())?;
+            grant.check()?;
+        } else {
+            let dir = root(&data, &name)?;
+            let hash = Tree::digest(&dir, &id, Some(stage.path()))?;
+            ensure!(hash == expected, "source tree hash mismatch");
+        }
         Ok(stage)
     })
     .await?

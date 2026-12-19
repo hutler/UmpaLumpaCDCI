@@ -15,6 +15,10 @@ use std::{
 #[derive(Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum SettingsKind {
+    BuildReceiver {
+        identity: smelter_protocol::extensions::Identity,
+        directory: PathBuf,
+    },
     External {
         identity: smelter_protocol::extensions::Identity,
         directory: PathBuf,
@@ -43,7 +47,7 @@ impl SettingsKind {
                     "steam_profile_missing"
                 }
             }
-            Self::External { .. } => "external_profile_invalid",
+            Self::External { .. } | Self::BuildReceiver { .. } => "external_profile_invalid",
             Self::Folder { directory } => {
                 if directory.is_absolute() && directory.is_dir() {
                     "folder_overlap"
@@ -103,18 +107,25 @@ fn receiver(dir: &Path, directory: &Path) -> Result<PathBuf> {
 
 pub(super) fn route(dir: &Path, spec: Local) -> Result<Route> {
     let mut extension = None;
+    let build_receiver = matches!(&spec.adapter, SettingsKind::BuildReceiver { .. });
     let (adapter, provider, destination, identity): (Box<dyn Adapter>, _, _, _) = match spec.adapter
     {
-        SettingsKind::External {
+        SettingsKind::BuildReceiver {
+            identity,
+            directory,
+        }
+        | SettingsKind::External {
             identity,
             directory,
         } => {
             let path = receiver(dir, &directory)?;
             let ext = External {
+                build_receiver,
                 scope: fingerprint(&("folder", &path))?,
                 identity: identity.clone(),
             };
             let profile = ext.profile(&spec.id, &spec.project)?;
+            let destination = ext.destination(&spec.id);
             extension = Some(ext);
             (
                 Box::new(external::Receiver {
@@ -123,7 +134,7 @@ pub(super) fn route(dir: &Path, spec: Local) -> Result<Route> {
                     identity,
                 }),
                 Provider::External,
-                format!("external / {}", spec.id),
+                destination,
                 profile,
             )
         }

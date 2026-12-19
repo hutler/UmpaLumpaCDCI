@@ -94,6 +94,45 @@ impl Adapter for Receiver {
 }
 
 impl Receiver {
+    fn check_profile(&self, target: &super::Target) -> Result<()> {
+        ensure!(
+            self.path.canonicalize()? == self.path && self.path.symlink_metadata()?.is_dir(),
+            "receiver changed"
+        );
+        ensure!(
+            super::routes(&self.dir, false)?
+                .iter()
+                .any(|r| r.target == *target),
+            "profile changed"
+        );
+        self.current()
+    }
+
+    // Only the local receiver assigns a BuildID. Publish the binding and the
+    // immutable bytes together, so a crash cannot separate them.
+    fn submit_build(
+        &self,
+        file: &Path,
+        destination: &Path,
+        d: &Delivery,
+        record: &Value,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let stage = tempfile::Builder::new()
+            .prefix(".build-")
+            .tempdir_in(&self.path)?;
+        self.accept(file, &stage.path().join(&id), d)?;
+        persist(
+            &stage.path().join("receipt.json"),
+            &json!({"request":record,"receipt":{"remote_id":id,"sha256":d.sha256}}),
+        )?;
+        ensure!(!exists(destination)?, "already accepted");
+        fs::rename(stage.path(), destination)?;
+        #[cfg(unix)]
+        fs::File::open(&self.path)?.sync_all()?;
+        Ok(id)
+    }
+
     fn current(&self) -> Result<()> {
         ensure!(
             ext::active(&self.dir, &self.identity.id, "delivery")? == self.identity,
@@ -110,7 +149,10 @@ impl Receiver {
         let copy = stage.path().join("package");
         let mut out = fs::File::create_new(&copy)?;
         ensure!(
-            io::copy(&mut fs::File::open(file)?, &mut out)? == d.size,
+            io::copy(
+                &mut std::io::Read::take(fs::File::open(file)?, d.size + 1),
+                &mut out
+            )? == d.size,
             "wrong package size"
         );
         out.sync_all()?;
@@ -174,6 +216,14 @@ impl Receiver {
         let pin = &ext.identity;
         let fresh = matches!(action, Action::Publish | Action::Preview);
         let d = self.assignment(api, grant, action).await?;
+        ensure!(
+            !ext.build_receiver || d.size <= 256 * 1024 * 1024,
+            "oversized build"
+        );
+        ensure!(self.path.canonicalize()? == self.path, "receiver changed");
+        if fresh {
+            self.check_profile(target)?;
+        }
         let mut input = json!({
             "artifact":{"run_id":d.run_id,"attempt_id":d.attempt_id,"sha256":d.sha256,"bytes":d.size},
             "assignment":d.id,"target":target.id,"profile":target.fingerprint,"scope":ext.scope,
@@ -207,7 +257,6 @@ impl Receiver {
         let record = json!({"project":target.project,"extension":ext,"request":input});
         let proof = json!({"remote_id":op,"sha256":d.sha256});
         let destination = self.path.join(op);
-        let accepted = json!({"request":record,"receipt":proof});
 
         if matches!(action, Action::Publish) {
             let mut prepare = input.clone();
@@ -225,8 +274,9 @@ impl Receiver {
                 grant.mark_uncertain();
                 return Err(Failure("folder_conflict").into());
             }
+            let _lease = ext::lock_registry(&self.dir)?;
             let session = ext::Session::open(&self.dir, pin, "publish").await?;
-            self.current()?;
+            self.check_profile(target)?;
             if grant.start_effect(api).await.is_err() {
                 // A lost response can mean the server already committed sending.
                 // Never execute with an unconfirmed grant, even if a reread says sending.
@@ -234,15 +284,22 @@ impl Receiver {
                 let _ = super::load(api, &target.project).await;
                 return Err(Failure("transport_unknown").into());
             }
+            self.check_profile(target)?;
             persist(&intent, &record)?;
             ensure!(
                 session.execute(input, json!({}), TIMEOUT).await? == proof,
                 "invalid delivery receipt"
             );
-            self.current()?;
-            self.accept(&file, &destination, &d)?;
+            self.check_profile(target)?;
+            let id = if ext.build_receiver {
+                self.submit_build(&file, &destination, &d, &record)?
+            } else {
+                self.accept(&file, &destination, &d)?;
+                op.to_owned()
+            };
+            let accepted = json!({"request":record,"receipt":{"remote_id":id,"sha256":d.sha256}});
             persist(&receipt, &accepted).context(Failure("receipt_unknown"))?;
-            return Ok(json!({"status":"uploaded","remote_id":op}));
+            return Ok(json!({"status":"uploaded","remote_id":id}));
         }
 
         if let Action::Reconcile { absent: true, .. } = action {
@@ -269,26 +326,58 @@ impl Receiver {
             return Ok(json!({"status":"failed"}));
         }
         matches_record(&intent, &record)?;
+        let id = if ext.build_receiver {
+            ensure!(
+                destination.symlink_metadata()?.is_dir(),
+                "invalid destination"
+            );
+            let path = destination.join("receipt.json");
+            let meta = path.symlink_metadata()?;
+            ensure!(meta.is_file() && meta.len() <= 8192, "invalid receipt");
+            let value: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            let id = value["receipt"]["remote_id"]
+                .as_str()
+                .context("missing build id")?;
+            ensure!(ext.accepts_receipt(id, Some(op)), "invalid build id");
+            matches_record(
+                &path,
+                &json!({"request":record,"receipt":{"remote_id":id,"sha256":d.sha256}}),
+            )?;
+            id.to_owned()
+        } else {
+            op.to_owned()
+        };
+        let proof = json!({"remote_id":id,"sha256":d.sha256});
+        let accepted = json!({"request":record,"receipt":proof});
+        let mut relative = PathBuf::from(op);
+        if ext.build_receiver {
+            relative.push(&id);
+        }
+        let destination = self.path.join(&relative);
+        ensure!(
+            destination.symlink_metadata()?.len() == d.size,
+            "wrong size"
+        );
         verify_file(&destination, &d.sha256)?;
         match action {
             Action::Verify { directory, remote } => {
-                ensure!(remote == op, "wrong remote");
+                ensure!(remote == id, "wrong remote");
                 matches_record(&receipt, &accepted)?;
-                input["remote_id"] = json!(op);
+                input["remote_id"] = json!(id);
                 let out = ext::invoke(&self.dir, pin, "verify", input, proof, TIMEOUT).await?;
                 ensure!(
-                    out == json!({"verified":true,"remote_id":op,"sha256":d.sha256}),
+                    out == json!({"verified":true,"remote_id":id,"sha256":d.sha256}),
                     "verify failed"
                 );
                 verify_file(&destination, &d.sha256)?;
-                verify_file(&directory.join(op), &d.sha256)?;
-                Ok(json!({"status":"verified","remote_id":op}))
+                verify_file(&directory.join(relative), &d.sha256)?;
+                Ok(json!({"status":"verified","remote_id":id}))
             }
             Action::Reconcile { remote, .. } => {
-                ensure!(remote == Some(op), "wrong remote");
+                ensure!(remote == Some(id.as_str()), "wrong remote");
                 let out = ext::invoke(&self.dir, pin, "reconcile", input, proof, TIMEOUT).await?;
                 ensure!(
-                    out == json!({"state":"accepted","remote_id":op,"sha256":d.sha256}),
+                    out == json!({"state":"accepted","remote_id":id,"sha256":d.sha256}),
                     "reconcile failed"
                 );
                 verify_file(&destination, &d.sha256)?;
@@ -297,7 +386,7 @@ impl Receiver {
                 } else {
                     persist(&receipt, &accepted)?;
                 }
-                Ok(json!({"status":"reconciled","remote_id":op}))
+                Ok(json!({"status":"reconciled","remote_id":id}))
             }
             _ => unreachable!(),
         }

@@ -25,6 +25,7 @@ steam.json
 steam-ledger.json
 steam-ledger.before-deploy.json
 deploy.json
+extension-resources.json
 destinations.json
 *.vdf
 publisher.lock

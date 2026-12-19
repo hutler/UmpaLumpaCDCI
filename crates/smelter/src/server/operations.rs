@@ -249,6 +249,7 @@ fn quarantine_plan(data: &Path) -> Result<Vec<(&'static str, String)>> {
     let mut moves = Vec::new();
     for name in [
         "extensions.json",
+        "extension-resources.json",
         "events.json",
         "publishers.json",
         "ai.json",

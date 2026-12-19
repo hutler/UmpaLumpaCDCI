@@ -2,7 +2,8 @@ use super::{Store, now_ms, run};
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use smelter_protocol::{
-    ArtifactInput, Assignment, Capabilities, Job, Pipeline, Plan, Requirements, Run, Status,
+    ArtifactInput, Assignment, Capabilities, ExtensionStatus, Job, Pipeline, Plan, Requirements,
+    Run, Status,
 };
 use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeMap, HashMap};
@@ -11,11 +12,17 @@ mod queue;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::server) enum Dispatch {
+    Idle,
+    Refresh,
+    Assign(Box<Run>),
+}
+
 fn id() -> String {
     Uuid::new_v4().to_string()
 }
 
-fn supports(agent: &Capabilities, r: &Requirements) -> bool {
+pub(in crate::server) fn supports(agent: &Capabilities, r: &Requirements) -> bool {
     unmet(agent, r).next().is_none()
 }
 
@@ -40,8 +47,14 @@ fn unmet(agent: &Capabilities, r: &Requirements) -> impl Iterator<Item = &'stati
     .filter_map(|(name, ok)| (!ok).then_some(name))
 }
 
-fn compatible(agent: &Capabilities, plan: &Plan) -> bool {
-    if agent.isolation != plan.isolated {
+pub(in crate::server) fn compatible(agent: &Capabilities, plan: &Plan) -> bool {
+    if agent.isolation != plan.isolated
+        || (plan.sources.iter().any(|s| s.provider.is_some())
+            && !agent
+                .extension_registry
+                .as_ref()
+                .is_some_and(|r| r.status == ExtensionStatus::Ready && r.source_provider))
+    {
         return false;
     }
     // M1 silently ignores newer fields, including isolation and checkout options.
@@ -68,10 +81,14 @@ fn supports_pin(
 ) -> bool {
     plan.extension_wire == Some(smelter_protocol::EXTENSION_WIRE)
         && agent.extension_wire == plan.extension_wire
+        && agent
+            .extension_registry
+            .as_ref()
+            .is_none_or(|r| r.status == ExtensionStatus::Ready)
         && agent.extensions.contains(pin)
 }
 
-fn extension_support(agent: &Capabilities, plan: &Plan, job: &Job) -> bool {
+pub(in crate::server) fn extension_support(agent: &Capabilities, plan: &Plan, job: &Job) -> bool {
     if job.step.as_ref().is_some_and(|s| s.pin.is_none())
         || plan
             .sources
@@ -361,22 +378,18 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(in crate::server) async fn assign(&self, agent: &str) -> Result<Option<Run>> {
+        match self.dispatch(agent, true).await? {
+            Dispatch::Assign(run) => Ok(Some(*run)),
+            Dispatch::Idle => Ok(None),
+            Dispatch::Refresh => unreachable!(),
+        }
+    }
+
+    pub(in crate::server) async fn dispatch(&self, agent: &str, fresh: bool) -> Result<Dispatch> {
         // One SQLite connection serializes selection and assignment. Each agent has one slot.
         let mut tx = self.pool.begin().await?;
-        let slots=sqlx::query_as::<_,(String,Option<String>)>(
-            "SELECT id,capabilities FROM agents WHERE (id=? OR capabilities IS NOT NULL)
-             AND NOT EXISTS (SELECT 1 FROM agent_drain WHERE agent_id=agents.id)
-             AND NOT EXISTS (SELECT 1 FROM runs WHERE agent_id=agents.id AND status IN ('running','cancelling'))")
-            .bind(agent).fetch_all(&mut *tx).await?;
-        if !slots.iter().any(|(id, _)| id == agent) {
-            return Ok(None);
-        }
-        let available: HashMap<&str, Capabilities> = slots
-            .iter()
-            .filter_map(|(id, s)| s.as_ref().map(|s| (id.as_str(), s)))
-            .map(|(id, json)| Ok((id, serde_json::from_str(json)?)))
-            .collect::<Result<_>>()?;
         let choices = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
             "SELECT r.run_id,r.pipeline_id,r.name FROM runs r WHERE r.status='queued'
              AND NOT EXISTS (SELECT 1 FROM dependencies d JOIN runs parent ON parent.job_id=d.needs
@@ -385,6 +398,23 @@ impl Store {
         )
         .fetch_all(&mut *tx)
         .await?;
+        if choices.is_empty() {
+            tx.commit().await?;
+            return Ok(Dispatch::Idle);
+        }
+        let slots=sqlx::query_as::<_,(String,Option<String>)>(
+            "SELECT id,capabilities FROM agents WHERE (id=? OR capabilities IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM agent_drain WHERE agent_id=agents.id)
+             AND NOT EXISTS (SELECT 1 FROM runs WHERE agent_id=agents.id AND status IN ('running','cancelling'))")
+            .bind(agent).fetch_all(&mut *tx).await?;
+        if !slots.iter().any(|(id, _)| id == agent) {
+            return Ok(Dispatch::Idle);
+        }
+        let available: HashMap<&str, Capabilities> = slots
+            .iter()
+            .filter_map(|(id, s)| s.as_ref().map(|s| (id.as_str(), s)))
+            .map(|(id, json)| Ok((id, serde_json::from_str(json)?)))
+            .collect::<Result<_>>()?;
         let mut plans = HashMap::<String, Plan>::new();
         for (key, pipeline, name) in choices {
             if let (Some(pipeline), Some(name)) = (pipeline, name) {
@@ -420,6 +450,15 @@ impl Store {
                 {
                     continue;
                 }
+                // Refresh outside the transaction. Re-run the entire selection
+                // after the agent confirms its current pins under a read lock.
+                if !fresh
+                    && me.extension_registry.is_some()
+                    && plan.agent_extensions(job).next().is_some()
+                {
+                    tx.commit().await?;
+                    return Ok(Dispatch::Refresh);
+                }
             } else if available.get(agent).is_some_and(|c| c.isolation) {
                 continue;
             }
@@ -440,10 +479,10 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
             tx.commit().await?;
-            return Ok(Some(run(assigned)?));
+            return Ok(Dispatch::Assign(Box::new(run(assigned)?)));
         }
         tx.commit().await?;
-        Ok(None)
+        Ok(Dispatch::Idle)
     }
 
     pub(in crate::server) async fn timeout(&self, attempt: &str) -> Result<()> {

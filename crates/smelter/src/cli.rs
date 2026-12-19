@@ -92,6 +92,8 @@ enum Action {
     },
     /// Show connected agent slots and why each queued job is waiting.
     Queue,
+    /// Inspect extension pins and the impact of disabling modules (administrator only).
+    ExtensionOverview,
     /// Make a verified offline backup of a stopped server.
     Backup {
         #[arg(long)]
@@ -454,6 +456,7 @@ async fn execute_command(args: Cli) -> Result<()> {
         }
         Action::Mcp => return mcp::serve(&api, role).await,
         Action::Projects => return print_data(api.get("projects"), args.json).await,
+        Action::ExtensionOverview => return print_data(api.get("extensions"), args.json).await,
         Action::Queue => return print_data(api.get("queue"), args.json).await,
         Action::Agent { id, mode } => {
             let request = match mode {

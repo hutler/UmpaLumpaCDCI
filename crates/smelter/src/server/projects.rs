@@ -21,6 +21,8 @@ use std::{
 };
 
 mod actions;
+mod inventory;
+pub(super) use inventory::overview;
 mod proposals;
 mod validation;
 pub(crate) use validation::check_projects;
@@ -247,10 +249,13 @@ async fn start(
     let file = project.file.clone();
     let publish = project.publish;
     let data = app.store.logs.parent().ok_or(INVALID)?.to_owned();
-    let plan = tokio::task::spawn_blocking(move || validation::plan(&data, &file, publish, true))
-        .await
-        .map_err(anyhow::Error::from)?
-        .map_err(|issue| issue.http())?;
+    let project_name = name.clone();
+    let plan = tokio::task::spawn_blocking(move || {
+        validation::plan(&data, &file, publish, true, &project_name)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|issue| issue.http())?;
     schedule(
         &app,
         role,

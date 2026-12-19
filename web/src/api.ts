@@ -23,6 +23,19 @@ export interface Pipeline {
 
 export interface Pin {kind:string; id:string; version:string; sha256:string}
 
+interface TargetPin {project:string; target:string; pin:Pin}
+export interface Inventory {
+  server: {identity:Pin; enabled:boolean; previous:Pin[]; archived:Pin[]}[] | null;
+  projects: {project:string; modules:{kind:string;id:string;pin:Pin|null}[]|null}[];
+  agents: {id:string; online:boolean; revoked:boolean; draining:boolean; wire:number|null;
+    modules:Pin[]; status:string|null; snapshot:boolean}[];
+  history: {project:string|null; pin:Pin; count:number; latest:string; available:boolean}[];
+  jobs: {project:string|null; name:string; status:string; run_id:string; pins:Pin[];
+    agents:{compatible:number; reason:string|null}; available:boolean}[];
+  publisher: {inventory:string; targets:TargetPin[]; deliveries:(TargetPin & {operation:string;status:string})[]};
+  guidance:string;
+}
+
 export interface Queue {
   agents: {id:string; busy:boolean; isolation:boolean; os:string; labels:string[];
     draining?:boolean; ready_to_stop?:boolean; attempt_id?:string|null}[];
@@ -224,6 +237,7 @@ export function client(token: string) {
       request('deployments','POST', JSON.stringify({action:'approve',project,assignment:item.id,
         sha256:item.sha256,revision,targets:states.map(s=>s.target.id),request_id,
         expected:Object.fromEntries(states.map(s=>[s.target.id,s.operation])),confirm:true})),
+    inventory: () => request<Inventory>('extensions','GET'),
     queue: (signal?: AbortSignal) => request<Queue>('queue', 'GET', undefined, signal),
     change: (change: Change) => request<Delivery>('channels','POST',JSON.stringify(change)),
     channelFile: async (item: Delivery) => {
