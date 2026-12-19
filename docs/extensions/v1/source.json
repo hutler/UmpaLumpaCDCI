@@ -1,0 +1,59 @@
+{
+  "manifest": {
+    "manifest_version": 1,
+    "identity": {
+      "id": "example.source",
+      "version": "1.0.0",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "kind": "source"
+    },
+    "wire": [1],
+    "actions": ["resolve", "sync"],
+    "permissions": ["source.read", "workspace.write"]
+  },
+  "valid": [
+    {"type": "hello", "request": "00000000-0000-4000-8000-000000000011", "wire": [1], "required": ["sync"]},
+    {
+      "type": "ready",
+      "request": "00000000-0000-4000-8000-000000000011",
+      "wire": 1,
+      "identity": {
+        "id": "example.source",
+        "version": "1.0.0",
+        "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "kind": "source"
+      },
+      "supports": ["resolve", "sync"]
+    },
+    {
+      "type": "execute",
+      "request": "00000000-0000-4000-8000-000000000011",
+      "action": "sync",
+      "timeout_ms": 30000,
+      "input": {
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "attempt_id": "00000000-0000-4000-8000-000000000002",
+        "source": "assets",
+        "revision": "snapshot-27",
+        "tree_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {"type": "progress", "request": "00000000-0000-4000-8000-000000000011", "percent": 50, "stage": "processing"},
+    {
+      "type": "result",
+      "request": "00000000-0000-4000-8000-000000000011",
+      "action": "sync",
+      "output": {"revision": "snapshot-27", "tree_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+    }
+  ],
+  "invalid": {
+    "replace": 4,
+    "frame": {
+      "type": "result",
+      "request": "00000000-0000-4000-8000-000000000011",
+      "action": "sync",
+      "output": {"revision": "snapshot-28", "tree_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+    },
+    "expect": "snapshot_mismatch"
+  }
+}
