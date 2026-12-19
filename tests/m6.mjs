@@ -15,7 +15,14 @@ import {setupLode} from './lode.mjs';
 const tool=cmake(), image=process.env.SMELTER_TEST_IMAGE;
 const source=resolve(process.env.SMELTER_SCENE || join(import.meta.dirname,'../examples/scene'));
 const exe=process.platform==='win32'?'scene.exe':'scene';
-const h=await setup(installed);
+// Optionally exercise a real 1.0.1 -> candidate -> rollback on disposable keys.
+const baseline=process.env.SMELTER_UPGRADE_FROM;
+let candidate,installation;
+const h=await setup(options=>{
+  candidate=options.dirBin;
+  installation=installed({...options,dirBin:baseline ? resolve(baseline) : candidate});
+  return installation;
+});
 const {dir,bin,serverDir,serverUrl,cli}=h;
 const result={os:process.platform,release:release(),cpu:cpus()[0].model,installMs:h.installMs,
   isolated:Boolean(image),signedPackage:Boolean(process.env.SMELTER_TEST_PUBLIC_KEY)};
@@ -62,7 +69,7 @@ function assign(run_id,sha256) {
 
 let depot;
 try {
-  assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.1');
+  assert.equal(run(bin('smelter'),['--version']),baseline?'smelter 1.0.1':'smelter 1.0.2');
   const begin=performance.now();
   const repo=join(dir,'git');
   mkdirSync(repo);
@@ -108,9 +115,9 @@ try {
       'test "$(id -u)" != 0; test ! -e /sys/class/net/eth0; test -s assets/tide.hlsl; '+
       'test "$(cat assets/marker.txt)" = two; grep -q "buildNumber = 2;" code/main.cpp']}}});
   }
-  const server=await h.startServer();
+  let server=await h.startServer();
   const connect=performance.now();
-  const worker=h.startAgent('trusted');
+  let worker=h.startAgent('trusted');
   const smoke=cli('run','--',process.execPath,'--version').run_id;
   await until(()=>cli('status',smoke).status==='succeeded');
   result.connectThroughSmokeMs=elapsed(connect);
@@ -189,6 +196,23 @@ try {
     return read(join(path,'assets','marker.txt'));
   }
   assert.equal(marker(join(dir,'qa.zip'),'delivered'),'two');
+  const credentials=()=>['reader','operator','admin','publisher'].map(name=>hash(join(serverDir,name+'.token')));
+  const roles=credentials();
+  if(baseline){
+    const old=bin('smelter'),history=cli('pipelines'),channels=cli('channels','tide');
+    await h.stop(worker);
+    await h.stop(server);
+    installation.switchVersion(candidate);
+    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.2');
+    server=await h.startServer();
+    assert.deepEqual(credentials(),roles);
+    assert.deepEqual(cli('pipelines'),history);
+    assert.deepEqual(JSON.parse(run(old,['--data-dir',serverDir,'--server',serverUrl,'--json','pipelines'])),history);
+    assert.deepEqual(cli('channels','tide'),channels);
+    download('upgraded.zip');
+    worker=h.startAgent('trusted');
+    result.upgraded=true;
+  }
   assert.notEqual(commit('3'),fixed);
   writeFileSync(join(merge,'marker.txt'),'three');
   assert.notEqual(String(integrate(merge,'commit','-m','three').rev),revision);
@@ -207,6 +231,21 @@ try {
   if(isolated) await h.stop(isolated);
   await h.stop(worker);
   await h.stop(server);
+  if(baseline) {
+    installation.switchVersion();
+    assert.equal(run(bin('smelter'),['--version']),'smelter 1.0.1');
+    server=await h.startServer();
+    assert.deepEqual(credentials(),roles);
+    assert.deepEqual(cli('details',replay.pipeline_id),replay);
+    assert.equal(cli('channels','tide').find(r=>r.active && r.channel==='qa').id,qa.id);
+    download('rolled-back.zip');
+    worker=h.startAgent('trusted');
+    const id=cli('run','--',process.execPath,'--version').run_id;
+    await until(()=>cli('status',id).status==='succeeded');
+    await h.stop(worker);
+    await h.stop(server);
+    result.rolledBack=true;
+  }
   const snapshot=join(dir,'snapshot');
   const backup=cli('backup','--out',snapshot);
   renameSync(serverDir,join(dir,'original'));

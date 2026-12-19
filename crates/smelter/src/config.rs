@@ -144,14 +144,26 @@ pub fn load(file: &Path, name: Option<&str>, params: &[String]) -> Result<Plan> 
 }
 
 pub fn triggered(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -> Result<Plan> {
-    let mut plan = compile(file, name, params, pin)?;
+    resolve_plan(compile(file, name, params, pin)?)
+}
+
+/// Safe context for diagnostics. Never forward a provider's raw error to clients.
+#[derive(Debug)]
+pub struct Problem(pub &'static str, pub &'static str);
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.0, self.1)
+    }
+}
+
+pub fn resolve_plan(mut plan: Plan) -> Result<Plan> {
     for source in &mut plan.sources {
         if !source.revision.is_empty() {
             continue;
         }
         source.revision = match source.kind.as_str() {
-            "git" => git::resolve(source)?,
-            "lode" => lode::resolve(source)?,
+            "git" => git::resolve(source).context(Problem("git_resolution", "sources.git"))?,
+            "lode" => lode::resolve(source).context(Problem("lode_resolution", "sources.lode"))?,
             _ => bail!("unknown source type"),
         };
     }
@@ -365,8 +377,8 @@ fn validate_schema(plan: &Plan) -> Result<()> {
             "isolated jobs cannot use LFS or submodules"
         );
         match src.kind.as_str() {
-            "git" => git::validate(src)?,
-            "lode" => lode::validate(src)?,
+            "git" => git::validate(src).context(Problem("git_configuration", "sources.git"))?,
+            "lode" => lode::validate(src).context(Problem("lode_configuration", "sources.lode"))?,
             _ => bail!("unknown source type"),
         }
     }
@@ -375,10 +387,10 @@ fn validate_schema(plan: &Plan) -> Result<()> {
     let mut pending = BTreeMap::new();
     let mut ready = Vec::new();
     for (id, job) in &plan.jobs {
-        ensure!(
-            !plan.isolated || !job.publish,
-            "isolated jobs cannot publish"
-        );
+        if plan.isolated && job.publish {
+            return Err(anyhow::anyhow!("isolated jobs cannot publish"))
+                .context(Problem("publish_policy", "jobs.publish"));
+        }
         if let Some(e) = &plan.engine {
             disjoint(
                 std::iter::once(e.path.as_str()).chain(job.artifacts.iter().map(String::as_str)),
@@ -394,10 +406,12 @@ fn validate_schema(plan: &Plan) -> Result<()> {
             job.timeout_secs > 0 && job.timeout_secs <= 31_536_000,
             "invalid timeout in {id}"
         );
-        ensure!(
-            !(job.publish && job.safe_retry),
-            "publishing job {id} cannot automatically retry"
-        );
+        if job.publish && job.safe_retry {
+            return Err(anyhow::anyhow!(
+                "publishing job {id} cannot automatically retry"
+            ))
+            .context(Problem("publish_policy", "jobs.publish"));
+        }
         ensure!(
             job.requires.labels.iter().all(|l| !l.trim().is_empty())
                 && job
@@ -411,10 +425,10 @@ fn validate_schema(plan: &Plan) -> Result<()> {
         disjoint(mounts().chain(job.inputs.iter().map(|i| i.path.as_str())))?;
         let mut edges = BTreeSet::new();
         for dependency in &job.needs {
-            ensure!(
-                plan.jobs.contains_key(dependency),
-                "{id} needs unknown job {dependency}"
-            );
+            if !plan.jobs.contains_key(dependency) {
+                return Err(anyhow::anyhow!("{id} needs unknown job {dependency}"))
+                    .context(Problem("missing_dependency", "jobs.needs"));
+            }
             ensure!(
                 edges.insert(dependency),
                 "duplicate dependency {dependency}"
@@ -444,7 +458,10 @@ fn validate_schema(plan: &Plan) -> Result<()> {
             }
         }
     }
-    ensure!(count == plan.jobs.len(), "dependency cycle");
+    if count != plan.jobs.len() {
+        return Err(anyhow::anyhow!("dependency cycle"))
+            .context(Problem("dependency_cycle", "jobs.needs"));
+    }
     Ok(())
 }
 

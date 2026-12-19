@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/performance.yml'
       - 'tests/load.mjs'
+      - 'tests/pipeline-history.mjs'
       - 'tests/fixtures/log-timing.mjs'
       - 'tests/harness.mjs'
       - 'crates/**'
@@ -33,3 +34,5 @@ jobs:
       - run: cargo build --locked --workspace --release
       - name: Measure 50 local agents and 100000 rows
         run: node tests/load.mjs --bin-dir target/release
+      - name: Measure multi-step pipeline history and concurrent submissions
+        run: node tests/pipeline-history.mjs --bin-dir target/release

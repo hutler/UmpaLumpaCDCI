@@ -1,12 +1,13 @@
 <script lang="ts">
-  import {channels, type Access, type Change, type Channel, type Delivery, type Project, type client} from './api.ts';
+  import {channels, ConflictError, staleReview, type Access, type Change, type Channel, type Delivery, type Project, type client} from './api.ts';
+  import {poll} from './poll.ts';
   let {api, access, projects, navigate, notify}: {
     api: ReturnType<typeof client>; access:Access; projects:Project[];
     navigate:(id:string)=>void; notify:(text:string,id:string)=>void;
   } = $props();
   const names = Object.keys(channels) as Channel[];
   const publisher = $derived(['admin','publisher'].includes(access.role));
-  let project = $state('');
+  let project = $derived(projects[0]?.name ?? '');
   let selected = $state<Channel>('qa');
   let all = $state<Delivery[]>([]);
   let chosen = $state('');
@@ -14,43 +15,41 @@
   let pending = $state<{change:Change;source:Delivery}>();
   let error = $state('');
   let offline = $state('');
+  let synced = $state<Date>();
+  let conflict = $state(false);
   const history = $derived(all.filter(r=>r.channel===selected));
   const head = $derived(history.find(r=>r.active));
+  const stale = $derived(!!pending && staleReview(pending.change, head, conflict));
   const green = $derived(all.filter(r=>r.channel==='latest-green' && r.available));
   const source = $derived(green.find(r=>r.id===chosen) ?? green[0]);
   const when = (r:Delivery) => new Date(r.created_at).toLocaleString();
   const message = (err:unknown) => err instanceof Error ? err.message : String(err);
-  let epoch = 0;
-  let previous: string|undefined;
-
-  async function refresh(name:string) {
-    const seq = ++epoch;
-    try {
-      const records = await api.deliveries(name);
-      if (epoch!==seq) return;
-      if (previous && records.some(r=>r.id===previous)) {
-        for (const r of records.slice(0,records.findIndex(r=>r.id===previous)).reverse())
-          notify(name+' · '+channels[r.channel]+' · '+r.action,r.run_id);
-      }
-      previous=records[0]?.id;
-      all=records;
-      offline='';
-    } catch (e) { if (epoch===seq) offline=message(e); }
-  }
+  let monitor: ReturnType<typeof poll>;
   $effect(()=>{
-    const name=project || projects[0]?.name;
+    const name=project;
     if (!name) return;
-    project=name;
-    previous=undefined;
+    let previous: string|null|undefined;
     chosen=error=offline='';
     pending=undefined;
+    synced=undefined;
     all=[];
-    void refresh(name);
-    const interval=setInterval(()=>refresh(name),5000);
-    return ()=>{++epoch; clearInterval(interval)};
+    monitor=poll(5000, signal=>api.deliveries(name, signal), records=>{
+      // undefined = first load, null = previously empty.
+      if (previous!==undefined) {
+        const count=previous===null ? records.length : records.findIndex(r=>r.id===previous);
+        if (count>0) for (const r of records.slice(0,count).reverse())
+          notify(name+' · '+channels[r.channel]+' · '+r.action,r.run_id);
+      }
+      previous=records[0]?.id ?? null;
+      all=records;
+      synced=new Date();
+      offline='';
+    }, e=>offline=message(e));
+    return monitor.stop;
   });
 
   function review(action:Change['action'], row:Delivery) {
+    conflict=false;
     const base={project,channel:selected,expected_id:head?.id ?? null,request_id:crypto.randomUUID(),confirm:true} as const;
     const change:Change = action==='assign' ? {...base,action,run_id:row.run_id,sha256:row.sha256} :
       action==='rollback' ? {...base,action,target_id:row.id} : {...base,action};
@@ -59,14 +58,17 @@
     document.getElementById('review')?.scrollIntoView({block:'center'});
   }
   async function confirm() {
-    if (!pending || busy) return;
+    if (!pending || busy || offline || stale || !synced) return;
     busy=true;
     error='';
     try {
       await api.change(pending.change);
       pending=undefined;
-    } catch(e) { error=message(e); }
-    finally { await refresh(project); busy=false; }
+    } catch(e) {
+      conflict=e instanceof ConflictError;
+      error=message(e);
+    }
+    finally { await monitor.refresh(); busy=false; }
   }
   async function download(row:Delivery) {
     busy=true;
@@ -91,10 +93,19 @@
     </select>
   {/if}
 </div>
-{#if offline}<p role="alert">{offline} Retrying…</p>{/if}
 {#if !projects.length}
   <p>No registered build projects.</p>
 {:else}
+  <div data-testid="channel-sync" class="sync">
+    {#if synced}
+      <small>Last synced <time datetime={synced.toISOString()}>{synced.toLocaleString()}</time></small>
+    {:else if !offline}
+      <p role="status">Loading channels…</p>
+    {/if}
+    {#if offline}<p role="alert">{offline} {synced ? 'Showing the last synced assignments.' : ''} Retrying…</p>{/if}
+  </div>
+{/if}
+{#if projects.length && synced}
   <div class="strip">
     {#each names as name}
       {@const current=all.find(r=>r.channel===name && r.active)}
@@ -118,7 +129,7 @@
         <button class="primary" disabled={busy} onclick={()=>download(head!)}>Download package</button>
         <button onclick={()=>navigate(head!.run_id)}>Run {head.run_id.slice(0,8)} →</button>
         {#if publisher && selected!=='latest-green'}
-          <button class="danger" disabled={busy} onclick={()=>review('clear',head!)}>Clear channel</button>
+          <button class="danger" disabled={busy || !!offline} onclick={()=>review('clear',head!)}>Clear channel</button>
         {/if}
       </div>
       {#if head.size > 128*1024*1024}
@@ -135,11 +146,10 @@
             <option value={r.id}>{r.active ? 'Latest Green · ' : ''}{when(r)} · {r.sha256.slice(0,12)}</option>
           {/each}
         </select>
-        <button disabled={busy || source.run_id===head?.run_id} onclick={()=>review('assign',source)}>Review assignment</button>
+        <button disabled={busy || !!offline || source.run_id===head?.run_id} onclick={()=>review('assign',source)}>Review assignment</button>
       </div>
     {/if}
     {#if pending}
-      {@const stale=pending.change.expected_id!==(head?.id ?? null)}
       <div class="set">
         <h2>Confirm {pending.change.action} · {project} / {channels[selected]}</h2>
         <code>{pending.source.package} · SHA-256 {pending.source.sha256}</code>
@@ -164,13 +174,14 @@
       {#if r.available && !r.active && r.action!=='clear'}
         <button disabled={busy} onclick={()=>download(r)}>Download</button>
         {#if publisher && selected!=='latest-green'}
-          <button disabled={busy} onclick={()=>review('rollback',r)}>Restore</button>
+          <button disabled={busy || !!offline} onclick={()=>review('rollback',r)}>Restore</button>
         {/if}
       {:else if !r.available && r.action!=='clear'}<small>Removed</small>{/if}
     </div>
   {:else}<p>No assignments recorded.</p>{/each}
 {/if}
 <style>
+  .sync {margin-bottom:14px}
   .heading {margin-bottom:20px; flex-wrap:wrap}
   .strip {display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px}
   .strip button {text-align:left; background:var(--panel); font-size:.96rem; padding:16px}

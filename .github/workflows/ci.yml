@@ -72,6 +72,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Lode extraction failed' }
           Join-Path $env:RUNNER_TEMP $base | Out-File $env:GITHUB_PATH -Append
       - run: node tests/lode.mjs
+      - run: node tests/stabilization.mjs
       - run: node tests/m1.mjs --vcs lode
       - run: node tests/sources.mjs
       - name: Prepare offline container for isolated review jobs

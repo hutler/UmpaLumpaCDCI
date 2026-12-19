@@ -3,9 +3,10 @@
   import Diagnostics from './Diagnostics.svelte';
   import GameReport from './GameReport.svelte';
   import Delivery from './Delivery.svelte';
+  import QueuePanel from './QueuePanel.svelte';
   import Templates from './Templates.svelte';
-  import type { Access, Project } from './api.ts';
-  import { active, client, commandText, parseCommand, type Artifact, type Run, type Snapshot } from './api.ts';
+  import { attempts, mergeHistory, reconcile } from './history.ts';
+  import { active, client, commandText, parseCommand, type Access, type Project, type Artifact, type Run, type Pipeline } from './api.ts';
 
   let password = $state('');
   let access = $state<Access>();
@@ -37,7 +38,9 @@
     });
   }
   let selected = $state<Run>();
-  let snapshot = $state<Snapshot>();
+  let details = $state<Pipeline>();
+  let nextDetailsAt = 0;
+  const snapshot = $derived(details?.plan);
   let artifacts = $state<Artifact[]>([]);
   let log = $state('');
   let loading = $state(false);
@@ -89,12 +92,12 @@
     generation++;
     log = '';
     focused = undefined;
-    snapshot = undefined;
+    details = undefined;
     artifacts = [];
     loading = true;
     shortened = done = false;
     offset = 0;
-    selected = runs.find(r => r.run_id === id);
+    selected = runs.find(r => r.run_id === id) ?? older.find(r => r.run_id === id);
     error = disconnected = '';
     if (api) void poll(generation, id);
     const position = new URLSearchParams(location.search).get('offset');
@@ -129,20 +132,14 @@
     try {
       const list = await api.list();
       if (generation !== epoch) return;
-      for (const r of list.slice().reverse()) {
-        if (!active(r.status) && !runs.some(old => old.run_id === r.run_id && old.status === r.status))
-          notify((r.name || 'Run') + ' · ' + r.status, r.run_id);
-      }
-      if (older.length) {
-        const latest = new Map(list.map(r=>[r.run_id,r]));
-        const keep = new Set(older.map(r=>r.run_id));
-        older = [...recent.filter(r=>!list.slice(0,200).some(x=>x.run_id===r.run_id) && !keep.has(r.run_id)), ...older]
-          .map(r=>latest.get(r.run_id) ?? r);
-      }
+      const {updates, alerts} = await reconcile(runs, older, list, api.status);
+      if (generation !== epoch) return;
+      for (const r of alerts) notify((r.name || 'Run') + ' · ' + r.status, r.run_id);
+      older = mergeHistory(runs, older, list, updates);
       runs = list;
       if (!id && runs.length) id = runs[0].run_id;
       if (id && !done) {
-        const run = runs.find(r => r.run_id === id) ?? await api.status(id);
+        const run = updates.get(id) ?? await api.status(id);
         const chunk = await api.logs(id, offset);
         if (generation !== epoch) return;
         const stick = !offset || !output || output.scrollHeight - output.clientHeight - output.scrollTop < 32;
@@ -157,11 +154,6 @@
           if (generation !== epoch) return;
           if (stick && output) output.scrollTop = output.scrollHeight;
         }
-        if (run.pipeline_id && !snapshot) {
-          const plan = await api.snapshot(run.pipeline_id);
-          if (generation !== epoch) return;
-          snapshot = plan;
-        }
         if (run.pipeline_id && ['succeeded','failed'].includes(run.status) && chunk.eof) {
           const files = await api.artifacts(id);
           if (generation !== epoch) return;
@@ -169,6 +161,14 @@
         }
         done = chunk.eof && !active(run.status);
         if (!done) delay = chunk.eof ? 150 : 0;
+      }
+      // Other jobs can finish or retry after the selected run has ended.
+      if (selected?.pipeline_id && (!details ||
+          (details.runs.some(r=>active(r.status)) && Date.now() >= nextDetailsAt))) {
+        const result = await api.pipeline(selected.pipeline_id);
+        if (generation !== epoch) return;
+        details = result;
+        nextDetailsAt = Date.now() + 2000;
       }
       disconnected = '';
     } catch (e) {
@@ -286,6 +286,9 @@
     {:else if page==='Templates'}
       <Templates />
     {:else}
+    {#if queue || selected?.status==='queued'}
+      <QueuePanel {api} run={selected?.status==='queued' ? selected : undefined} />
+    {/if}
     <div class="workspace">
       <aside>
         <div class="summary">
@@ -330,17 +333,19 @@
             {#if selected.exit_code !== null}<strong>Exit code {selected.exit_code}</strong>{/if}
             {#if selected.reason}<span>{selected.reason}</span>{/if}
           </div>
-          {#if selected.pipeline_id && snapshot}
+          {#if selected.pipeline_id && details && snapshot}
             {@const pipeline = selected.pipeline_id}
             <div class="pipeline">
               <div class="summary">
                 <h2 title={pipeline}>Pipeline {pipeline.slice(0, 8)}</h2>
                 <code title={snapshot.config_hash}>Config {snapshot.config_hash.slice(0, 10)}</code>
               </div>
-              <div class="siblings">
-                {#each runs.filter(r => r.pipeline_id === pipeline).reverse() as sibling (sibling.run_id)}
+              <div class="siblings" data-testid="pipeline-runs">
+                {#each attempts(details.runs) as {run:sibling, previous} (sibling.run_id)}
                   <button class="badge {sibling.status}" aria-current={sibling.run_id === selected.run_id ? 'step' : undefined}
-                    title={sibling.run_id} onclick={() => navigate(sibling.run_id)}>{sibling.name} · {sibling.status}</button>
+                    data-run-id={sibling.run_id} data-attempt-id={sibling.attempt_id}
+                    title={'Run ' + sibling.run_id + (sibling.attempt_id ? ' · Attempt ' + sibling.attempt_id : '')}
+                    onclick={() => navigate(sibling.run_id)}>{sibling.name} · {sibling.status} · {sibling.run_id.slice(0,8)}{previous ? ' · Previous' : ''}</button>
                 {/each}
               </div>
               {#if snapshot.isolated}<p>Isolated execution · No network</p>{/if}

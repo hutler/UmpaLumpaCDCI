@@ -1,11 +1,13 @@
 use super::{Store, now_ms, run};
 use anyhow::{Context, Result};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use smelter_protocol::{
     ArtifactInput, Assignment, Capabilities, Pipeline, Plan, Requirements, Run, Status,
 };
 use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
+mod queue;
 #[cfg(test)]
 mod tests;
 
@@ -14,17 +16,28 @@ fn id() -> String {
 }
 
 fn supports(agent: &Capabilities, r: &Requirements) -> bool {
-    r.os.as_ref().is_none_or(|os| os == &agent.os)
-        && agent.memory_mb >= r.memory_mb
-        && agent.disk_mb >= r.disk_mb
-        && (!r.gpu || agent.gpu)
-        && r.labels.iter().all(|l| agent.labels.contains(l))
-        && r.tools.iter().all(|(tool, version)| {
-            agent
-                .tools
-                .get(tool)
-                .is_some_and(|v| version == "*" || version == v)
-        })
+    unmet(agent, r).next().is_none()
+}
+
+fn unmet(agent: &Capabilities, r: &Requirements) -> impl Iterator<Item = &'static str> {
+    [
+        ("os", r.os.as_ref().is_none_or(|os| os == &agent.os)),
+        ("memory", agent.memory_mb >= r.memory_mb),
+        ("disk", agent.disk_mb >= r.disk_mb),
+        ("gpu", !r.gpu || agent.gpu),
+        ("labels", r.labels.iter().all(|l| agent.labels.contains(l))),
+        (
+            "tools",
+            r.tools.iter().all(|(tool, version)| {
+                agent
+                    .tools
+                    .get(tool)
+                    .is_some_and(|v| version == "*" || version == v)
+            }),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, ok)| (!ok).then_some(name))
 }
 
 fn compatible(agent: &Capabilities, plan: &Plan) -> bool {
@@ -63,6 +76,56 @@ fn status(runs: &[Run]) -> Status {
         }
     }
     Succeeded
+}
+
+// One ordered join gives every pipeline and all its attempts from the same
+// snapshot. Keep only the current group and one row of lookahead in memory.
+fn history(reader: &mut SqliteConnection) -> stream::BoxStream<'_, Result<Pipeline>> {
+    let rows = sqlx::query(
+        "SELECT p.pipeline_id AS id,p.plan,p.created_at AS submitted,r.*
+         FROM pipelines p LEFT JOIN runs r ON r.pipeline_id=p.pipeline_id
+         ORDER BY p.rowid DESC,r.rowid",
+    )
+    .fetch(reader);
+    stream::try_unfold((rows, None), |(mut rows, pending)| async move {
+        let mut row = match pending {
+            Some(row) => row,
+            None => match rows.try_next().await? {
+                Some(row) => row,
+                None => return Ok(None),
+            },
+        };
+        let pipeline_id: String = row.try_get("id")?;
+        let plan = serde_json::from_str(row.try_get("plan")?)?;
+        let created_at = row.try_get("submitted")?;
+        let mut runs = Vec::new();
+        let mut previous = Vec::new();
+        let pending = loop {
+            match row.try_get::<Option<bool>, _>("current")? {
+                Some(true) => runs.push(run(row)?),
+                Some(false) => previous.push(run(row)?),
+                None => {} // A pipeline without any runs.
+            }
+            let Some(next) = rows.try_next().await? else {
+                break None;
+            };
+            if next.try_get::<&str, _>("id")? != pipeline_id {
+                break Some(next);
+            }
+            row = next;
+        };
+        let status = status(&runs);
+        runs.extend(previous);
+        let pipeline = Pipeline {
+            pipeline_id,
+            plan,
+            created_at,
+            runs,
+            status,
+        };
+        Ok(Some((pipeline, (rows, pending))))
+    })
+    .boxed()
 }
 
 impl Store {
@@ -179,18 +242,14 @@ impl Store {
         }))
     }
 
+    pub(in crate::server) async fn export_pipelines(&self) -> Result<axum::body::Body> {
+        self.export_history(history).await
+    }
+
+    #[cfg(test)]
     pub(in crate::server) async fn pipelines(&self) -> Result<Vec<Pipeline>> {
-        let mut histories = Vec::new();
-        for id in
-            sqlx::query_scalar::<_, String>("SELECT pipeline_id FROM pipelines ORDER BY rowid DESC")
-                .fetch_all(&self.pool)
-                .await?
-        {
-            if let Some(pipeline) = self.pipeline(&id).await? {
-                histories.push(pipeline);
-            }
-        }
-        Ok(histories)
+        let mut reader = self.readers.acquire().await?;
+        history(&mut reader).try_collect().await
     }
 
     pub(in crate::server) async fn assignment(&self, id: &str) -> Result<Option<Box<Assignment>>> {

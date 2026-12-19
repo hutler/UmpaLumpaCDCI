@@ -92,6 +92,12 @@ impl Worker {
         let cwd = self.work.join(id);
         fs::create_dir(&cwd).context("could not create fresh attempt directory")?;
         let _scratch = isolated.then(|| isolation::Scratch(cwd.clone()));
+        // An unknown, replaced or abandoned directory is never a cleanup candidate.
+        let owned = if isolated {
+            None
+        } else {
+            crate::cleanup::identity(&cwd).ok()
+        };
         let t = &self.transfers;
         if let Some(job) = job {
             if !job.sources.is_empty() {
@@ -117,6 +123,11 @@ impl Worker {
                 code == Some(0),
             )
             .await?;
+        }
+        if let Some(owner) = owned
+            && let Err(err) = crate::cleanup::complete(&self.work, id, &owner)
+        {
+            eprintln!("Keeping workspace {id}: {err}");
         }
         Ok(code)
     }

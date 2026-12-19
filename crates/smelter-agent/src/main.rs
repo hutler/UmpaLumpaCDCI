@@ -1,4 +1,5 @@
 mod artifacts;
+mod cleanup;
 mod credentials;
 mod executor;
 mod isolation;
@@ -14,14 +15,16 @@ use std::{path::PathBuf, time::Duration};
 #[derive(Parser)]
 #[command(version)]
 struct Options {
+    #[command(subcommand)]
+    action: Option<cleanup::Action>,
     /// Origin of the Smelter server.
     #[arg(long, default_value = "https://localhost:7443")]
     server: String,
     /// PEM certificate of the server or its issuing CA.
     #[arg(long)]
-    ca: PathBuf,
+    ca: Option<PathBuf>,
     /// Private directory for agent.json and per-attempt workspaces.
-    #[arg(long, default_value = ".smelter-agent")]
+    #[arg(long, global = true, default_value = ".smelter-agent")]
     data_dir: PathBuf,
     /// File containing a one-time registration token. Required on first startup.
     #[arg(long)]
@@ -60,6 +63,10 @@ async fn main() -> Result<()> {
         return workspace::sync_worker();
     }
     let options = Options::parse();
+    if let Some(action) = options.action {
+        return cleanup::run(&options.data_dir, action);
+    }
+    options.ca.as_ref().context("missing --ca")?;
     std::fs::create_dir_all(&options.data_dir)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)

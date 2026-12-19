@@ -67,6 +67,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Validate local projects.json and project YAML without scheduling work.
+    CheckProjects {
+        /// Also contact configured Git and Lode sources to resolve revisions.
+        #[arg(long)]
+        resolve: bool,
+    },
+    /// Show connected agent slots and why each queued job is waiting.
+    Queue,
     /// Make a verified offline backup of a stopped server.
     Backup {
         #[arg(long)]
@@ -236,6 +244,7 @@ impl Cli {
         // Keep M1/M2 CLI defaults. Only an explicit role enables a delegated writer.
         Ok(match self.action {
             Action::List
+            | Action::Queue
             | Action::Status { .. }
             | Action::Logs { .. }
             | Action::Details { .. }
@@ -264,6 +273,9 @@ pub async fn execute() -> Result<()> {
     use crate::server::operations;
     let args = Cli::parse();
     match &args.action {
+        Action::CheckProjects { resolve } => {
+            return crate::server::projects::check_projects(&args.data_dir, *resolve, args.json);
+        }
         Action::Backup { out, max_bytes } => {
             println!(
                 "{}",
@@ -350,6 +362,7 @@ pub async fn execute() -> Result<()> {
         }
         Action::Mcp => return mcp::serve(&api, role).await,
         Action::Projects => return print_data(api.get("projects"), args.json).await,
+        Action::Queue => return print_data(api.get("queue"), args.json).await,
         Action::Start {
             project,
             confirm_publish,
@@ -438,7 +451,8 @@ pub async fn execute() -> Result<()> {
             }
             return Ok(());
         }
-        Action::Init { .. }
+        Action::CheckProjects { .. }
+        | Action::Init { .. }
         | Action::Backup { .. }
         | Action::Restore { .. }
         | Action::RotateTokens { .. }

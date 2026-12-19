@@ -21,6 +21,8 @@ use std::{
 };
 
 mod proposals;
+mod validation;
+pub(crate) use validation::check_projects;
 pub(super) const FORBIDDEN: Error = Error(StatusCode::FORBIDDEN, "insufficient permission");
 const LIMIT: Error = Error(
     StatusCode::TOO_MANY_REQUESTS,
@@ -94,23 +96,7 @@ impl Access {
             let config: Registry = serde_json::from_slice(&fs::read(path)?)?;
             let mut paths = std::collections::HashSet::new();
             for mut project in config.projects {
-                ensure!(
-                    crate::config::identifier(&project.name),
-                    "invalid project name"
-                );
-                let path = dir.join(project.file);
-                ensure!(
-                    path.symlink_metadata()?.is_file(),
-                    "expected a regular project YAML file"
-                );
-                project.file = path.canonicalize()?;
-                ensure!(
-                    matches!(
-                        project.file.extension().and_then(|ext| ext.to_str()),
-                        Some("yaml" | "yml")
-                    ) && paths.insert(project.file.clone()),
-                    "expected distinct project YAML files"
-                );
+                project.resolve_file(dir, &mut paths)?;
                 ensure!(
                     projects.insert(project.name.clone(), project).is_none(),
                     "duplicate project name"
@@ -252,13 +238,11 @@ async fn start(
         }
     }
     let file = project.file.clone();
-    let plan = tokio::task::spawn_blocking(move || crate::config::load(&file, None, &[]))
+    let publish = project.publish;
+    let plan = tokio::task::spawn_blocking(move || validation::plan(&file, publish, true))
         .await
         .map_err(anyhow::Error::from)?
-        .map_err(|_| INVALID)?;
-    if !project.publish && plan.jobs.values().any(|j| j.publish) {
-        return Err(FORBIDDEN);
-    }
+        .map_err(|issue| issue.http())?;
     schedule(
         &app,
         role,

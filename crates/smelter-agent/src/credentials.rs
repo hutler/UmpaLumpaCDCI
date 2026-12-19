@@ -38,7 +38,8 @@ impl Agent {
             "--server must be an HTTPS origin without credentials, path, query or fragment"
         );
         let server = url.origin().ascii_serialization();
-        let pem = fs::read(&options.ca).context("reading --ca file")?;
+        let pem =
+            fs::read(options.ca.as_ref().context("missing --ca")?).context("reading --ca file")?;
         let mut roots = RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(&pem) {
             roots.add(cert?)?;

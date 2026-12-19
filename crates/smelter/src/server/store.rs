@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use futures_util::{TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
 use smelter_protocol::{Registered, Run, Token};
 mod pipelines;
@@ -122,6 +122,11 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        // The unique current_run index excludes prior attempts. Install this
+        // additive index on existing schema 9 databases too, including 1.0.1.
+        sqlx::query("CREATE INDEX IF NOT EXISTS run_history ON runs(pipeline_id)")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE agents SET capabilities=NULL")
             .execute(&mut *tx)
             .await?;
@@ -237,21 +242,35 @@ impl Store {
             .fetch_one(&self.pool).await?)
     }
 
+    pub(super) async fn export(&self, before: Option<String>) -> Result<axum::body::Body> {
+        self.export_history(move |reader| {
+            sqlx::query(
+                "SELECT * FROM runs WHERE rowid < CASE WHEN ? IS NULL THEN 9223372036854775807
+                 ELSE (SELECT rowid FROM runs WHERE run_id=?) END ORDER BY rowid DESC",
+            )
+            .bind(before.clone())
+            .bind(before)
+            .fetch(reader)
+            .map(|row| run(row?))
+            .boxed()
+        })
+        .await
+    }
+
     // Send an unbounded JSON export in chunks from a single WAL snapshot.
     // Backpressure must never hold the scheduler's only writer. A wall clock
     // timeout releases the reader even if the client stops reading entirely.
-    pub(super) async fn export(&self, before: Option<String>) -> Result<axum::body::Body> {
+    async fn export_history<T: serde::Serialize + Send + 'static>(
+        &self,
+        fetch: impl for<'a> FnOnce(&'a mut sqlx::SqliteConnection) -> stream::BoxStream<'a, Result<T>>
+        + Send
+        + 'static,
+    ) -> Result<axum::body::Body> {
         let mut reader = self.readers.acquire().await?;
         let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(2);
         tokio::spawn(async move {
             let write = async {
-                let mut rows = sqlx::query(
-                    "SELECT * FROM runs WHERE rowid < CASE WHEN ? IS NULL THEN 9223372036854775807
-                     ELSE (SELECT rowid FROM runs WHERE run_id=?) END ORDER BY rowid DESC",
-                )
-                .bind(&before)
-                .bind(&before)
-                .fetch(&mut *reader);
+                let mut rows = fetch(&mut reader);
                 let mut chunk = vec![b'['];
                 let mut first = true;
                 while let Some(row) = rows.try_next().await? {
@@ -259,7 +278,7 @@ impl Store {
                         chunk.push(b',');
                     }
                     first = false;
-                    serde_json::to_writer(&mut chunk, &run(row)?)?;
+                    serde_json::to_writer(&mut chunk, &row)?;
                     if chunk.len() >= 65536
                         && sender.send(Ok(std::mem::take(&mut chunk))).await.is_err()
                     {

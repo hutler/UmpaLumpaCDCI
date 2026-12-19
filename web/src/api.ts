@@ -2,6 +2,8 @@ export type Status = 'queued' | 'running' | 'cancelling' | 'succeeded' | 'failed
 
 export interface Run {
   run_id: string;
+  job_id: string;
+  attempt_id: string | null;
   pipeline_id?: string;
   name?: string;
   agent_id?: string;
@@ -10,6 +12,17 @@ export interface Run {
   exit_code: number | null;
   reason: string | null;
   created_at: number;
+}
+
+export interface Pipeline {
+  pipeline_id: string;
+  plan: Snapshot;
+  runs: Run[];
+}
+
+export interface Queue {
+  agents: {id:string; busy:boolean; isolation:boolean; os:string; labels:string[]}[];
+  waiting: {run_id:string; wait_ms:number; reasons:string[]}[];
 }
 
 export interface Artifact {
@@ -101,8 +114,15 @@ export function commandText(run: Run) {
   return run.command.map(arg => !arg || /\s|"/.test(arg) ? JSON.stringify(arg) : arg).join(' ');
 }
 
+export class ConflictError extends Error {}
+
+export function staleReview(change: Change, head: Delivery | undefined, conflict: boolean) {
+  return conflict || change.expected_id !== (head?.id ?? null);
+}
+
 export function client(token: string) {
-  async function request<T>(path: string, method = 'GET', body?: string): Promise<T> {
+  async function request<T>(path: string, method = 'GET', body?: string, signal?: AbortSignal): Promise<T> {
+    const timeout = AbortSignal.timeout(path.endsWith('/ask') ? 100000 : 30000);
     const response = await fetch('/api/v1/' + path, {
       method,
       body,
@@ -112,16 +132,23 @@ export function client(token: string) {
       },
       cache: 'no-store',
       redirect: 'error',
-      signal: AbortSignal.timeout(path.endsWith('/ask') ? 100000 : 30000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
+    if (response.status === 403 && path.endsWith('/start')) {
+      const reason = await response.text();
+      if (reason.startsWith('project publication policy mismatch.')) throw Error(reason);
+    }
     if (response.status === 401 || response.status === 403) throw Error('Access denied. Check your token and permissions.');
+    if (response.status === 409) throw new ConflictError((await response.text()) || response.statusText);
     if (!response.ok) throw Error((await response.text()) || response.statusText);
     return response.json();
   }
 
   return {
     access: () => request<Access>('access'),
-    deliveries: (project: string) => request<Delivery[]>('channels?project=' + encodeURIComponent(project)),
+    deliveries: (project: string, signal?: AbortSignal) =>
+      request<Delivery[]>('channels?project=' + encodeURIComponent(project), 'GET', undefined, signal),
+    queue: (signal?: AbortSignal) => request<Queue>('queue', 'GET', undefined, signal),
     change: (change: Change) => request<Delivery>('channels','POST',JSON.stringify(change)),
     channelFile: async (item: Delivery) => {
       const res = await fetch('/api/v1/channels/' + encodeURIComponent(item.id) + '/download', {
@@ -166,7 +193,7 @@ export function client(token: string) {
     status: (id: string) => request<Run>('runs/' + id),
     logs: (id: string, offset: number) => request<LogChunk>('runs/' + id + '/log?offset=' + offset),
     artifacts: (id: string) => request<Artifact[]>('runs/' + id + '/artifacts'),
-    snapshot: async (id: string) => (await request<{plan: Snapshot}>('pipelines/' + id)).plan,
+    pipeline: (id: string) => request<Pipeline>('pipelines/' + id),
     cancel: (id: string) => request<Run>('runs/' + id + '/cancel', 'POST'),
     start: (command: string[]) => request<Run>('runs', 'POST', JSON.stringify({ command })),
   };

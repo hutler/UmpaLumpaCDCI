@@ -9,7 +9,7 @@ mod log_tail;
 #[cfg(feature = "log-timing")]
 mod log_timing;
 pub(crate) mod operations;
-mod projects;
+pub(crate) mod projects;
 mod session;
 mod store;
 
@@ -167,6 +167,7 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
     let protected = Router::new()
         .merge(channels::routes())
         .merge(projects::routes())
+        .route("/queue", get(queue_snapshot))
         .route("/runs", get(list))
         .route("/runs/{id}", get(status))
         .route("/runs/{id}/game", get(game::get))
@@ -316,8 +317,14 @@ fn can_read(app: &App, headers: &HeaderMap) -> bool {
     role(app, headers).is_ok()
 }
 
-async fn pipelines(State(app): State<Shared>) -> Result<Json<Vec<Pipeline>>, Error> {
-    Ok(Json(app.store.pipelines().await?))
+async fn pipelines(State(app): State<Shared>) -> Result<Response, Error> {
+    let body = app.store.export_pipelines().await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+async fn queue_snapshot(State(app): State<Shared>) -> Result<Json<serde_json::Value>, Error> {
+    let online = app.online.lock().await.clone();
+    Ok(Json(app.store.queue_snapshot(&online).await?))
 }
 
 async fn details(State(app): State<Shared>, Id(id): Id<String>) -> Result<Json<Pipeline>, Error> {

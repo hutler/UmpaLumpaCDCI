@@ -36,5 +36,26 @@ export function installed({dir,dirBin,file}) {
   if(process.env.SMELTER_TEST_IMAGE) agents.isolated=install('isolated','agent');
   const programs={smelter:server.path,'smelter-agent':trusted.path,
     'smelter-game':call(join(trusted.root,setup),'path',trusted.root,'--game')};
-  return {serverDir:server.data,programs,agents,installMs:Math.round(performance.now()-begin)};
+  function switchVersion(candidate) {
+    assert.ok(!process.env.SMELTER_TEST_PUBLIC_KEY && !agents.isolated, 'Only disposable two-component installs');
+    let args=['rollback'];
+    if(candidate) {
+      const pkg=join(dir,'candidate');
+      mkdirSync(pkg);
+      for (const name of ['smelter','smelter-agent','smelter-game','smelter-setup'])
+        copyFileSync(join(candidate,file(name)),join(pkg,file(name)));
+      call(process.execPath,resolve(import.meta.dirname,'../../scripts/sign-release.mjs'),
+        'sign',join(dir,'temporary.key'),pkg);
+      args=['update','--package',pkg];
+    }
+    for (const target of [server,trusted]) {
+      const updater=join(target.root,setup);
+      call(updater,args[0],target.root,...args.slice(1));
+      target.path=call(updater,'path',target.root);
+    }
+    programs.smelter=server.path;
+    programs['smelter-agent']=trusted.path;
+    programs['smelter-game']=call(join(trusted.root,setup),'path',trusted.root,'--game');
+  }
+  return {serverDir:server.data,programs,agents,installMs:Math.round(performance.now()-begin),switchVersion};
 }
