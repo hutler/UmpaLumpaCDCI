@@ -27,7 +27,7 @@
 
 ```powershell
 $zip = '.\Smelter-1.1.1-windows-x64.zip'
-$row = Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match '  Smelter-1\.1\.0-windows-x64\.zip$' }
+$row = Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match '  Smelter-1\.1\.1-windows-x64\.zip$' }
 $hash = $row.Split(' ')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $hash) { throw 'ZIP SHA-256' }
 $pkg = "$HOME\Smelter-1.1.1"
