@@ -68,6 +68,6 @@ cargo build --locked --workspace --release
 - **Администратору** — [установка, обновление и откат](docs/install.md), [переход со старых версий](docs/user-guide.md#обновление), [резервные копии и восстановление](docs/operations.md).
 - **Разработчику** — [сборка и тесты](docs/development.md), [приёмка](docs/acceptance.md), [нагрузка](docs/performance.md), [задержки журналов на Windows Server](docs/log-latency.md).
 
-В версии [1.0.1](https://github.com/hutler/UmpaLumpaCDCI/releases/tag/v1.0.1) чтение свежих строк отделено от записи в SQLite и повторного открытия файлов. Протокол 1 и схема SQLite 9 сохранены.
+В [Smelter 1.0.2](https://github.com/hutler/UmpaLumpaCDCI/releases/tag/v1.0.2) ускорена выгрузка истории, исправлено отображение старых попыток и медленных ответов Channels. Команда `queue` объясняет ожидание заданий, `check-projects` проверяет проекты до запуска. Для доверенных агентов добавлена [очистка рабочих каталогов](docs/operations.md#нехватка-диска-и-очистка). Протокол 1 и схема SQLite 9 сохранены.
 
 [MIT](LICENSE) © 2026 hutler.
