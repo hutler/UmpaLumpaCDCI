@@ -1,6 +1,8 @@
-# Руководство пользователя Smelter 1.2.0
+# Руководство пользователя Smelter 1.2.1
 
-Здесь вы установите сервер и исполнителя, соберёте файл, передадите его второму шагу и проверите результат. Затем можно зарегистрировать проект для коллег и перейти к игровым сборкам. Команды рассчитаны на Windows x64 и PowerShell 7. Для Linux x64 скачайте `Smelter-1.2.0-linux-x64.tar.gz` и откройте [установку в Bash](install.md#linux-bash).
+Для автоматизации используйте [установку без интерактивного ввода](agents/deployment.md) и [проверку проекта через CLI и MCP](agents/projects.md).
+
+Здесь вы установите сервер и исполнителя, соберёте файл, передадите его второму шагу и проверите результат. Затем можно зарегистрировать проект для коллег и перейти к игровым сборкам. Команды рассчитаны на Windows x64 и PowerShell 7. Для Linux x64 скачайте `Smelter-1.2.1-linux-x64.tar.gz` и откройте [установку в Bash](install.md#linux-bash).
 
 [Установка](#установка) · [Подключение](#подключение) · [Первый пайплайн](#первый-пайплайн) · [Команда](#регистрация-проекта) · [Диагностика](#диагностика) · [QA](#выдача-сборки-в-qa) · [Обновление](#обновление) · [Справка](#если-что-то-пошло-не-так)
 
@@ -19,18 +21,18 @@
 
 ## Установка
 
-На [странице выпусков](https://github.com/hutler/UmpaLumpaCDCI/releases) выберите версию 1.2.0 и скачайте `Smelter-1.2.0-windows-x64.zip` и `SHA256SUMS.txt`. Для первой команды достаточно программ из ZIP. Для пайплайна из этого руководства установите Node.js 24+ на агенте до запуска его процесса.
+На [странице выпусков](https://github.com/hutler/UmpaLumpaCDCI/releases) выберите версию 1.2.1 и скачайте `Smelter-1.2.1-windows-x64.zip` и `SHA256SUMS.txt`. Для первой команды достаточно программ из ZIP. Для пайплайна из этого руководства установите Node.js 24+ на агенте до запуска его процесса.
 
 ### 1. Проверьте архив
 
-Откройте PowerShell в каталоге загрузок. Сверьте ожидаемый хеш архива, хеш установщика и ключ издателя с доверенной записью о версии 1.2.0. Для распаковки выберите новый каталог.
+Откройте PowerShell в каталоге загрузок. Сверьте ожидаемый хеш архива, хеш установщика и ключ издателя с доверенной записью о версии 1.2.1. Для распаковки выберите новый каталог.
 
 ```powershell
-$zip = '.\Smelter-1.2.0-windows-x64.zip'
-$row = Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match '  Smelter-1\.2\.0-windows-x64\.zip$' }
+$zip = '.\Smelter-1.2.1-windows-x64.zip'
+$row = Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match '  Smelter-1\.2\.1-windows-x64\.zip$' }
 $hash = $row.Split(' ')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $hash) { throw 'ZIP SHA-256' }
-$pkg = "$HOME\Smelter-1.2.0"
+$pkg = "$HOME\Smelter-1.2.1"
 if (Test-Path $pkg) { throw 'Выберите новый каталог для распаковки' }
 Expand-Archive -LiteralPath $zip -DestinationPath $pkg
 $setup = "$pkg\smelter-setup.exe"
@@ -68,6 +70,8 @@ $ci = & "$s\smelter-setup.exe" path $s
 if ($LASTEXITCODE) { throw 'server path' }
 & $ci --data-dir "$s\data" init
 if ($LASTEXITCODE) { throw 'init' }
+& $ci --data-dir "$s\data" doctor
+if ($LASTEXITCODE) { throw 'doctor' }
 & $ci --data-dir "$s\data" serve
 ```
 
@@ -81,9 +85,10 @@ $a = "$HOME\SmelterAgent"
 $ci = & "$s\smelter-setup.exe" path $s
 $worker = & "$a\smelter-setup.exe" path $a
 $env:PATH = "$(Split-Path $worker);$env:PATH"
-& $ci --data-dir "$s\data" token --out "$a\data\enroll.token"
+& $ci --server https://localhost:7443 --data-dir "$s\data" --role admin token --out "$a\data\enroll.token"
 if ($LASTEXITCODE) { throw 'token' }
-& $worker --data-dir "$a\data" --ca "$s\data\cert.pem" --token-file "$a\data\enroll.token"
+[IO.File]::Copy("$s\data\cert.pem", "$a\data\cert.pem", $false)
+& $worker --server https://localhost:7443 --data-dir "$a\data" --ca "$a\data\cert.pem" --token-file "$a\data\enroll.token"
 ```
 
 Одноразовый токен действует 10 минут. Дождитесь `Agent … connected`. После регистрации удалите использованный файл, если он остался. При перезапуске снова задайте пути и выполните последнюю команду без `--token-file` и его значения. Не выпускайте токен заново, пока сохранён `agent.json`.
@@ -96,7 +101,7 @@ if ($LASTEXITCODE) { throw 'token' }
 $s = "$HOME\SmelterServer"
 $ci = & "$s\smelter-setup.exe" path $s
 $data = "$s\data"
-$pkg = "$HOME\Smelter-1.2.0"
+$pkg = "$HOME\Smelter-1.2.1"
 ```
 
 Если работаете прямо из распакованного ZIP, **вместо** этого выполните в каталоге ZIP
@@ -110,18 +115,19 @@ $data = "$pkg\.smelter"
 Отправьте первую команду и прочитайте результат.
 
 ```powershell
-$r = & $ci --data-dir $data --json run -- whoami.exe | ConvertFrom-Json
+$r = & $ci --server https://localhost:7443 --data-dir $data --role admin --json run -- whoami.exe | ConvertFrom-Json
 if ($LASTEXITCODE) { throw 'run' }
-& $ci --data-dir $data logs $r.run_id --follow
-& $ci --data-dir $data status $r.run_id
-& $ci --data-dir $data list
+$read = @('--server','https://localhost:7443','--data-dir',$data,'--role','reader')
+& $ci @read wait $r.run_id --timeout-secs 120
+if ($LASTEXITCODE) { throw "inspect run $($r.run_id)" }
+& $ci @read status $r.run_id
 ```
 
 `run` сразу возвращает ID. Код возврата самой команды отправки говорит лишь о приёме задания. Дождитесь `succeeded` и `exit_code` равного нулю в `status`. В журнале будет учётная запись исполнителя. После `--` передаются аргументы программы без автоматической подстановки оболочки.
 
 ### Отдельная машина
 
-Перед первым `init` определите DNS-имя сервера и адрес его сетевого интерфейса. Пример для новой установки — `init --host ci.example.org` и `serve --listen 192.0.2.10:7443`. Замените оба значения своими. Клиентам и агентам укажите `--server https://ci.example.org:7443`. Разрешите вход на этот порт на сервере только из нужной сети.
+Сначала согласуйте [карту узлов, перенос доверия и проверку сети](agents/networking.md). Перед первым `init` определите DNS-имя сервера и адрес его сетевого интерфейса. Пример для новой установки — `init --host ci.example.org` и `serve --listen 192.0.2.10:7443`. Замените оба значения своими. Клиентам и агентам укажите `--server https://ci.example.org:7443`. Согласуйте доступ к этому порту только из нужной сети.
 
 Передайте агенту по доверенному каналу `cert.pem` и одноразовый токен. Укажите местные пути через `--ca` и `--token-file`. Файлы `key.pem` и `admin.token` остаются на сервере. Новому клиенту достаточно своей копии `cert.pem` и одного файла роли. Перед повторным использованием примеров добавьте к клиентским командам адрес сервера и выберите нужный `--data-dir`.
 
@@ -133,11 +139,13 @@ if ($LASTEXITCODE) { throw 'run' }
 $file = "$pkg\examples\smelter.yml"
 & $ci --data-dir $data --json pipeline $file --param mode=Release --dry-run
 if ($LASTEXITCODE) { throw 'Проверьте YAML' }
-$p = & $ci --data-dir $data --json pipeline $file --param mode=Release | ConvertFrom-Json
+$p = & $ci --data-dir $data --role admin --json pipeline $file --param mode=Release | ConvertFrom-Json
 if ($LASTEXITCODE) { throw 'Постановка в очередь' }
 $build = ($p.runs | Where-Object name -eq 'build').run_id
 $verify = ($p.runs | Where-Object name -eq 'verify').run_id
-& $ci --data-dir $data logs $verify --follow
+& $ci --data-dir $data --role reader wait $p.pipeline_id --pipeline --timeout-secs 120
+if ($LASTEXITCODE) { throw "inspect pipeline $($p.pipeline_id)" }
+& $ci --data-dir $data --role reader logs $verify
 & $ci --data-dir $data details $p.pipeline_id
 ```
 
@@ -184,7 +192,7 @@ Get-FileHash $out -Algorithm SHA256
 }
 ```
 
-Дождитесь окончания работ и перезапустите `serve` без `init`. В отдельном закрытом каталоге клиента, например `$HOME\SmelterClient`, разместите только `cert.pem` и `operator.token`. В окне 3 выполните
+После [проверки реестра](#проверка-проектов-и-очереди) дождитесь окончания работ и перезапустите `serve` без `init`. В отдельном закрытом каталоге клиента, например `$HOME\SmelterClient`, разместите только `cert.pem` и `operator.token`. В окне 3 выполните
 
 ```powershell
 $client = @('--data-dir', "$HOME\SmelterClient", '--role', 'operator')
@@ -213,7 +221,12 @@ if ($LASTEXITCODE) { throw 'start demo' }
 ```powershell
 & $ci --data-dir $data check-projects
 & $ci --data-dir $data --json check-projects --resolve
-& $ci --data-dir $data queue
+```
+
+Для проверки очереди дождитесь запуска сервера и появления исполнителя.
+
+```powershell
+& $ci --server https://localhost:7443 --data-dir $data --role reader queue
 ```
 
 Первая команда выполняется локально. Вторая дополнительно запрашивает ревизии
@@ -273,7 +286,7 @@ $again = & $ci --data-dir $data --json retry $p.pipeline_id | ConvertFrom-Json
 
 ## Расширения
 
-В 1.2.0 доступны экспериментальные [локальные расширения](extensions/README.md) для источников, шагов, отчётов и доставки. Они отключены до установки администратором. [SDK и примеры](../sdk/README.md) входят в оба архива.
+В 1.2.1 доступны экспериментальные [локальные расширения](extensions/README.md) для источников, шагов, отчётов и доставки. Они отключены до установки администратором. [SDK и примеры](../sdk/README.md) входят в оба архива.
 
 ### Расширения в Runs с версии 1.1.1
 
@@ -290,19 +303,19 @@ $again = & $ci --data-dir $data --json retry $p.pipeline_id | ConvertFrom-Json
 
 ## Обновление
 
-В 1.2.0 администратор может проверить зависимости на вкладке [Modules](extensions/README.md#обзор-перед-изменением-версии). До включения профилей `snapshot` и `build_receiver` сохраните согласованную копию данных каждой роли. Для возврата к 1.1.1 после использования этих профилей восстановите данные из этой копии. См. [совместимость M8](extensions/compatibility.md).
+В 1.2.1 администратор может проверить зависимости на вкладке [Modules](extensions/README.md#обзор-перед-изменением-версии). До включения профилей `snapshot` и `build_receiver` сохраните согласованную копию данных каждой роли. Для возврата к 1.1.1 после использования этих профилей восстановите данные из этой копии. См. [совместимость M8](extensions/compatibility.md).
 
 Перед первым изменением реестра 1.1.0 на каждом узле
 [сохраните его копию](extensions/README.md#переход-с-110). После записи
-реестра версией 1.1.1 или 1.2.0 для возврата к 1.1.0 понадобится старая копия.
+реестра версией 1.1.1, 1.2.0 или 1.2.1 для возврата к 1.1.0 понадобится старая копия.
 
 **Перед включением расширений** сохраните копию данных сервера до первого запуска с M7. Старые серверы не читают планы с расширениями. Для возврата к 1.0.6 после таких запусков понадобится эта копия. Сначала обновите сервер, затем агентов и издателя. См. [порядок перехода](pipelines.md).
 
-При обновлении с подписанных версий 1.1.1, 1.1.0, 1.0.6, 1.0.5, 1.0.4, 1.0.3, 1.0.2, 1.0.1, 1.0.0 или M5 сохраняются протокол 1 и схема SQLite 9. Дождитесь завершения заданий и публикаций, остановите сервер, агентов, издателя и их автоматический перезапуск. Сделайте [проверенную резервную копию](operations.md#резервное-копирование) сервера и сохраните данные каждой роли. Проверьте новый пакет. Ниже пример для установленного сервера.
+При обновлении с подписанных версий 1.2.0, 1.1.1, 1.1.0, 1.0.6, 1.0.5, 1.0.4, 1.0.3, 1.0.2, 1.0.1, 1.0.0 или M5 сохраняются протокол 1 и схема SQLite 9. Дождитесь завершения заданий и публикаций, остановите сервер, агентов, издателя и их автоматический перезапуск. Сделайте [проверенную резервную копию](operations.md#резервное-копирование) сервера и сохраните данные каждой роли. Проверьте новый пакет. Ниже пример для установленного сервера.
 
 ```powershell
 $s = "$HOME\SmelterServer"
-$new = "$HOME\Smelter-1.2.0"
+$new = "$HOME\Smelter-1.2.1"
 & "$s\smelter-setup.exe" update $s --package $new
 if ($LASTEXITCODE) { throw 'update' }
 $ci = & "$s\smelter-setup.exe" path $s
@@ -325,4 +338,4 @@ $ci = & "$s\smelter-setup.exe" path $s
 | Видны старые ревизии | Сравните `details` двух запусков. `retry` сохраняет снимок, новый `start` снова разрешает источники. |
 | Лог обновляется с задержкой | Сравните `logs --follow` и веб-интерфейс. Проверьте нагрузку, запись на диск и [методику замеров](log-latency.md). |
 
-[К началу](#руководство-пользователя-smelter-102) · [Интеграция с Lode](lode.md) · [Все разделы](../README.md#документация)
+[К началу](#руководство-пользователя-smelter-121) · [Интеграция с Lode](lode.md) · [Все разделы](../README.md#документация)

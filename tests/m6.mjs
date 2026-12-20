@@ -17,7 +17,7 @@ const source=resolve(process.env.SMELTER_SCENE || join(import.meta.dirname,'../e
 const exe=process.platform==='win32'?'scene.exe':'scene';
 // Exercise the previous release, upgrade and rollback in disposable installations.
 const baseline=process.env.SMELTER_UPGRADE_FROM;
-const previousVersion='smelter 1.1.1', targetVersion='smelter 1.2.0';
+const previousVersion='smelter 1.2.0', targetVersion='smelter 1.2.1';
 let candidate,installation;
 const h=await setup(options=>{
   candidate=options.dirBin;

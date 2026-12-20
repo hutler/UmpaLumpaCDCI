@@ -1,6 +1,6 @@
 # Интеграция Smelter с Lode
 
-В этом руководстве Smelter 1.2.0 получает файлы из Lode 0.5.4, фиксирует ревизию и передаёт результат как артефакт. Сначала вы проверите ветку вручную. Затем сможете подключить Git, автоматический запуск и возврат статуса в Lode Checks для конкретной версии shelf.
+В этом руководстве Smelter 1.2.1 получает файлы из Lode 0.5.4, фиксирует ревизию и передаёт результат как артефакт. Сначала вы проверите ветку вручную. Затем сможете подключить Git, автоматический запуск и возврат статуса в Lode Checks для конкретной версии shelf.
 
 [Доступ](#доступ) · [Первая сборка](#первая-сборка) · [Повтор](#как-проверить-повтор) · [Git и Lode](#git-и-lode) · [События](#сборка-ветки-по-событию) · [Проверка shelf](#проверка-shelf) · [Диагностика](#диагностика)
 
@@ -64,7 +64,7 @@ lode --json log --depot game --branch main -n 1
 
 ## Первая сборка
 
-Возьмите [examples/lode.yml](../examples/lode.yml) из архива 1.2.0 либо сохраните следующий текст как `lode.yml`. Замените URL на свой.
+Возьмите [examples/lode.yml](../examples/lode.yml) из архива 1.2.1 либо сохраните следующий текст как `lode.yml`. Замените URL на свой.
 
 ```yaml
 version: 1
@@ -94,11 +94,13 @@ jobs:
 $plan = & $ci --data-dir $data --json pipeline .\lode.yml --dry-run | ConvertFrom-Json
 if ($LASTEXITCODE) { throw 'Проверьте YAML и доступ к Lode' }
 $plan.sources | Format-Table kind, path, branch, revision
-$p = & $ci --data-dir $data --json pipeline .\lode.yml | ConvertFrom-Json
+$p = & $ci --data-dir $data --role admin --json pipeline .\lode.yml | ConvertFrom-Json
 if ($LASTEXITCODE) { throw 'pipeline' }
 $p.plan.sources | Format-Table kind, path, branch, revision
 $id = ($p.runs | Where-Object name -eq 'verify').run_id
-& $ci --data-dir $data logs $id --follow
+& $ci --data-dir $data --role reader wait $p.pipeline_id --pipeline --timeout-secs 120
+if ($LASTEXITCODE) { throw "inspect pipeline $($p.pipeline_id)" }
+& $ci --data-dir $data --role reader logs $id
 & $ci --data-dir $data details $p.pipeline_id
 & $ci --data-dir $data artifacts $id
 & $ci --data-dir $data download $id snapshot.txt --out ".\snapshot-$id.txt"
@@ -131,6 +133,8 @@ $fresh = & $ci --data-dir $data --json pipeline .\lode.yml | ConvertFrom-Json
 Для повторного скачивания берите `run_id` из соответствующего нового пайплайна. Если получить зафиксированную ревизию нельзя, попытка завершится ошибкой. Для компилируемых пакетов одинаковые ревизии сами по себе не гарантируют одинаковые байты.
 
 ## Git и Lode
+
+Для первого прогона без готовой игры используйте [самодостаточный пример Git и Lode](agents/projects.md) из пакета. Он читает `code/version.txt` и `assets/marker.txt`, сохраняет `pair.txt` и позволяет проверить повтор после смены ревизии.
 
 Размещайте код и контент в непересекающихся каталогах. В примере команда из доверенного репозитория получает каталог ресурсов как аргумент. Замените путь скрипта и имя результата на реальные. На узле разрешения плана и агенте нужны оба клиента и доступ к обоим источникам.
 

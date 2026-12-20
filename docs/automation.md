@@ -1,14 +1,15 @@
 # Внешние агенты, CLI и MCP
 
-В Smelter M3 внешний агент может запустить заранее зарегистрированный проект,
+В Smelter 1.2.1 внешний агент может запустить заранее зарегистрированный проект,
 проверить результат и открыть нужный фрагмент лога. Для этого достаточно
 Smelter и исполнителя с инструментами сборки. Модель подключать не требуется.
 
 ## Права
 
+Сначала сверьте [права процесса и согласие владельца](agents/security.md).
 Доступ к API задаёт токен на сервере. Параметр CLI `--role` выбирает локальный
-файл из каталога `--data-dir`. При первом запуске `serve` сервер создаёт
-недостающие токены делегированных ролей. Передайте клиенту только `cert.pem` и один файл
+файл из каталога `--data-dir`. При новой установке `init` создаёт токены
+всех четырёх ролей. Передайте клиенту только `cert.pem` и один файл
 токена. Не копируйте приватный ключ сервера, другие токены или каталог сервера
 целиком. Запретите остальным пользователям чтение каталога клиента.
 
@@ -59,21 +60,24 @@ MCP без `--role` всегда использует `reader.token`.
 
 ## Запуск и проверка из PowerShell
 
-Создайте отдельный каталог `./client` с файлами `cert.pem` и `operator.token`.
-Укажите адрес сервера и путь к бинарнику. Пример использует `smelter` из PATH.
+В закрытом каталоге `$client` должны быть `cert.pem` и `operator.token`.
+Задайте `$url` и абсолютный `$ci` по [инструкции клиента](agents/security.md#выбор-клиента).
+Здесь и ниже просматривайте результаты в доверенном окне. Не передавайте сырые
+ответы модели. Пример запускает зарегистрированный `demo` один раз.
 
 ```powershell
-$ci = @('--server', 'https://localhost:7443', '--data-dir', './client', '--role', 'operator', '--json')
-smelter @ci projects
-$p = smelter @ci start demo | ConvertFrom-Json
-$run = ($p.runs | Where-Object name -eq 'build').run_id
-smelter @ci logs $run --follow
-smelter @ci details $p.pipeline_id
-$report = smelter @ci diagnostics $run | ConvertFrom-Json
+$api = @('--server', $url, '--data-dir', $client, '--role', 'operator', '--json')
+$projects = & $ci @api projects | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or 'demo' -notin $projects.name) { throw 'projects' }
+$plan = & $ci @api start demo | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$plan.pipeline_id) { throw 'Check pipeline history before retrying' }
+$run = ($plan.runs | Where-Object name -eq 'build').run_id
+& $ci @api wait $plan.pipeline_id --pipeline --timeout-secs 900 | Out-Null
+$result = $LASTEXITCODE
+if ($result -ne 0) { throw "wait $result. Inspect status before retrying." }
+$report = & $ci @api diagnostics $run | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'diagnostics' }
 $report.metrics
-if ($report.errors.Count) {
-    smelter @ci logs $run --offset $report.errors[0].offset
-}
 ```
 
 Каждая попытка имеет свой `run_id`. В отчёте `log_line` указывает номер строки
@@ -86,21 +90,22 @@ if ($report.errors.Count) {
 ## MCP через stdio
 
 Настройте MCP-клиент на запуск дочернего процесса. Пример для режима чтения
-использует каталог с `cert.pem` и `reader.token`.
+использует каталог с `cert.pem` и `reader.token`. Замените пример пути `command`
+на проверенный абсолютный путь и обновляйте его после смены версии.
 
 ```json
 {
   "mcpServers": {
     "smelter": {
-      "command": "smelter",
-      "args": ["--server", "https://localhost:7443", "--data-dir", "E:/ci/reader", "mcp"]
+      "command": "E:/ci/client/smelter.exe",
+      "args": ["--server", "https://localhost:7443", "--data-dir", "E:/ci/reader", "--role", "reader", "mcp"]
     }
   }
 }
 ```
 
-Для управляемых запусков выберите каталог оператора и добавьте аргументы
-`"--role", "operator"` перед `"mcp"`. После `initialize` клиент может вызвать
+Для управляемых запусков выберите каталог оператора и замените
+`"reader"` на `"operator"` после `"--role"`. После `initialize` клиент может вызвать
 `tools/list`. MCP не принимает произвольные команды, YAML, URL, пути к файлам
 или смену роли через аргументы инструментов. Токен передаётся только в заголовке
 HTTP-запроса к серверу. Такой запрос `tools/call` запускает проект от имени оператора.
@@ -148,19 +153,22 @@ HTTP-запроса к серверу. Такой запрос `tools/call` за
 
 ## История по страницам
 
-В сборке из текущих исходников `list` и `pipelines` поддерживают `--limit` от 1 до 1000.
+Команды `list` и `pipelines` поддерживают `--limit` от 1 до 1000.
 Для следующей страницы передайте `--before` с последним `run_id` или `pipeline_id`.
 Это исключительная граница. Новые записи не сдвигают следующую страницу даже при
 совпадении времени создания. Неизвестный курсор даёт пустой массив. Один пайплайн
 включает все шаги и попытки, даже если длина страницы равна единице.
 
 ```powershell
-$page = smelter --json pipelines --project tide --limit 25 | ConvertFrom-Json
+# Для чтения укажите другой $client с cert.pem и reader.token
+$api = @('--server', $url, '--data-dir', $client, '--role', 'reader', '--json')
+$page = & $ci @api pipelines --project tide --limit 25 | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'pipelines' }
 if ($page.Count -eq 25) {
-    smelter --json pipelines --project tide --limit 25 --before $page[-1].pipeline_id
+    & $ci @api pipelines --project tide --limit 25 --before $page[-1].pipeline_id
+    if ($LASTEXITCODE -ne 0) { throw 'next page' }
 }
-smelter --json list --limit 50
-smelter --json pipelines --all > pipelines.json
+& $ci @api list --limit 50
 ```
 
 Фильтр `--project` выбирает зарегистрированные запуски конкретного проекта.
@@ -200,9 +208,10 @@ smelter --json pipelines --all > pipelines.json
 код сохраняется до чтения журнала, чтобы последняя команда его не заменила.
 
 ```powershell
-smelter --json wait $env:RUN_ID --timeout-secs 900
+$PSNativeCommandUseErrorActionPreference = $false
+& $ci --server $url --data-dir $client --role reader --json wait $env:RUN_ID --timeout-secs 900
 $result = $LASTEXITCODE
-smelter logs $env:RUN_ID
+$log = & $ci --server $url --data-dir $client --role reader --json logs $env:RUN_ID
 exit $result
 ```
 
@@ -210,14 +219,15 @@ exit $result
 
 ```bash
 result=0
-smelter --json wait "$PIPELINE_ID" --pipeline --timeout-secs 900 || result=$?
+"$ci" --server "$url" --data-dir "$client" --role reader --json wait "$PIPELINE_ID" --pipeline --timeout-secs 900 || result=$?
 exit "$result"
 ```
 
 ## Гипотеза модели
 
 Если на сервере [настроена модель](ai.md), выполните
-`smelter --role operator ask RUN_ID "Как проверить причину ошибки?"`.
+в PowerShell с каталогом оператора
+`& $ci --server $url --data-dir $client --role operator ask RUN_ID "Как проверить причину ошибки?"`.
 В MCP передайте `run_id` и `question`. Пример тела запроса REST
 
 ```json

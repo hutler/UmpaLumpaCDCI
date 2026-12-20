@@ -1,0 +1,24 @@
+# Replace both URLs in a trusted server-side copy before use.
+version: 1
+sources:
+  - kind: git
+    url: https://git.example.org/game.git
+    branch: main
+    path: code
+  - kind: lode
+    url: https://lode.example.org/game
+    branch: main
+    path: assets
+jobs:
+  build:
+    command:
+      - node
+      - -e
+      - |
+        const fs = require('node:fs');
+        const code = fs.readFileSync('code/version.txt', 'utf8').trim();
+        const marker = fs.readFileSync('assets/marker.txt', 'utf8').trim();
+        if (!code || !marker) throw Error('Empty input');
+        fs.writeFileSync('pair.txt', code + '|' + marker);
+    artifacts: [pair.txt]
+    timeout_secs: 60

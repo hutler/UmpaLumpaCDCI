@@ -17,7 +17,7 @@ export async function until(fn, timeoutMs = 30000) {
   throw Error('Timed out waiting for ' + fn.toString());
 }
 
-async function freePort() {
+export async function freePort() {
   const socket = createServer().listen(0, '127.0.0.1');
   await once(socket, 'listening');
   const { port } = socket.address();

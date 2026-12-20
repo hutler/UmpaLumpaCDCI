@@ -59,7 +59,7 @@ jobs:
       - run: node tests/extension-history.mjs
         env:
           SMELTER_UPGRADE_FROM: ${{ env.PREVIOUS_PACKAGE }}
-      - name: Verify 1.1.1 for mixed-version dispatch and upgrade tests
+      - name: Verify 1.1.1 for mixed-version dispatch
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -79,8 +79,26 @@ jobs:
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.1.1 archive' }
           tar -xf $archive -C $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
-          "UPGRADE_PACKAGE=$dir" | Out-File $env:GITHUB_ENV -Append
           "SMELTER_OLD_AGENT=$(Join-Path $dir $exe)" | Out-File $env:GITHUB_ENV -Append
+      - name: Verify 1.2.0 for upgrade and rollback tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($IsWindows) {
+            $file = 'Smelter-1.2.0-windows-x64.zip'
+            $hash = 'f9de5a0a35b7c50fe9bad17dda4301aa1441f0db866f98edb401c1787765f51f'
+          } else {
+            $file = 'Smelter-1.2.0-linux-x64.tar.gz'
+            $hash = 'e5577df5d5c1e7a02f369fa7abb24fa0aaf5a4bf727e38ecd30de9c390008340'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'smelter-120'
+          $archive = Join-Path $env:RUNNER_TEMP $file
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Invoke-WebRequest "https://github.com/hutler/UmpaLumpaCDCI/releases/download/v1.2.0/$file" -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.2.0 archive' }
+          tar -xf $archive -C $dir
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          "UPGRADE_PACKAGE=$dir" | Out-File $env:GITHUB_ENV -Append
       - run: node tests/extensions.mjs
       - run: node tests/sdk-author.mjs
       - run: node tests/m8-refresh.mjs
@@ -138,6 +156,7 @@ jobs:
             Write-Output $actual
           }
           $bin | Out-File $env:GITHUB_PATH -Append
+      - run: node tests/agent-package.mjs --bin-dir target/debug
       - name: Exercise Windows source and install tests with a deep TEMP
         if: runner.os == 'Windows'
         shell: pwsh
@@ -169,7 +188,7 @@ jobs:
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
-      - name: Verify three installed roles through 1.1.1 upgrade and rollback
+      - name: Verify three installed roles through 1.2.0 upgrade and rollback
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}

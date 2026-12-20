@@ -1,5 +1,9 @@
 # Эксплуатация сервера
 
+Для ИИ-агента подготовлены [мониторинг](agents/monitoring.md),
+[проверки после сбоя](agents/troubleshooting.md), [обслуживание ролей](agents/administration.md)
+и [контрольное восстановление](agents/disaster-recovery.md).
+
 Команды `backup`, `restore` и `rotate-tokens` выполняются локально с правами
 владельца каталога данных. Сетевой доступ и токены клиента для них не нужны.
 Не давайте исполнителям и пользователям интерфейса доступ к этим файлам.
@@ -91,8 +95,10 @@ WAL, логами, артефактами, ключами и настройка�
 до прохождения проверок. Используются временные каталоги рядом с назначением.
 Проверяйте код возврата и сохраняйте предыдущую копию до проверки новой.
 
-Отдельно сохраняйте указанные вне каталога данные, включая YAML и настройки
-проектов, ключи провайдеров, репозитории и постоянный журнал выделенного
+Отдельно сохраняйте данные вне каталога, включая YAML, настройки проектов,
+ключи провайдеров, репозитории, хранилища `snapshot` со старыми индексами и
+объектами, локальные разрешения исполнителей, профили, `delivery-journal`,
+пакеты и квитанции получателей и постоянный журнал выделенного
 [издателя Steam](steam.md). Согласуйте время их копирования при остановленных
 процессах. Восстановление SQLite само по себе не возвращает состояние
 внешних систем.
@@ -150,7 +156,7 @@ smelter --data-dir "$HOME/SmelterServer/data" restore --from /mnt/backup/server-
 - Ожидающие отправки статусов помечаются `superseded`, необработанные
   события пропускаются. Счётчики `stopped`, `checks` и `events` показывают
   затронутые записи. Внешний издатель работает отдельно.
-- Файлы `extensions.json`, `events.json`, `publishers.json`, `ai.json`,
+- Файлы `extensions.json`, `extension-resources.json`, `events.json`, `publishers.json`, `ai.json`,
   `steam.json`, `destinations.json` и `deploy.json` при наличии получают
   суффикс `.disabled`. Если имя занято, сервер выбирает первый свободный
   суффикс из `.disabled.1`, `.disabled.2` и далее. Старые файлы остаются
@@ -188,13 +194,15 @@ smelter --data-dir "$HOME/SmelterServer/data" restore --from /mnt/backup/server-
 
 Для обновления одного агента можно оставить сервер и остальных исполнителей
 в работе. Получите полный ID через `queue`. Администратор выполняет команды
-на доверенной машине с `cert.pem` и `admin.token`. Для удалённого сервера
-укажите также `--server https://HOST:PORT`.
+на доверенной машине с `cert.pem` и `admin.token` в `$adminClient`.
+Ниже приведены вызовы Bash. Переменные, сроки ожидания, порядок остановки
+и команды PowerShell есть в [памятке администратора](agents/administration.md).
 
 ```sh
-smelter --data-dir DATA --json queue
-smelter --data-dir DATA --role admin agent ID drain
-smelter --data-dir DATA --role admin --json agent ID status
+"$ci" --server "$url" --data-dir "$adminClient" --role admin --json queue
+# Сверьте полный agentId с владельцем узла до drain
+"$ci" --server "$url" --data-dir "$adminClient" --role admin --json agent "$agentId" drain
+"$ci" --server "$url" --data-dir "$adminClient" --role admin --json agent "$agentId" status
 ```
 
 После `drain` сервер не назначает этому исполнителю новые команды. Уже
@@ -212,7 +220,7 @@ smelter --data-dir DATA --role admin --json agent ID status
 `online` и `draining` истинны, затем верните исполнителя в пул.
 
 ```sh
-smelter --data-dir DATA --role admin agent ID resume
+"$ci" --server "$url" --data-dir "$adminClient" --role admin --json agent "$agentId" resume
 ```
 
 Для интеграций доступны `GET /api/v1/agents/{id}`,
