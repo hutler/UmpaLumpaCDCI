@@ -13,18 +13,20 @@
 Используйте закрытый каталог в профиле. На Windows каталог наследует ACL
 родителя, на Linux установщик задаёт режим `0700`.
 
-## Готовые пакеты 1.2.0
+## Готовые пакеты 1.2.1
 
-В [выпуске на GitHub](https://github.com/hutler/UmpaLumpaCDCI/releases/tag/v1.2.0) выберите ZIP для Windows x64 или tar.gz для Linux x64. Linux-пакет собран на Ubuntu 24.04 для x86-64 с glibc. Скачайте также `SHA256SUMS.txt`. Для Linux выполните в каталоге загрузок следующие команды, затем проверьте сам установщик по разделу ниже.
+В [выпуске на GitHub](https://github.com/hutler/UmpaLumpaCDCI/releases/tag/v1.2.1) выберите ZIP для Windows x64 или tar.gz для Linux x64. Linux-пакет собран на Ubuntu 24.04 для x86-64 с glibc. Скачайте также `SHA256SUMS.txt`. Для Linux выполните в каталоге загрузок следующие команды, затем проверьте сам установщик по разделу ниже.
 
 ```bash
-grep '  Smelter-1\.2\.0-linux-x64\.tar\.gz$' SHA256SUMS.txt | sha256sum --check - &&
-  mkdir Smelter-1.2.0 &&
-  tar -xzf Smelter-1.2.0-linux-x64.tar.gz -C Smelter-1.2.0 &&
-  cd Smelter-1.2.0
+grep '  Smelter-1\.2\.1-linux-x64\.tar\.gz$' SHA256SUMS.txt | sha256sum --check - &&
+  mkdir Smelter-1.2.1 &&
+  tar -xzf Smelter-1.2.1-linux-x64.tar.gz -C Smelter-1.2.1 &&
+  cd Smelter-1.2.1
 ```
 
 ## Первый запуск на одной машине
+
+Ниже — ручной запуск на одноразовой доверенной машине. В рабочей среде используйте отдельные учётные записи. Для неинтерактивной установки с заранее проверенными значениями, отдельными клиентскими каталогами и повторного запуска следуйте [инструкции развёртывания](agents/deployment.md). Перед первым `init` на нескольких узлах выберите [сетевую схему](agents/networking.md).
 
 ### Windows, PowerShell 7
 
@@ -49,6 +51,8 @@ $ci = & "$s\smelter-setup.exe" path $s
 if ($LASTEXITCODE) { throw 'server' }
 & $ci --data-dir "$s\data" init
 if ($LASTEXITCODE) { throw 'init' }
+& $ci --data-dir "$s\data" doctor
+if ($LASTEXITCODE) { throw 'doctor' }
 & $ci --data-dir "$s\data" serve
 ```
 
@@ -63,10 +67,13 @@ if ($LASTEXITCODE) { throw 'server' }
 $worker = & "$a\smelter-setup.exe" path $a
 if ($LASTEXITCODE) { throw 'agent' }
 $env:PATH = "$(Split-Path $worker);$env:PATH"
-& $ci --data-dir "$s\data" token --out "$a\data\enroll.token"
+& $ci --server https://localhost:7443 --data-dir "$s\data" --role admin token --out "$a\data\enroll.token"
 if ($LASTEXITCODE) { throw 'token' }
-& $worker --data-dir "$a\data" --ca "$s\data\cert.pem" --token-file "$a\data\enroll.token"
+[IO.File]::Copy("$s\data\cert.pem", "$a\data\cert.pem", $false)
+& $worker --server https://localhost:7443 --data-dir "$a\data" --ca "$a\data\cert.pem" --token-file "$a\data\enroll.token"
 ```
+
+Дождитесь сообщения `Agent … connected` и [запустите пробную команду](user-guide.md#окно-3-клиент) в третьем окне PowerShell.
 
 ### Linux, Bash
 
@@ -85,6 +92,7 @@ a="$HOME/SmelterAgent"
 ./smelter-setup install "$a" --component agent --key "$key"
 ci=$("$s/smelter-setup" path "$s")
 "$ci" --data-dir "$s/data" init
+"$ci" --data-dir "$s/data" doctor
 "$ci" --data-dir "$s/data" serve
 ```
 
@@ -97,12 +105,27 @@ a="$HOME/SmelterAgent"
 ci=$("$s/smelter-setup" path "$s")
 worker=$("$a/smelter-setup" path "$a")
 export PATH="$(dirname "$worker"):$PATH"
-"$ci" --data-dir "$s/data" token --out "$a/data/enroll.token"
-"$worker" --data-dir "$a/data" --ca "$s/data/cert.pem" --token-file "$a/data/enroll.token"
+"$ci" --server https://localhost:7443 --data-dir "$s/data" --role admin token --out "$a/data/enroll.token"
+test ! -e "$a/data/cert.pem"
+cp -n "$s/data/cert.pem" "$a/data/cert.pem"
+"$worker" --server https://localhost:7443 --data-dir "$a/data" --ca "$a/data/cert.pem" --token-file "$a/data/enroll.token"
 ```
 
-Дождитесь сообщения `Agent … connected` и [запустите пробную команду](user-guide.md#окно-3-клиент)
-клиентом с тем же каталогом сервера. При повторном запуске
+Дождитесь `Agent … connected`. В третьем терминале выполните пробное задание. Для чтения JSON здесь нужен `python3`.
+
+```bash
+set -euo pipefail
+s="$HOME/SmelterServer"
+ci=$("$s/smelter-setup" path "$s")
+api=(--server https://localhost:7443 --data-dir "$s/data" --role admin --json)
+"$ci" "${api[@]}" queue
+id=$("$ci" "${api[@]}" run -- whoami | python3 -c 'import json,sys; print(json.load(sys.stdin)["run_id"])')
+"$ci" "${api[@]}" wait "$id" --timeout-secs 120
+```
+
+Проверьте код 0, `status=succeeded` и `exit_code=0`. При таймауте узнайте результат через `status` по сохранённому ID без повторной отправки.
+
+На обеих ОС при повторном запуске
 заново запросите пути командой `path` и запускайте `serve` и исполнителя без
 `init`, `token` и `--token-file`. Регистрация хранится в `data/agent.json`.
 Использованный одноразовый токен можно удалить.
@@ -124,7 +147,7 @@ export PATH="$(dirname "$worker"):$PATH"
 
 ## Обновление и откат
 
-Перед обновлением остановите все роли и сохраните их данные. Для возврата к 1.1.1 после использования новых профилей M8 потребуется [копия до их включения](extensions/compatibility.md). Для возврата к 1.1.0 после изменения реестра понадобится [его старая копия](extensions/README.md#переход-с-110). Сервер 1.0.6 не читает планы с расширениями. Для возврата к нему сохраните копию до M7. [Порядок обновления и ограничения](pipelines.md).
+При общем обновлении остановите все роли и сохраните их данные. Для обслуживания одного исполнителя используйте отдельный порядок ниже. См. [проверки перехода с 1.2.0 на 1.2.1 и прерывания](agents/administration.md). Для возврата к 1.1.1 после использования новых профилей M8 потребуется [копия до их включения](extensions/compatibility.md). Для возврата к 1.1.0 после изменения реестра понадобится [его старая копия](extensions/README.md#переход-с-110). Сервер 1.0.6 не читает планы с расширениями. Для возврата к нему сохраните копию до M7. [Порядок обновления и ограничения](pipelines.md).
 
 При переходе с версии ниже 1.0.6 остановите все процессы издателя и отключите их
 автозапуск. До смены версии сверьте назначения, очередь и нерешённые операции.
@@ -141,15 +164,19 @@ export PATH="$(dirname "$worker"):$PATH"
 При обновлении одного агента на сервере с поддержкой `agent ID drain`
 сначала [приостановите выдачу работы](operations.md#обслуживание-исполнителя)
 и дождитесь `ready_to_stop: true`. Остальные агенты могут продолжать работу.
-После обновления верните этот ID в пул командой `agent ID resume`.
+После обновления запустите исполнителя с прежними данными. Убедитесь, что у
+того же ID `online` и `draining` равны `true`. Верните этот ID в пул командой
+`agent ID resume` и только затем запустите пробное задание с уникальной меткой
+этого исполнителя. Проверьте `agent_id` у фактической попытки.
 
-1. Прекратите постановку новых заданий, дождитесь завершения активных
+1. В общем окне прекратите постановку новых заданий, дождитесь завершения
    попыток и публикаций. Остановите обслуживаемый процесс, включая `watch`,
    и его автоматический перезапуск. Сохраните копию всего `data`.
 2. Запустите **уже установленный** `smelter-setup` и укажите распакованный
    новый пакет. Пример для исполнителя на Windows и Linux приведён ниже.
 3. Снова получите путь командой `path`, обновите PATH для игровых тестов и
-   перезапустите процесс. Проверьте подключение и выполните пробное задание.
+   перезапустите процесс. Проверьте подключение. Если был `drain`, выполните
+   проверку ID и `resume` по описанному выше порядку до пробного задания.
 4. Если новая версия не работает, остановите процесс, выполните `rollback`
    и повторите шаг 3. Откат переключает программы и сохраняет данные.
    Повторный `rollback` меняет местами предыдущую и текущую сборки.
