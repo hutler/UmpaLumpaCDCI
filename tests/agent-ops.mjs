@@ -41,10 +41,18 @@ try {
   const credentials=read(agentPath);
   const {agent_id:id,token}=JSON.parse(credentials);
   const inspect=(...args)=>cli('agent',id,...args);
+  const offline=()=>queue().offline_agents.find(a=>a.id===id);
+  const initial=await until(()=>inspect().last_seen_ms);
+  assert.ok(Number.isSafeInteger(initial) && initial>0 && initial<=Date.now());
+  await until(()=>inspect().last_seen_ms>initial,10000);
+  assert.equal(offline(),undefined);
   const current=plan({command:wait}).runs[0].run_id;
   await until(()=>cli('logs',current).text.includes('active'));
   for(const role of ['reader','operator','publisher']){
-    for(const action of ['drain','resume']) {
+    const snapshot=cli('--role',role,'queue');
+    assert.ok(snapshot.agents.find(a=>a.id===id).last_seen_ms>=initial);
+    assert.ok(!JSON.stringify(snapshot).includes(token));
+    for(const action of ['status','drain','resume']) {
       assert.throws(()=>cli('--role',role,'agent',id,action),/401|403/);
     }
   }
@@ -70,6 +78,10 @@ try {
   // Update just the paused worker while the server and other worker stay live.
   await h.stop(primary);
   await until(()=>!inspect().online);
+  const stopped=inspect().last_seen_ms;
+  assert.ok(stopped>=initial);
+  assert.deepEqual(offline(),{id,last_seen_ms:stopped,draining:true,revoked:false});
+  assert.equal(inspect().last_seen_ms,stopped);
   const candidate=join(dir,'candidate');
   mkdirSync(candidate);
   for(const name of ['smelter','smelter-agent','smelter-setup','smelter-game']){
@@ -83,7 +95,8 @@ try {
   a.path=updated;
   install.programs['smelter-agent']=updated;
   primary=h.startAgent('trusted');
-  await until(()=>inspect().ready_to_stop);
+  await until(()=>inspect().ready_to_stop && inspect().last_seen_ms>stopped);
+  assert.equal(offline(),undefined);
   assert.equal(cli('status',next).status,'queued');
   assert.equal(inspect('resume').draining,false);
   await runState(next,'succeeded');
@@ -97,8 +110,9 @@ try {
   assert.equal(inspect('drain').run_id,runId);
   await h.stop(primary);
   await runState(runId,'lost');
-  const disconnected=inspect();
+  const disconnected=await until(()=>{const s=inspect();return !s.online && s});
   assert.ok(disconnected.draining && !disconnected.online && !disconnected.ready_to_stop);
+  assert.equal(offline().last_seen_ms,disconnected.last_seen_ms);
   primary=h.startAgent('trusted');
   await until(()=>inspect().ready_to_stop);
   await h.stop(server);
@@ -118,11 +132,15 @@ try {
   inspect('drain');
   await h.stop(primary);
   await h.stop(other);
+  await until(()=>queue().offline_total===2);
+  const beforeRestart=offline().last_seen_ms;
   await h.stop(server);
   const snapshot=join(dir,'backup');
   const backup=cli('backup','--out',snapshot);
   cli('rotate-tokens','--confirm');
   server=await h.startServer();
+  assert.deepEqual(offline(),{id,last_seen_ms:beforeRestart,draining:true,revoked:true});
+  assert.equal(inspect().last_seen_ms,beforeRestart);
   const start=performance.now();
   unauthorized=spawn(updated,['--data-dir',agentDir,'--ca',join(serverDir,'cert.pem'),'--server',serverUrl],
     {cwd:dir,windowsHide:true,stdio:['ignore','pipe','pipe']});
@@ -136,6 +154,7 @@ try {
   assert.match(log,/re-enroll/);
   assert.ok(read(agentPath)===credentials,'credentials modified');
   assert.ok(inspect().revoked);
+  assert.equal(offline().last_seen_ms,beforeRestart);
   assert.throws(()=>inspect('resume'),/409/);
   // Administrators retain the old identity outside the working data directory.
   renameSync(agentPath,join(dir,'retired.json'));
@@ -150,6 +169,7 @@ try {
   cli('restore','--from',snapshot,'--sha256',backup.sha256);
   await h.startServer();
   assert.ok(inspect().revoked && inspect().draining);
+  assert.equal(offline().last_seen_ms,beforeRestart);
   assert.throws(()=>inspect('resume'),/409/);
   console.log('Revocation, backoff, manual re-enrollment and restored maintenance state verified');
 } finally {

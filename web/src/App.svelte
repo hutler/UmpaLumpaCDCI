@@ -410,6 +410,11 @@
             {#if selected.exit_code !== null}<strong>Exit code {selected.exit_code}</strong>{/if}
             {#if selected.reason}<span>{selected.reason}</span>{/if}
           </div>
+          <details class="identifiers" data-testid="attempt-ids">
+            <summary>{selected.attempt_id ? 'Attempt ' + selected.attempt_id.slice(0,8) : 'Not assigned'} · Run ID</summary>
+            <code>Run {selected.run_id}</code>
+            {#if selected.attempt_id}<code>Attempt {selected.attempt_id}</code>{/if}
+          </details>
           {#if pipelineError}<p role="alert">Pipeline · {pipelineError}</p>{/if}
           {#if fileError}<p role="alert">Artifacts · {fileError}</p>{/if}
           {#if selected.pipeline_id && details && snapshot}
@@ -434,7 +439,7 @@
                   <button class="badge {sibling.status}" aria-current={sibling.run_id === selected.run_id ? 'step' : undefined}
                     data-run-id={sibling.run_id} data-attempt-id={sibling.attempt_id}
                     title={'Run ' + sibling.run_id + (sibling.attempt_id ? ' · Attempt ' + sibling.attempt_id : '')}
-                    onclick={() => navigate(sibling.run_id)}>{sibling.name} · {sibling.status} · {sibling.run_id.slice(0,8)}{previous ? ' · Previous' : ''}</button>
+                    onclick={() => navigate(sibling.run_id)}>{sibling.name} · {sibling.status} · Run {sibling.run_id.slice(0,8)}{sibling.attempt_id ? ' · Attempt ' + sibling.attempt_id.slice(0,8) : ''}{previous ? ' · Previous' : ''}</button>
                 {/each}
               </div>
               {#if snapshot.isolated}<p>Isolated execution · No network</p>{/if}
@@ -520,6 +525,10 @@
   </main>
 {/if}
 <style>
+  .identifiers {margin:8px 0; color:var(--muted); font-size:.86rem}
+  .identifiers summary {cursor:pointer}
+  .identifiers code {display:block; overflow-wrap:anywhere; user-select:all}
+  .siblings button {max-width:100%; overflow-wrap:anywhere; text-align:left}
   pre span:not(:only-child) {display:block}
   .tabs {display:flex; align-items:center; gap:5px; margin:-10px 0 25px; border-bottom:1px solid var(--line)}
   .tabs small {margin-left:auto; text-transform:capitalize}

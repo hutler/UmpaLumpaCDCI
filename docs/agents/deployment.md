@@ -11,7 +11,7 @@
 | Переменная | Пример |
 |---|---|
 | `$archive` | Полный путь к скачанному архиву |
-| `$pkg` | `$HOME/Smelter-1.2.1` |
+| `$pkg` | `$HOME/Smelter-1.2.2` |
 | `$s`, `$a`, `$p` | `$HOME/SmelterServer`, `$HOME/SmelterAgent`, `$HOME/SmelterPublisher` |
 | `$data` | `$s/data` |
 | `$adminClient`, `$client` | `$HOME/SmelterAdmin` и `$HOME/SmelterClient`, отдельные каталоги данных клиентов |
@@ -30,7 +30,7 @@ Expand-Archive -LiteralPath $archive -DestinationPath $pkg
 $setup = "$pkg\smelter-setup.exe"
 if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $setupSha) { throw 'setup' }
 $version = & $setup --version
-if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter-setup 1.2.1') { throw 'version' }
+if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter-setup 1.2.2') { throw 'version' }
 ```
 
 ```bash
@@ -45,7 +45,7 @@ tar -xzf "$archive" -C "$pkg"
 setup="$pkg/smelter-setup"
 test "$(sha256sum < "$setup" | cut -d' ' -f1)" = "$setupSha"
 chmod u+x "$setup"
-test "$("$setup" --version)" = 'smelter-setup 1.2.1'
+test "$("$setup" --version)" = 'smelter-setup 1.2.2'
 ```
 
 При неверном хеше или версии не запускайте непроверенные программы. Если только распаковка прервалась, сохраните её отдельно и повторите в новом каталоге. Установщик проверит Ed25519 и хеши программ роли при установке.
@@ -80,7 +80,7 @@ if ($LASTEXITCODE -ne 0) { throw 'publisher install' }
 $pub = & "$p\smelter-setup.exe" path $p
 if ($LASTEXITCODE -ne 0 -or !$pub) { throw 'publisher path' }
 $version = & $pub --version
-if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter 1.2.1') { throw 'publisher version' }
+if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter 1.2.2') { throw 'publisher version' }
 ```
 
 ```bash
@@ -88,7 +88,7 @@ set -euo pipefail
 test ! -e "$p"
 "$setup" install "$p" --component publisher --package "$pkg" --key "$key"
 pub=$("$p/smelter-setup" path "$p")
-test "$("$pub" --version)" = 'smelter 1.2.1'
+test "$("$pub" --version)" = 'smelter 1.2.2'
 ```
 
 ## Проверка путей
@@ -100,20 +100,20 @@ $data = "$s\data"
 $ci = & "$s\smelter-setup.exe" path $s
 if ($LASTEXITCODE -ne 0 -or !$ci) { throw 'server path' }
 $version = & $ci --version
-if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter 1.2.1') { throw 'server version' }
+if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter 1.2.2') { throw 'server version' }
 $worker = & "$a\smelter-setup.exe" path $a
 if ($LASTEXITCODE -ne 0 -or !$worker) { throw 'agent path' }
 $version = & $worker --version
-if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter-agent 1.2.1') { throw 'agent version' }
+if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter-agent 1.2.2') { throw 'agent version' }
 ```
 
 ```bash
 set -euo pipefail
 data="$s/data"
 ci=$("$s/smelter-setup" path "$s")
-test "$("$ci" --version)" = 'smelter 1.2.1'
+test "$("$ci" --version)" = 'smelter 1.2.2'
 worker=$("$a/smelter-setup" path "$a")
-test "$("$worker" --version)" = 'smelter-agent 1.2.1'
+test "$("$worker" --version)" = 'smelter-agent 1.2.2'
 ```
 
 ## Первый запуск сервера
@@ -249,6 +249,10 @@ sys.exit(0 if r["status"]=="succeeded" and r["exit_code"]==0 and r["agent_id"]==
 Сохраните `$id` исполнителя и `$runId` попытки в закрытом журнале. При таймауте (код 6) запросите `status RUN_ID`, `queue` и диагностику, не создавайте дубликат. Если ответ на `run` потерян, установите судьбу команды через историю вместе с владельцем. Успешный `status` подтверждает чтение, проверяйте ещё и состояние самой попытки.
 
 ## Повторный запуск
+
+Сохраняйте ручной режим, если его выбрал владелец. Сверяйте ID с [историей контактов](monitoring.md). При отзыве регистрации не запускайте старый профиль. Если очередь недоступна, проверьте доступ к API отдельно от состояния исполнителя.
+
+На выделенной сборочной машине возможный вариант автоматизации — внешняя служба под отдельной непривилегированной учётной записью. Установщик её не создаёт. До согласования проверьте, что процесс сможет запускаться без входа пользователя, читать собственные профили Git и Lode, находить SDK и рабочий диск. Тесты, требующие интерактивного рабочего стола, оставьте в пользовательском сеансе. Для службы заранее определите журналы, задержку перезапуска, проверку готовности по ID и порядок [обслуживания](administration.md). Исключите одновременный запуск службой и вручную.
 
 1. Для плановой остановки с разрешения владельца прекратите новые запуски. Выполните [вывод из очереди](administration.md) для каждого ID, запишите, кто уже был в обслуживании. Дождитесь `ready_to_stop=true` и окончания активных операций. При истечении согласованного времени остановите процедуру. Сначала завершите свои процессы исполнителей через Ctrl+C в их терминалах, затем так же сервер. Убедитесь в выходе процессов. Не прерывайте других владельцев. Установщик не включает автозапуск.
 2. После перезагрузки восстановите пути, адрес, владельцев и окружение ролей. Повторите **Проверку путей**. При уже работающем сервере проверьте его `queue`, не запускайте второй процесс. Если он остановлен и данные целы, повторите **Проверку остановленного сервера** и **Запуск сервера**. Не выполняйте `init`.

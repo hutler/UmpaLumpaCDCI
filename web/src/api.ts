@@ -38,8 +38,12 @@ export interface Inventory {
 
 export interface Queue {
   agents: {id:string; busy:boolean; isolation:boolean; os:string; labels:string[];
+    last_seen_ms?:number|null;
     draining?:boolean; ready_to_stop?:boolean; attempt_id?:string|null}[];
+  offline_agents?: {id:string; last_seen_ms:number|null; draining:boolean; revoked:boolean}[];
+  offline_total?: number;
   waiting: {run_id:string; wait_ms:number; reasons:string[]; extension_wire?:number;
+    disk?: {agent_id:string; required_mb:number; available_mb:number|null; measured_at_ms:number|null};
     extension_agent_id?:string; missing_extensions?:Pin[]}[];
 }
 

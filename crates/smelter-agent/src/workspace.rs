@@ -14,8 +14,42 @@ use std::{
     process::Stdio,
     sync::Arc,
 };
-use sysinfo::{Disks, System};
+use sysinfo::System;
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc};
+
+/// Ask the filesystem containing work, respecting mounts and user quotas.
+#[cfg(windows)]
+pub(crate) fn available_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: path is terminated and free is writable for this synchronous call.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(unix)]
+pub(crate) fn available_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: statvfs initializes the output on success and does not retain pointers.
+    let info = unsafe {
+        if libc::statvfs(path.as_ptr(), info.as_mut_ptr()) != 0 {
+            return None;
+        }
+        info.assume_init()
+    };
+    u64::try_from(u128::from(info.f_bavail) * u128::from(info.f_frsize)).ok()
+}
 
 #[derive(Clone)]
 pub struct Worker {
@@ -55,6 +89,7 @@ impl Worker {
         &self,
         previous: Option<&ExtensionRegistry>,
         lock_failed: bool,
+        disk_mb: Option<u64>,
     ) -> Option<Capabilities> {
         let mut caps = self.capabilities.clone();
         let snapshot = (!lock_failed)
@@ -90,12 +125,15 @@ impl Worker {
             status,
             source_provider: true,
         });
-        let disks = Disks::new_with_refreshed_list();
-        caps.disk_mb = disks
-            .iter()
-            .filter(|d| self.work.starts_with(d.mount_point()))
-            .max_by_key(|d| d.mount_point().components().count())
-            .map_or(0, |d| d.available_space() / 1_048_576);
+        caps.disk_mb = disk_mb.unwrap_or_default();
+        caps.disk_measured_at_ms = disk_mb.and_then(|_| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis()
+                .try_into()
+                .ok()
+        });
         if !caps.isolation
             && let Some(root) = self.work.parent()
             && let Ok(entries) = fs::read_dir(root.join("cache/trusted"))

@@ -202,6 +202,9 @@ pub struct Capabilities {
     pub tools: BTreeMap<String, String>,
     pub memory_mb: u64,
     pub disk_mb: u64,
+    /// UTC sample time. Older agents report only disk_mb, with 0 also meaning unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_measured_at_ms: Option<u64>,
     pub gpu: bool,
     /// URLs with warm local checkouts.
     pub cache: Vec<String>,

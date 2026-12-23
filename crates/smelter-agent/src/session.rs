@@ -193,6 +193,8 @@ where
     let mut deadline = Instant::now() + lease;
     let mut active: Option<Attempt> = None;
     let mut previous: Option<ExtensionRegistry> = None;
+    let mut last_disk = None;
+    let mut next_disk_update = Instant::now();
     let mut reservation = None;
     let mut poll = true;
     let mut confirm = false;
@@ -200,7 +202,11 @@ where
         if poll || confirm {
             let worker = worker.clone();
             let last = previous.clone().filter(|_| !confirm);
-            let (caps, guard) = tokio::task::spawn_blocking(move || {
+            let disk_due = Instant::now() >= next_disk_update;
+            let (caps, guard, disk) = tokio::task::spawn_blocking(move || {
+                let disk = crate::workspace::available_bytes(&worker.work).map(|n| n / 1_048_576);
+                // A disk change must wake the scheduler even if all module pins are unchanged.
+                let last = last.as_ref().filter(|_| !disk_due || disk == last_disk);
                 let guard = if confirm {
                     worker
                         .work
@@ -210,12 +216,17 @@ where
                     None
                 };
                 (
-                    worker.capabilities(last.as_ref(), confirm && guard.is_none()),
+                    worker.capabilities(last, confirm && guard.is_none(), disk),
                     guard,
+                    disk,
                 )
             })
             .await?;
             if let Some(caps) = caps {
+                last_disk = disk;
+                // Bound unsolicited announcements on a busy volume. Ready and
+                // the first Hello after Finished always carry a fresh sample.
+                next_disk_update = Instant::now() + Duration::from_secs(4);
                 let (text, registry) = announcement(caps, confirm)?;
                 previous = Some(registry);
                 // Keep the lock across selection, never across execution.

@@ -3,6 +3,66 @@ use smelter_protocol::{Job, Source};
 use sqlx::{Connection, sqlite::SqliteConnectOptions};
 
 #[tokio::test]
+async fn disk_check_uses_one_eligible_slot_and_revalidates_before_assignment() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let mut spec = plan(&[("build", &[])]);
+    let req = &mut spec.jobs.get_mut("build").unwrap().requires;
+    req.disk_mb = 512;
+    req.labels.push("ue".into());
+    db.submit(spec).await?;
+    let mut caps = Capabilities {
+        labels: vec!["ue".into()],
+        disk_mb: 512,
+        disk_measured_at_ms: Some(11),
+        extension_registry: Some(smelter_protocol::ExtensionRegistry {
+            revision: "a".repeat(64),
+            status: ExtensionStatus::Ready,
+            source_provider: true,
+        }),
+        ..Default::default()
+    };
+    let id = agent(&db, caps.clone()).await?;
+    let other = agent(
+        &db,
+        Capabilities {
+            disk_mb: 511,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let online = [id.clone(), other].into();
+    assert!(matches!(db.dispatch(&id, false).await?, Dispatch::Refresh));
+    // The previous job consumed space after Hello. Ready must veto the stale selection.
+    caps.disk_mb = 0;
+    caps.disk_measured_at_ms = Some(12);
+    db.report(&id, Some(&caps)).await?;
+    assert!(matches!(db.dispatch(&id, true).await?, Dispatch::Idle));
+    let q = db.queue_snapshot(&online).await?;
+    assert_eq!(
+        q["waiting"][0]["disk"],
+        serde_json::json!({
+            "agent_id":id, "required_mb":512, "available_mb":0, "measured_at_ms":12
+        })
+    );
+    caps.disk_measured_at_ms = None;
+    db.report(&id, Some(&caps)).await?;
+    let q = db.queue_snapshot(&online).await?;
+    assert!(q["waiting"][0]["disk"]["available_mb"].is_null());
+    caps.disk_mb = 512;
+    db.report(&id, Some(&caps)).await?;
+    assert!(matches!(db.dispatch(&id, false).await?, Dispatch::Refresh));
+    assert!(matches!(db.dispatch(&id, true).await?, Dispatch::Assign(_)));
+    assert!(
+        db.queue_snapshot(&online).await?["waiting"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn isolation_is_a_hard_constraint_in_both_directions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path()).await?;
@@ -423,6 +483,24 @@ async fn parallel_jobs_release_dependent_only_after_all_succeed() -> Result<()> 
     assert_ne!(p.pipeline_id, again.pipeline_id);
     assert_ne!(p.runs[0].job_id, again.runs[0].job_id);
     db.pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_prevents_retry_after_disconnect() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path()).await?;
+    let id = agent(&db, Capabilities::default()).await?;
+    let mut spec = plan(&[("build", &[])]);
+    spec.jobs.get_mut("build").unwrap().safe_retry = true;
+    let pipeline = db.submit(spec).await?;
+    let run = db.assign(&id).await?.unwrap();
+    db.cancel(&run.run_id).await?;
+    db.lost(run.attempt_id.as_ref().unwrap()).await?;
+    assert!(db.assign(&id).await?.is_none());
+    let result = db.pipeline(&pipeline.pipeline_id).await?.unwrap();
+    assert_eq!(result.runs.len(), 1);
+    assert_eq!(result.runs[0].reason.as_deref(), Some("cancel requested"));
     Ok(())
 }
 

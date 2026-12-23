@@ -14,6 +14,7 @@ pub(super) fn routes() -> Router<Shared> {
 struct StateReport {
     id: String,
     online: bool,
+    last_seen_ms: Option<i64>,
     revoked: bool,
     draining: bool,
     ready_to_stop: bool,
@@ -37,9 +38,10 @@ async fn resume(State(app): State<Shared>, Id(id): Id<String>) -> Report {
 
 async fn inspect(app: Shared, id: String, change: Option<bool>) -> Report {
     let mut tx = app.store.pool.begin().await?;
-    let (revoked, draining) = sqlx::query_as::<_, (bool, bool)>(
-        "SELECT digest LIKE 'revoked:%', EXISTS (SELECT 1 FROM agent_drain WHERE agent_id=agents.id)
-         FROM agents WHERE id=?",
+    let (revoked, draining, saved) = sqlx::query_as::<_, (bool, bool, Option<i64>)>(
+        "SELECT digest LIKE 'revoked:%', EXISTS (SELECT 1 FROM agent_drain WHERE agent_id=agents.id),
+                last_seen_ms
+         FROM agents LEFT JOIN agent_contacts c ON c.agent_id=agents.id WHERE id=?",
     )
     .bind(&id)
     .fetch_optional(&mut *tx)
@@ -70,6 +72,7 @@ async fn inspect(app: Shared, id: String, change: Option<bool>) -> Report {
     let draining = change.unwrap_or(draining);
     let (run_id, attempt_id) = busy.unzip();
     Ok(Json(StateReport {
+        last_seen_ms: app.store.last_contact(&id, saved),
         id,
         online,
         revoked,

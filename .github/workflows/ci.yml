@@ -80,22 +80,22 @@ jobs:
           tar -xf $archive -C $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
           "SMELTER_OLD_AGENT=$(Join-Path $dir $exe)" | Out-File $env:GITHUB_ENV -Append
-      - name: Verify 1.2.0 for upgrade and rollback tests
+      - name: Verify 1.2.1 for upgrade and rollback tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           if ($IsWindows) {
-            $file = 'Smelter-1.2.0-windows-x64.zip'
-            $hash = 'f9de5a0a35b7c50fe9bad17dda4301aa1441f0db866f98edb401c1787765f51f'
+            $file = 'Smelter-1.2.1-windows-x64.zip'
+            $hash = '09d6be3cb50068ae06b1484bebbb0e06b5442acff0c21f16bd987fc87914aaba'
           } else {
-            $file = 'Smelter-1.2.0-linux-x64.tar.gz'
-            $hash = 'e5577df5d5c1e7a02f369fa7abb24fa0aaf5a4bf727e38ecd30de9c390008340'
+            $file = 'Smelter-1.2.1-linux-x64.tar.gz'
+            $hash = '2822190090e1beefe7c670a0efbaace5db35693977e84810f2c98416b352c382'
           }
-          $dir = Join-Path $env:RUNNER_TEMP 'smelter-120'
+          $dir = Join-Path $env:RUNNER_TEMP 'smelter-121'
           $archive = Join-Path $env:RUNNER_TEMP $file
           New-Item -ItemType Directory -Path $dir | Out-Null
-          Invoke-WebRequest "https://github.com/hutler/UmpaLumpaCDCI/releases/download/v1.2.0/$file" -OutFile $archive -MaximumRetryCount 3
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.2.0 archive' }
+          Invoke-WebRequest "https://github.com/hutler/UmpaLumpaCDCI/releases/download/v1.2.1/$file" -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.2.1 archive' }
           tar -xf $archive -C $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
           "UPGRADE_PACKAGE=$dir" | Out-File $env:GITHUB_ENV -Append
@@ -108,6 +108,20 @@ jobs:
       - run: node tests/log-contention.mjs
       - run: node tests/recovery.mjs
       - run: node tests/scheduler.mjs
+      - name: Check queue and retry details in headless Chrome
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'queue-browser'
+          npm install --prefix $tools --no-save --ignore-scripts playwright-core@1.66.1
+          if ($LASTEXITCODE) { throw 'Browser dependency installation failed' }
+          $env:NODE_PATH = Join-Path $tools 'node_modules'
+          $env:SMELTER_CHROME = if ($IsWindows) {
+            Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+          } else {
+            (Get-Command google-chrome).Source
+          }
+          node tests/browser-stabilization.mjs
       - run: node tests/history-pages.mjs
       - run: node tests/wait.mjs
       - run: node tests/artifacts.mjs
@@ -188,7 +202,7 @@ jobs:
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
-      - name: Verify three installed roles through 1.2.0 upgrade and rollback
+      - name: Verify three installed roles through 1.2.1 upgrade and rollback
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}

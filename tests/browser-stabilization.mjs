@@ -37,10 +37,12 @@ try {
   const completed=runs.find(r=>r.name==='build' && r.status==='succeeded');
   assert.equal(completed.job_id,runs.find(r=>r.run_id===original).job_id);
   await h.stop(second);
+  await until(()=>cli('queue').offline_total===2);
+  browser=await chromium.launch({executablePath:process.env.SMELTER_CHROME,headless:true});
+  await checkQueue(browser, runs.find(r=>r.run_id===original).agent_id);
   const queued=cli('run','--',process.execPath,'--version').run_id;
   for(let i=0;i<201;i++) cli('run','--',process.execPath,'--version');
 
-  browser=await chromium.launch({executablePath:process.env.SMELTER_CHROME,headless:true});
   const page=await browser.newPage({ignoreHTTPSErrors:true});
   page.setDefaultTimeout(15000);
   const errors=[];
@@ -59,8 +61,12 @@ try {
   for(const r of [completed,runs.find(r=>r.name==='verify'),runs.find(r=>r.run_id===original)]) {
     const item=steps.locator('[data-run-id="'+r.run_id+'"][data-attempt-id="'+r.attempt_id+'"]');
     assert.equal((await item.innerText()).includes('Previous'),r.run_id===original);
+    assert.ok((await item.innerText()).includes('Attempt '+r.attempt_id.slice(0,8)));
     await item.click();
     await page.locator('pre').filter({hasText:r.run_id===original?'original':r.name==='verify'?'verified':'resumed'}).waitFor();
+    const ids=page.getByTestId('attempt-ids');
+    await ids.filter({hasText:r.attempt_id}).waitFor();
+    assert.ok((await ids.textContent()).includes(r.run_id));
     assert.ok(page.url().endsWith(r.run_id));
   }
   await page.goBack();
@@ -142,4 +148,68 @@ try {
   console.log('Channels first response',firstMs,'ms, recovery, stale 409, project switch, max in flight',max);
 } finally {
   try { await browser?.close(); } finally { await h.cleanup(); }
+}
+
+async function checkQueue(browser,id) {
+  const task=cli('run','--',process.execPath,'--version').run_id;
+  const page=await browser.newPage({ignoreHTTPSErrors:true});
+  const errors=[];
+  page.on('pageerror',err=>errors.push(err.message));
+  page.setDefaultTimeout(15000);
+  const panel=page.getByTestId('queue-wait');
+  const slot=page.locator('[data-offline-id="'+id+'"]');
+  const narrow=async width=>{
+    await page.setViewportSize({width,height:900});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'overflow at '+width);
+  };
+  await page.goto(serverUrl+'/runs/'+task);
+  await page.locator('#token').fill(readFileSync(join(serverDir,'reader.token'),'utf8').trim());
+  await page.locator('#token').press('Enter');
+  await slot.filter({hasText:'start the agent manually with its existing profile'}).waitFor();
+  assert.match(await slot.innerText(),/Last contact .* UTC/);
+  for(const width of [1440,390]) await narrow(width);
+
+  // Only replace the independent read-only queue response. The run is real.
+  const waiting={run_id:task,wait_ms:1000,reasons:['no_agents']};
+  let response={agents:[],waiting:[waiting]};
+  const endpoint='**/api/v1/queue';
+  await page.route(endpoint,route=>response?route.fulfill({json:response}):route.fulfill({status:503}));
+  await panel.filter({hasText:'Last contact unknown'}).waitFor(); // 1.2.1
+  response.offline_agents=[{id,last_seen_ms:null,draining:false,revoked:true}];
+  await slot.filter({hasText:'Registration revoked'}).waitFor();
+  assert.doesNotMatch(await slot.innerText(),/start the agent/i);
+  const other=randomUUID();
+  response={agents:[id,other].map(id=>({id,os:'windows',labels:[],busy:false,isolation:false})),waiting:[waiting]};
+  for(const [reason,advice] of [['busy','Wait for a matching agent'],['maintenance','maintenance window'],
+    ['dependencies','Check the earlier steps'],['labels','Compare job requirements']]){
+    waiting.reasons=[reason];
+    await panel.filter({hasText:advice}).waitFor();
+  }
+  waiting.reasons=['disk'];
+  waiting.disk={agent_id:other,required_mb:4096,available_mb:123,measured_at_ms:1700000000000};
+  const disk=page.getByTestId('queue-disk');
+  await disk.filter({hasText:'Free 123 MiB'}).waitFor();
+  const text=await disk.innerText();
+  assert.ok(text.includes(other) && !text.includes(id));
+  assert.match(text,/Required 4096 MiB/);
+  assert.match(text,/2023-11-14 22:13:20 UTC/);
+  for(const width of [390,1440]) await narrow(width);
+  waiting.disk.available_mb=waiting.disk.measured_at_ms=null;
+  await disk.filter({hasText:'Free unknown'}).waitFor();
+  assert.match(await disk.innerText(),/Measured unknown/);
+  response=null;
+  await page.getByText(/Queue details unavailable/).waitFor();
+  assert.equal(await panel.count(),0);
+  await page.unroute(endpoint);
+  await slot.waitFor();
+  const returned=h.startAgent();
+  const done=await until(()=>{const run=cli('status',task);return run.status==='succeeded' && run});
+  assert.equal(done.agent_id,id);
+  await panel.waitFor({state:'detached'});
+  await page.locator('.detail .succeeded').waitFor();
+  await h.stop(returned);
+  await until(()=>cli('queue').offline_total===2);
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log('Queue, offline contacts, legacy API, revoked agent, single disk sample, 390/1440 and real reconnect passed');
 }

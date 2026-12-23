@@ -1,7 +1,7 @@
 // Real CLI, scheduler and offline cleanup against disposable loopback services.
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setup, until} from './harness.mjs';
 import {setupLode} from './lode.mjs';
@@ -119,6 +119,7 @@ try {
   assert.deepEqual(reason(busy),['busy']);
   assert.ok(queue().agents[0].busy);
   assert.match(cleanup('--keep-last','0','--apply').stderr,/already in use/);
+  assert.match(cleanup('--keep-last','0','--max-work-bytes','0','--apply').stderr,/already in use/);
   const lost=(await wait(long,'running')).attempt_id;
   await h.stop(worker);
   await wait(long,'lost');
@@ -127,19 +128,84 @@ try {
   const restarted=h.startAgent();
   await wait(busy,'succeeded');
   const work=join(agentDir,'work');
-  const ids=[];
-  for(let i=0;i<4;i++) {
-    const r=cli('run','--',process.execPath,'-e','require("fs").writeFileSync("blob",Buffer.alloc(1048576))');
+  const ids=[], mib=1024*1024;
+  for(let i=1;i<=6;i++) {
+    const r=cli('run','--',process.execPath,'-e',`require("fs").writeFileSync("blob",Buffer.alloc(${i*mib}))`);
     ids.push((await wait(r.run_id,'succeeded')).attempt_id);
   }
   await h.stop(restarted);
-  const [replaced,linked,old,newest]=ids;
+  // Give the six receipts deterministic ordering even on a coarse file system.
+  const start=Math.floor(Date.now()/1000);
+  ids.forEach((id,i)=>utimesSync(join(agentDir,'work-complete',id),start,start+2*(i+1)));
   const cache=join(agentDir,'cache');
-  mkdirSync(cache,{recursive:true});
+  const trusted=join(cache,'trusted');
+  mkdirSync(join(trusted,'repo'),{recursive:true});
   writeFileSync(join(cache,'marker'),'safe');
+  const marker='https://private-marker.example/secret-repo';
+  writeFileSync(join(trusted,'repo.ready'),marker);
+  writeFileSync(join(trusted,'repo','private-marker'),Buffer.alloc(131));
+  const baseline=inspect();
+  assert.equal(baseline.eligible_bytes,0);
+  assert.equal(baseline.measured_bytes,21*mib);
+  assert.equal(baseline.work.total_bytes,21*mib);
+  assert.equal(baseline.work.protected_bytes,21*mib);
+  assert.equal(baseline.cache_trusted.total_bytes,131+Buffer.byteLength(marker));
+  assert.equal(baseline.cache_trusted.unknown_entries,0);
+  assert.doesNotMatch(JSON.stringify(baseline),/private-marker|secret-repo/);
+  assert.ok(Number.isSafeInteger(baseline.volume.available_bytes) && baseline.volume.available_bytes>=0);
+  assert.ok(Math.abs(Date.now()-baseline.volume.measured_at_ms)<30000);
+  assert.equal(baseline.budget,null);
+  assert.notEqual(cleanup('--max-work-bytes','0','--apply').status,0);
+  assert.notEqual(cleanup('--keep-last','0','--max-work-bytes','-1').status,0);
+  assert.notEqual(cleanup('--keep-last','0','--expect-plan',baseline.plan_id).status,0);
+  const budget=(keep,limit)=>['--keep-last',String(keep),'--max-work-bytes',String(limit)];
+  const threshold=inspect(...budget(0,21*mib),'--apply');
+  assert.equal(threshold.budget.status,'met');
+  assert.equal(threshold.work.removed_bytes,0);
+  assert.ok(ids.every(id=>existsSync(join(work,id))));
+  const blocked=inspect(...budget(2,0));
+  assert.equal(blocked.budget.status,'protected');
+  assert.equal(blocked.budget.remaining_over_bytes,11*mib);
+  assert.equal(blocked.work.protected_bytes,11*mib);
+  assert.equal(blocked.eligible_bytes,10*mib);
+  assert.equal(blocked.entries.find(e=>e.name===ids[4]).reason,'keep_last');
+
+  const policy=budget(2,19*mib);
+  const stale=inspect(...policy,'--dry-run');
+  assert.equal(stale.eligible_bytes,3*mib);
+  // Even a rename with exactly the same total byte count invalidates the plan.
+  renameSync(join(work,ids[0],'blob'),join(work,ids[0],'renamed'));
+  assert.match(cleanup(...policy,'--apply','--expect-plan',stale.plan_id).stderr,/plan changed/);
+  assert.ok(ids.every(id=>existsSync(join(work,id))));
+  const plan=inspect(...policy,'--dry-run');
+  assert.equal(plan.budget.remaining_measured_bytes,18*mib);
+  assert.equal(plan.budget.remaining_over_bytes,0);
+  assert.equal(plan.entries.find(e=>e.name===ids[2]).reason,'within_budget');
+  const applied=inspect(...policy,'--apply','--expect-plan',plan.plan_id);
+  const chosen=(doc,state)=>doc.entries.filter(e=>e.state===state).map(e=>e.name);
+  assert.deepEqual(chosen(plan,'candidate'),chosen(applied,'removed'));
+  assert.deepEqual(applied.budget,plan.budget);
+  assert.equal(applied.work.removed_bytes,3*mib);
+  assert.deepEqual(ids.map(id=>existsSync(join(work,id))),[false,false,true,true,true,true]);
+  assert.equal(inspect(...policy,'--apply').eligible_bytes,0);
+  assert.equal(inspect().work.total_bytes,18*mib);
+  console.log('Work budget, cache size, volume, protected minimum, stale preview and repeat apply passed');
+
+  const [replaced,linked,old,newest]=ids.slice(2);
   renameSync(join(work,replaced),join(work,'saved'));
   mkdirSync(join(work,replaced));
   symlinkSync(cache,join(work,linked,'link'),process.platform==='win32'?'junction':'dir');
+  symlinkSync(join(work,'saved'),join(trusted,'private-marker'),process.platform==='win32'?'junction':'dir');
+  const partial=inspect(...budget(1,0));
+  assert.equal(partial.budget.status,'unknown');
+  assert.equal(partial.work.total_bytes,null);
+  assert.equal(partial.work.unknown_entries,1);
+  assert.equal(partial.work.measured_bytes,14*mib);
+  assert.equal(partial.budget.remaining_over_bytes,9*mib);
+  assert.equal(partial.cache_trusted.total_bytes,null);
+  assert.equal(partial.cache_trusted.unknown_entries,1);
+  assert.equal(partial.cache_trusted.measured_bytes,baseline.cache_trusted.total_bytes);
+  assert.doesNotMatch(JSON.stringify(partial),/private-marker|secret-repo/);
   assert.notEqual(cleanup('--apply').status,0);
   assert.equal(inspect().eligible_bytes,0);
   const preview=inspect('--dry-run','--keep-last','1');
@@ -149,15 +215,19 @@ try {
   assert.equal(state(linked),'unsafe_or_unreadable');
   assert.equal(state(old),'candidate');
   assert.equal(state(newest),'retained');
-  assert.equal(preview.eligible_bytes,1048576);
+  assert.equal(preview.eligible_bytes,5*mib);
   assert.ok(existsSync(join(work,old)));
   inspect('--apply','--keep-last','1');
   assert.ok(!existsSync(join(work,old)));
   assert.ok(existsSync(join(work,newest)));
-  inspect('--apply','--keep-last','0');
+  const final=inspect(...budget(0,0),'--apply');
+  assert.equal(final.work.removed_bytes,6*mib);
+  assert.equal(final.budget.status,'unknown');
+  assert.equal(final.budget.remaining_over_bytes,3*mib);
   assert.equal(inspect('--apply','--keep-last','0').eligible_bytes,0);
   for(const name of [lost,'saved',replaced,linked]) assert.ok(existsSync(join(work,name)));
   assert.equal(readFileSync(join(cache,'marker'),'utf8'),'safe');
+  assert.equal(readFileSync(join(trusted,'repo.ready'),'utf8'),marker);
   console.log('Only completed owned workspaces removed. Lost, replaced, linked and unmanaged directories preserved');
 } finally {
   try { await depot?.cleanup(); } finally { await h.cleanup(); }
