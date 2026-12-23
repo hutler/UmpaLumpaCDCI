@@ -29,7 +29,7 @@
 
 ```powershell
 $zip = '.\Smelter-1.2.2-windows-x64.zip'
-$row = Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match '  Smelter-1\.2\.1-windows-x64\.zip$' }
+$row = Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match '  Smelter-1\.2\.2-windows-x64\.zip$' }
 $hash = $row.Split(' ')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $hash) { throw 'ZIP SHA-256' }
 $pkg = "$HOME\Smelter-1.2.2"
@@ -350,4 +350,4 @@ $ci = & "$s\smelter-setup.exe" path $s
 | Видны старые ревизии | Сравните `details` двух запусков. `retry` сохраняет снимок, новый `start` снова разрешает источники. |
 | Лог обновляется с задержкой | Сравните `logs --follow` и веб-интерфейс. Проверьте нагрузку, запись на диск и [методику замеров](log-latency.md). |
 
-[К началу](#руководство-пользователя-smelter-121) · [Интеграция с Lode](lode.md) · [Все разделы](../README.md#документация)
+[К началу](#руководство-пользователя-smelter-122) · [Интеграция с Lode](lode.md) · [Все разделы](../README.md#документация)

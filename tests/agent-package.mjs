@@ -40,6 +40,9 @@ function checkLinks(files, docs) {
 function inspect(pkg) {
   const files = new Set(readdirSync(pkg, { recursive: true }).map(f => f.replaceAll('\\', '/')))
   const docs = new Map([...files].filter(f => f.endsWith('.md')).map(f => [f, read(join(pkg, f))]))
+  const version = JSON.parse(read(join(pkg, 'release.json'))).version.join('\\.')
+  assert.ok(docs.get('docs/install.md').includes('Smelter-' + version + '-linux-x64\\.tar\\.gz$'))
+  assert.ok(docs.get('docs/user-guide.md').includes('Smelter-' + version + '-windows-x64\\.zip$'))
   assert(!files.has('tests') && !files.has('.git') && !files.has('docs/agents/AGENTS.md'))
   for (const name of ['AGENTS.md', 'README.md', 'docs/install.md', 'docs/agents/deployment.md',
     'docs/agents/projects.md', 'docs/agents/administration.md', 'docs/agents/security.md',
