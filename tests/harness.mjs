@@ -76,10 +76,10 @@ export async function setup(provision) {
     return child;
   }
 
-  function startAgent(label, extra = [], executable) {
+  function startAgent(label, extra = [], executable, endpoint = serverUrl) {
     const instance = installation?.agents[label || 'trusted'];
     const data = instance?.data ?? (label ? join(dir, 'agent-' + label) : agentDir);
-    const args = ['--server', serverUrl, '--data-dir', data, '--ca', join(serverDir, 'cert.pem'), ...extra];
+    const args = ['--server', endpoint, '--data-dir', data, '--ca', join(serverDir, 'cert.pem'), ...extra];
     if (label) args.push('--label', label);
     if (!existsSync(join(data, 'agent.json'))) {
       const file = join(dir, (label || 'enrollment') + '.token');

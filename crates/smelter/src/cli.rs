@@ -78,7 +78,7 @@ enum Action {
     },
     /// Check a local server directory without starting services or contacting sources.
     Doctor(crate::server::doctor::Options),
-    /// Inspect, drain or resume one registered agent (admin only).
+    /// Inspect, drain or resume a registered agent (admin only). last_seen_ms is UTC Unix time in milliseconds or null if unknown.
     Agent {
         id: Uuid,
         #[arg(value_enum, default_value_t=AgentMode::Status)]
@@ -90,7 +90,8 @@ enum Action {
         #[arg(long)]
         resolve: bool,
     },
-    /// Show connected agent slots and why each queued job is waiting.
+    /// Show online slots, recent offline agents and why each queued job is waiting.
+    /// last_seen_ms is UTC Unix time in milliseconds or null if unknown.
     Queue,
     /// Inspect extension pins and the impact of disabling modules (administrator only).
     ExtensionOverview,
@@ -586,6 +587,9 @@ fn display_pipeline(pipeline: &Pipeline, json: bool) -> Result<()> {
 
 fn display_run(run: &Run) {
     print!("{}  {:?}", run.run_id, run.status);
+    if let Some(attempt) = &run.attempt_id {
+        print!("  attempt={attempt}");
+    }
     if let Some(code) = run.exit_code {
         print!("  exit={code}");
     }

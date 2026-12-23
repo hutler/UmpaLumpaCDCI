@@ -54,6 +54,7 @@ pub(super) async fn handle(mut socket: WebSocket, app: Shared, agent: String) {
     if let Err(error) = app.store.report(&agent, None).await {
         eprintln!("cannot clear capabilities for agent {agent}: {error:#}");
     }
+    app.store.end_contact(&agent).await;
     app.online.lock().await.remove(&agent);
     app.changes.send_replace(());
 }
@@ -177,6 +178,7 @@ async fn session(
         match serde_json::from_str(&text)? {
             AgentMessage::Hello { capabilities } => {
                 app.store.report(agent, Some(&capabilities)).await?;
+                app.store.contact_received(agent).await;
                 ready = true;
                 refresh = true;
                 app.changes.send_replace(());
@@ -187,6 +189,7 @@ async fn session(
                     "unexpected registry confirmation"
                 );
                 app.store.report(agent, Some(&capabilities)).await?;
+                app.store.contact_received(agent).await;
                 awaiting = false;
                 fresh = true;
                 refresh = true;
@@ -201,6 +204,7 @@ async fn session(
                     deadline = Instant::now() + LEASE;
                 }
                 send(socket, ServerMessage::Heartbeat).await?;
+                app.store.contact_received(agent).await;
             }
             AgentMessage::Log {
                 attempt_id,

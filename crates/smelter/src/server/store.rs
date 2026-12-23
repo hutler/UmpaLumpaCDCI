@@ -7,6 +7,7 @@ use anyhow::{Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
 use smelter_protocol::{Capabilities, Registered, Run, Token};
+mod contacts;
 mod pipelines;
 pub(super) use pipelines::{Dispatch, compatible, extension_support, supports};
 use sqlx::{
@@ -16,6 +17,7 @@ use sqlx::{
 use uuid::Uuid;
 
 pub(super) struct Store {
+    contacts: contacts::Contacts,
     pub(super) pool: SqlitePool,
     pub(super) readers: SqlitePool,
     log_readers: SqlitePool,
@@ -161,6 +163,14 @@ impl Store {
         sqlx::raw_sql(include_str!("deployments.sql"))
             .execute(&mut *tx)
             .await?;
+        // Optional telemetry only. Older schema 9 servers can ignore this table.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS agent_contacts (
+                 agent_id TEXT PRIMARY KEY NOT NULL REFERENCES agents(id),
+                 last_seen_ms INTEGER NOT NULL)",
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("UPDATE agents SET capabilities=NULL")
             .execute(&mut *tx)
             .await?;
@@ -189,6 +199,7 @@ impl Store {
                 )
         };
         Ok(Self {
+            contacts: Default::default(),
             pool,
             readers: readonly(),
             log_readers: readonly(),

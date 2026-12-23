@@ -70,7 +70,7 @@ function pack(source, label, guides) {
   const log = node(sign, 'sign', key, stage)
   const version = JSON.parse(read(join(stage, 'release.json'))).version.join('.')
   if (guides) node('scripts/package-guides.mjs', stage)
-  else assert.equal(version, '1.2.0')
+  else assert.equal(version, '1.2.1')
   const name = label + (windows ? '.zip' : '.tar.gz')
   const archive = join(out, name)
   execFileSync('tar', [windows ? '-acf' : '-czf', archive, '-C', stage, ...readdirSync(stage)])

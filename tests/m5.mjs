@@ -2,12 +2,13 @@
 import assert from 'node:assert/strict';
 import {execFileSync,spawn} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {copyFileSync,existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {copyFileSync,existsSync,mkdirSync,readFileSync,statSync,writeFileSync} from 'node:fs';
 import {request} from 'node:https';
 import {join,resolve} from 'node:path';
 import {setup,until} from './harness.mjs';
 import {cmake} from './fixtures/probe.mjs';
 import {checkMigration,checkTargets} from './deployments.mjs';
+import {interruptedUploads} from './fixtures/interrupted-upload.mjs';
 
 const tool=cmake(), windows=process.platform==='win32';
 const source=resolve(import.meta.dirname,'../examples/scene');
@@ -150,19 +151,51 @@ try {
   // No Web API credential exists here. The restore transport is tested on loopback in Rust.
   assert.throws(()=>steam('once','--confirm'),/dedicated Steamworks publisher key/);
   assert.equal(calls(),2);
-  await post('admin',{project:'tide',confirm:true},200,'channels/cleanup');
+  const interrupted=await interruptedUploads(context,worker,back);
+  const disposable=await build('C');
+  const recent=[await build('D'),await build('E')];
+  assert.equal(new Set([first,second,disposable,...recent].map(r=>r.sha256)).size,5);
+  await h.stop(interrupted.worker);
+  const original=cli('artifacts',first.run_id).find(item=>item.path==='Tide.zip');
+  assert.equal(original.sha256,back.sha256);
+  const verifyQA=stage=>{
+    const active=cli('channels','tide').find(r=>r.active && r.channel==='qa');
+    assert.equal(active.id,back.id);
+    const out=join(dir,stage+'.zip');
+    assert.equal(cli('--role','reader','fetch',active.id,'--out',out).sha256,original.sha256);
+    assert.equal(statSync(out).size,original.size);
+    assert.equal(digest(out),original.sha256);
+  };
+  await interrupted.check();
+  verifyQA('before');
+  const data=join(dir,'agent-m5');
+  const clean=(...args)=>JSON.parse(execFileSync(bin('smelter-agent'),[
+    '--data-dir',data,'cleanup','--keep-last','0','--max-work-bytes','0',...args,
+  ],{encoding:'utf8',windowsHide:true}));
+  const plan=clean('--dry-run');
+  const work=join(data,'work',original.attempt_id);
+  assert.ok(existsSync(work));
+  const applied=clean('--apply','--expect-plan',plan.plan_id);
+  assert.ok(applied.entries.some(e=>e.name===original.attempt_id && e.state==='removed'));
+  assert.ok(!existsSync(work));
+  verifyQA('after-work');
+  const retire=()=>post('admin',{project:'tide',confirm:true},200,'channels/cleanup');
+  assert.deepEqual(await retire(),{retired:1,deleted:1});
+  assert.ok(!existsSync(join(serverDir,'artifacts',disposable.sha256)));
+  assert.ok(!cli('artifacts',disposable.run_id).some(item=>item.path==='Tide.zip'));
+  for(const item of recent) assert.equal(digest(join(serverDir,'artifacts',item.sha256)),item.sha256);
+  assert.deepEqual(await retire(),{retired:0,deleted:0});
+  verifyQA('after-retention');
   await h.stop(server);
   server=await h.startServer();
-  assert.equal(cli('channels','tide').find(r=>r.active && r.channel==='qa').id,back.id);
-  for(const row of [back,b]){
-    const out=join(dir,row.id+'.zip');
-    assert.equal(cli('--role','reader','fetch',row.id,'--out',out).sha256,row.sha256);
-    assert.equal(digest(out),row.sha256);
-  }
-  assert.equal(cli('list').length,2);
-  await h.stop(worker);
+  await interrupted.check();
+  verifyQA('after-restart');
+  const out=join(dir,b.id+'.zip');
+  assert.equal(cli('--role','reader','fetch',b.id,'--out',out).sha256,b.sha256);
+  assert.equal(digest(out),b.sha256);
+  assert.equal(cli('list').length,9);
   await checkTargets(context,server,back,second);
-  console.log('M5 passed: two real Tide packages, QA history, restart, rollback, offline SteamCMD, verification and reconciliation');
+  console.log('M5 passed: five Tide packages, interrupted uploads, work and channel cleanup, QA fetch, restart, rollback and offline SteamCMD');
 } finally {
   if(watcher && watcher.exitCode===null && watcher.signalCode===null) watcher.kill();
   await h.cleanup();

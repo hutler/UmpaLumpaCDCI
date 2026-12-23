@@ -8,6 +8,8 @@ use anyhow::Context;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+const OFFLINE_LIMIT: usize = 50;
+
 struct Slot {
     id: String,
     busy: bool,
@@ -67,6 +69,28 @@ fn reasons(slots: &[Slot], job: Option<(&Plan, &str)>, blocked: bool) -> Vec<&'s
     }
 }
 
+fn disk_hint(slots: &[Slot], plan: &Plan, name: &str) -> Option<Value> {
+    let job = &plan.jobs[name];
+    let (slot, caps) = slots
+        .iter()
+        .filter(|s| !s.draining)
+        .filter_map(|s| {
+            let c = s.caps.as_ref()?;
+            (compatible(c, plan)
+                && extension_support(c, plan, job)
+                && unmet(c, &job.requires).eq(["disk"]))
+            .then_some((s, c))
+        })
+        .max_by_key(|(slot, c)| (!slot.busy, c.disk_mb, c.disk_measured_at_ms))?;
+    let known = caps.disk_mb > 0 || caps.disk_measured_at_ms.is_some();
+    Some(json!({
+        "agent_id": slot.id,
+        "required_mb": job.requires.disk_mb,
+        "available_mb": known.then_some(caps.disk_mb),
+        "measured_at_ms": caps.disk_measured_at_ms,
+    }))
+}
+
 fn public_label(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -82,21 +106,30 @@ impl Store {
         let mut tx = self.readers.begin().await?;
         let mut slots = Vec::new();
         let mut agents = Vec::new();
+        let mut offline = Vec::new();
+        let mut offline_total = 0;
         let rows = sqlx::query(
-            "SELECT a.id,a.capabilities,r.attempt_id,d.agent_id IS NOT NULL AS draining
+            "SELECT a.id,a.capabilities,r.attempt_id,d.agent_id IS NOT NULL AS draining,
+                    c.last_seen_ms, a.digest LIKE 'revoked:%' AS revoked
              FROM agents a LEFT JOIN runs r ON r.agent_id=a.id AND r.status IN ('running','cancelling')
-             LEFT JOIN agent_drain d ON d.agent_id=a.id ORDER BY a.id")
+             LEFT JOIN agent_drain d ON d.agent_id=a.id
+             LEFT JOIN agent_contacts c ON c.agent_id=a.id ORDER BY a.id")
             .fetch_all(&mut *tx).await?;
         for row in rows {
             let id: String = row.try_get("id")?;
-            if !online.contains(&id) {
+            let saved = row.try_get::<Option<i64>, _>("last_seen_ms")?;
+            let draining = row.try_get::<bool, _>("draining")?;
+            let revoked = row.try_get::<bool, _>("revoked")?;
+            if revoked || !online.contains(&id) {
+                offline_total += 1;
+                offline.push((saved, id, draining, revoked));
                 continue;
             }
             let attempt_id: Option<&str> = row.try_get("attempt_id")?;
             let slot = Slot {
                 id,
                 busy: attempt_id.is_some(),
-                draining: row.try_get("draining")?,
+                draining,
                 caps: row
                     .try_get::<Option<&str>, _>("capabilities")?
                     .map(serde_json::from_str)
@@ -110,6 +143,7 @@ impl Store {
                 .take(64)
                 .collect();
             agents.push(json!({"id":slot.id,"busy":slot.busy,"isolation":c.is_some_and(|c|c.isolation),
+                "last_seen_ms":self.last_contact(&slot.id, saved),
                 "draining":slot.draining,"ready_to_stop":slot.draining && !slot.busy,"attempt_id":attempt_id,
                 "os":c.map(|c|c.os.as_str()).filter(|s|public_label(s)).unwrap_or("unknown"),"labels":labels}));
             slots.push(slot);
@@ -139,6 +173,12 @@ impl Store {
             let reasons = reasons(&slots, job, row.try_get("blocked")?);
             let mut item = json!({"run_id":row.try_get::<&str,_>("run_id")?,
                 "wait_ms":elapsed,"reasons":reasons});
+            if reasons.contains(&"disk")
+                && let Some((plan, name)) = job
+                && let Some(disk) = disk_hint(&slots, plan, name)
+            {
+                item["disk"] = disk;
+            }
             if reasons.contains(&"extension")
                 && let Some((plan, name)) = job
             {
@@ -168,6 +208,17 @@ impl Store {
             }
             waiting.push(item);
         }
-        Ok(json!({"agents":agents,"waiting":waiting}))
+        offline.sort_by_key(|row| std::cmp::Reverse(row.0));
+        let offline_agents: Vec<_> = offline
+            .into_iter()
+            .take(OFFLINE_LIMIT)
+            .map(|(seen, id, draining, revoked)| {
+                json!({
+                    "id":id, "last_seen_ms":seen, "draining":draining, "revoked":revoked
+                })
+            })
+            .collect();
+        Ok(json!({"agents":agents,"waiting":waiting,
+            "offline_agents":offline_agents,"offline_total":offline_total}))
     }
 }

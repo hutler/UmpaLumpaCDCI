@@ -60,6 +60,7 @@ async function interrupt({bin,serverDir,serverUrl,dir},action,operation,buildRec
 export async function checkExternal(ctx,server,build,targets,{deploy,read,once,approve,enable}){
   const {h,post,change,save,calls,config,digest}=ctx;
   const {serverDir,dir,cli}=h;
+  const buildsBefore=cli('list').map(r=>r.run_id);
   const sdk=resolve(import.meta.dirname,'../sdk');
   const source=readFileSync(join(sdk,'examples','delivery.js'),'utf8');
   const id='example.delivery';
@@ -229,7 +230,7 @@ export async function checkExternal(ctx,server,build,targets,{deploy,read,once,a
   const back=await post('publisher',change(last.id,{action:'rollback',target_id:row.id}));
   assert.throws(()=>approve('lab','studio_m7'),/422/);
   assert.ok(read().targets.every(t=>t.status==='idle'));
-  assert.equal(cli('list').length,2);
+  assert.deepEqual(cli('list').map(r=>r.run_id),buildsBefore);
   assert.equal(calls(),before+1);
   await post('publisher',change(back.id,{action:'clear'}));
   // A receiver-issued BuildID is not the idempotency key.

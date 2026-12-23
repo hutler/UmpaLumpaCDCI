@@ -11,13 +11,14 @@ import {setup,until} from './harness.mjs';
 import {installed} from './fixtures/installed.mjs';
 import {cmake} from './fixtures/probe.mjs';
 import {setupLode} from './lode.mjs';
+import {metadata} from '../examples/build-metadata.mjs';
 
 const tool=cmake(), image=process.env.SMELTER_TEST_IMAGE;
 const source=resolve(process.env.SMELTER_SCENE || join(import.meta.dirname,'../examples/scene'));
 const exe=process.platform==='win32'?'scene.exe':'scene';
 // Exercise the previous release, upgrade and rollback in disposable installations.
 const baseline=process.env.SMELTER_UPGRADE_FROM;
-const previousVersion='smelter 1.2.0', targetVersion='smelter 1.2.1';
+const previousVersion='smelter 1.2.1', targetVersion='smelter 1.2.2';
 let candidate,installation;
 const h=await setup(options=>{
   candidate=options.dirBin;
@@ -185,6 +186,15 @@ try {
   assert.equal(game.junit.passed,1);
   const qa=await assign(runId,game.build.sha256);
   assert.equal(qa.attempt_id,game.attempt_id);
+  const record=metadata(good,game,qa);
+  assert.equal(record.engine,'Tide 1.0');
+  assert.equal(record.compiler,game.build.compiler);
+  assert.equal(record.test_mode,null);
+  assert.deepEqual(record.sources.map(s=>s.revision),[fixed,revision]);
+  assert.ok(record.sources.every(s=>!('url' in s)));
+  assert.equal(metadata(good,game,qa,'NullRHI').test_mode,'NullRHI');
+  assert.throws(()=>metadata(good,game,{...qa,attempt_id:randomUUID()}));
+  assert.throws(()=>metadata(good,game,{...qa,sha256:'0'.repeat(64)}));
   const download=out=>{
     const file=join(dir,out);
     cli('--role','reader','fetch',qa.id,'--out',file);

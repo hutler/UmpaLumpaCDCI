@@ -454,7 +454,7 @@ impl Store {
                 // after the agent confirms its current pins under a read lock.
                 if !fresh
                     && me.extension_registry.is_some()
-                    && plan.agent_extensions(job).next().is_some()
+                    && (job.requires.disk_mb > 0 || plan.agent_extensions(job).next().is_some())
                 {
                     tx.commit().await?;
                     return Ok(Dispatch::Refresh);
