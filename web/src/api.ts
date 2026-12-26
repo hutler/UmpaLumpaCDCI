@@ -1,6 +1,16 @@
 export type Status = 'queued' | 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled' | 'lost';
 
+export interface Accelerator {
+  provider: string;
+  profile: string;
+  mode: 'prefer' | 'required';
+  pin?: {wire:number; version:string; sha256:string};
+}
+
 export interface Run {
+  accelerator?: Accelerator;
+  acceleration?: {started:boolean; fallback:boolean; duration_ms:number; incomplete:boolean;
+    local:number|null; remote:number|null; retried:number|null; cached:number|null};
   run_id: string;
   job_id: string;
   attempt_id: string | null;
@@ -43,6 +53,7 @@ export interface Queue {
   offline_agents?: {id:string; last_seen_ms:number|null; draining:boolean; revoked:boolean}[];
   offline_total?: number;
   waiting: {run_id:string; wait_ms:number; reasons:string[]; extension_wire?:number;
+    accelerator?: Accelerator;
     disk?: {agent_id:string; required_mb:number; available_mb:number|null; measured_at_ms:number|null};
     extension_agent_id?:string; missing_extensions?:Pin[]}[];
 }

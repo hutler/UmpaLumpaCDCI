@@ -183,6 +183,15 @@ pub fn preview(file: &Path) -> Result<Plan> {
     compile(file, None, &[], Pin::Schedule)
 }
 
+pub fn accelerator_id(file: &Path, name: Option<&str>, params: &[String]) -> Result<String> {
+    let plan = compile(file, name, params, Pin::Schedule)?;
+    ensure!(
+        plan.jobs.values().any(|j| j.accelerator.is_some()),
+        "no accelerator in this pipeline"
+    );
+    Ok(smelter_protocol::accelerator_project(&plan.sources))
+}
+
 fn compile(file: &Path, name: Option<&str>, params: &[String], pin: Pin) -> Result<Plan> {
     let file = file
         .canonicalize()
@@ -426,6 +435,8 @@ fn validate_schema(plan: &Plan) -> Result<()> {
     let mut pending = BTreeMap::new();
     let mut ready = Vec::new();
     for (id, job) in &plan.jobs {
+        smelter_protocol::validate_accelerator_job(plan, job)
+            .context(Problem("accelerator_policy", "jobs.accelerator"))?;
         if plan.isolated && job.publish {
             return Err(anyhow::anyhow!("isolated jobs cannot publish"))
                 .context(Problem("publish_policy", "jobs.publish"));

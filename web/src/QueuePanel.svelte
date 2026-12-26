@@ -23,6 +23,11 @@
     isolation: 'Agent isolation mode mismatch',
     protocol: 'Agent needs a compatible version',
     extension: 'Agent needs the pinned extension',
+    accelerator_protocol: 'Agent needs accelerator API v1',
+    accelerator_profile: 'Accelerator profile missing or invalid',
+    accelerator_project: 'Project not approved for this profile',
+    accelerator_stale: 'Accelerator readiness expired',
+    accelerator_unavailable: 'Required accelerator unavailable',
     scheduling: 'Waiting for assignment',
   };
   const actions: Record<string,string> = {
@@ -33,6 +38,11 @@
     isolation: 'Check the dedicated isolated or trusted worker pool for this job.',
     protocol: 'Check agent and server versions.',
     extension: 'Ask the administrator to verify the pinned modules on the indicated agent.',
+    accelerator_protocol: 'Check the trusted agent version and operating system.',
+    accelerator_profile: 'Ask the agent owner to verify the profile name and run --probe-accelerators.',
+    accelerator_project: 'Compare the approved project ID with smelter accelerator-project.',
+    accelerator_stale: 'Check agent connectivity and clock synchronization.',
+    accelerator_unavailable: 'Check the toolchain and pool access on the trusted agent.',
     scheduling: 'Wait for the next queue refresh.',
   };
   const hints = $derived([...new Set(entry?.reasons.filter(r=>r!=='no_agents').map(r=>
@@ -69,6 +79,9 @@
       <div class="wait" data-testid="queue-wait">
         <strong>Queued {duration(entry.wait_ms)}</strong>
         <code>{run.run_id.slice(0,8)}</code>
+        {#if entry.accelerator}
+          <code>{entry.accelerator.provider} · {entry.accelerator.profile} · {entry.accelerator.mode}</code>
+        {/if}
         <span>{entry.reasons.map(reason => reasons[reason] ?? 'Waiting for assignment').join(' · ')}</span>
         {#if entry.disk}
           {@const disk = entry.disk}

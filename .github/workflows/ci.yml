@@ -99,6 +99,25 @@ jobs:
           tar -xf $archive -C $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
           "UPGRADE_PACKAGE=$dir" | Out-File $env:GITHUB_ENV -Append
+      - name: Verify 1.2.2 for accelerator compatibility and rollback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($IsWindows) {
+            $file = 'Smelter-1.2.2-windows-x64.zip'
+            $hash = '5325de6035617e925376281673591805c9fc89f3e5c852510559a8d70f5708d7'
+          } else {
+            $file = 'Smelter-1.2.2-linux-x64.tar.gz'
+            $hash = 'c485e88f96d157da80652ad530d235334260339d19855c903504afec8607e02b'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'smelter-122'
+          $archive = Join-Path $env:RUNNER_TEMP $file
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Invoke-WebRequest "https://github.com/hutler/UmpaLumpaCDCI/releases/download/v1.2.2/$file" -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.2.2 archive' }
+          tar -xf $archive -C $dir
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          "SMELTER_M9_FROM=$dir" | Out-File $env:GITHUB_ENV -Append
       - run: node tests/extensions.mjs
       - run: node tests/sdk-author.mjs
       - run: node tests/m8-refresh.mjs
@@ -122,6 +141,8 @@ jobs:
             (Get-Command google-chrome).Source
           }
           node tests/browser-stabilization.mjs
+          if ($LASTEXITCODE) { throw 'Queue browser test failed' }
+          node tests/m9.mjs
       - run: node tests/history-pages.mjs
       - run: node tests/wait.mjs
       - run: node tests/artifacts.mjs

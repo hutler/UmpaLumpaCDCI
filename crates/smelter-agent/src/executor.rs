@@ -1,5 +1,5 @@
 use crate::process_tree;
-use std::{io, path::Path, process::Stdio};
+use std::{io, path::Path, process::Stdio, sync::Mutex};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -12,6 +12,24 @@ pub async fn execute(
     cwd: &Path,
     log: mpsc::Sender<String>,
 ) -> io::Result<Option<i32>> {
+    execute_inner(argv, cwd, log, None)
+        .await
+        .map(|(code, _)| code)
+}
+
+/// Only built-in adapters can configure the process and filter its output.
+pub(crate) trait Observer: Send {
+    fn configure(&self, command: &mut Command);
+    fn started(&mut self);
+    fn observe(&mut self, line: &str) -> Option<String>;
+}
+
+pub(crate) async fn execute_inner(
+    argv: &[String],
+    cwd: &Path,
+    log: mpsc::Sender<String>,
+    mut observer: Option<&mut dyn Observer>,
+) -> io::Result<(Option<i32>, bool)> {
     let Some((program, args)) = argv.split_first() else {
         return Err(io::Error::other("missing executable"));
     };
@@ -31,7 +49,13 @@ pub async fn execute(
         }
     }
 
+    if let Some(adapter) = observer.as_ref() {
+        adapter.configure(&mut command);
+    }
     let (mut child, tree) = process_tree::spawn(&mut command)?;
+    if let Some(adapter) = observer.as_mut() {
+        adapter.started();
+    }
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let wait = async move {
@@ -40,8 +64,75 @@ pub async fn execute(
         drop(tree);
         Ok(result.code())
     };
-    let (code, (), ()) = tokio::try_join!(wait, pipe(stdout, &log), pipe(stderr, &log))?;
-    Ok(code)
+    if let Some(adapter) = observer {
+        let adapter = Mutex::new(adapter);
+        let (code, out, err) = tokio::try_join!(
+            wait,
+            filtered(stdout, &log, &adapter),
+            filtered(stderr, &log, &adapter)
+        )?;
+        Ok((code, out || err))
+    } else {
+        let (code, (), ()) = tokio::try_join!(wait, pipe(stdout, &log), pipe(stderr, &log))?;
+        Ok((code, false))
+    }
+}
+
+/// Keep streams separate and never expose raw provider output. An overlong
+/// record is dropped in its entirety, including the tail after the limit.
+async fn filtered(
+    mut input: impl AsyncRead + Unpin,
+    log: &mpsc::Sender<String>,
+    observer: &Mutex<&mut dyn Observer>,
+) -> io::Result<bool> {
+    const LIMIT: usize = 64 * 1024;
+    let mut bytes = [0; 8192];
+    let mut line = Vec::new();
+    let mut dropped = false;
+    let mut incomplete = false;
+    loop {
+        let n = input.read(&mut bytes).await?;
+        for &b in &bytes[..n] {
+            if b == b'\n' {
+                if !dropped {
+                    emit(&line, observer, log).await?;
+                }
+                dropped = false;
+                line.clear();
+            } else if line.len() < LIMIT {
+                line.push(b);
+            } else {
+                dropped = true;
+                incomplete = true;
+            }
+        }
+        if n == 0 {
+            if !dropped && !line.is_empty() {
+                emit(&line, observer, log).await?;
+            }
+            return Ok(incomplete);
+        }
+    }
+}
+
+async fn emit(
+    line: &[u8],
+    observer: &Mutex<&mut dyn Observer>,
+    log: &mpsc::Sender<String>,
+) -> io::Result<()> {
+    let text = observer
+        .lock()
+        .map_err(|_| io::Error::other("accelerator observer failed"))?
+        .observe(String::from_utf8_lossy(line).trim_end_matches('\r'));
+    if let Some(mut text) = text {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        log.send(text)
+            .await
+            .map_err(|_| io::Error::other("log consumer disconnected"))?;
+    }
+    Ok(())
 }
 
 /// Bound each read even for programs that do not emit newlines. Preserve UTF-8
@@ -171,6 +262,34 @@ pub(crate) mod tests {
         })
         .await
         .expect("process tree failed to terminate");
+    }
+
+    #[tokio::test]
+    async fn observer_discards_oversized_lines_without_exposing_fragments() {
+        struct Sink;
+        impl Observer for Sink {
+            fn configure(&self, _: &mut Command) {}
+            fn started(&mut self) {}
+            fn observe(&mut self, line: &str) -> Option<String> {
+                Some(line.into())
+            }
+        }
+        let (log, mut rx) = mpsc::channel(8);
+        let mut sink = Sink;
+        let observer: Mutex<&mut dyn Observer> = Mutex::new(&mut sink);
+        let bytes = format!(
+            "{}private-tail\n{}☕\r\nlast",
+            "x".repeat(65537),
+            "y".repeat(8177)
+        );
+        assert!(filtered(bytes.as_bytes(), &log, &observer).await.unwrap());
+        drop(log);
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            format!("{}☕\n", "y".repeat(8177))
+        );
+        assert_eq!(rx.recv().await.unwrap(), "last\n");
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]

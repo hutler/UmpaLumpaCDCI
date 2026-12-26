@@ -5,6 +5,7 @@
   import GameReport from './GameReport.svelte';
   import Delivery from './Delivery.svelte';
   import QueuePanel from './QueuePanel.svelte';
+  import Acceleration from './Acceleration.svelte';
   import ModulePin from './ModulePin.svelte';
   import Templates from './Templates.svelte';
   import Modules from './Modules.svelte';
@@ -410,6 +411,9 @@
             {#if selected.exit_code !== null}<strong>Exit code {selected.exit_code}</strong>{/if}
             {#if selected.reason}<span>{selected.reason}</span>{/if}
           </div>
+          {#if selected.accelerator}
+            <Acceleration spec={selected.accelerator} summary={selected.acceleration} status={selected.status}/>
+          {/if}
           <details class="identifiers" data-testid="attempt-ids">
             <summary>{selected.attempt_id ? 'Attempt ' + selected.attempt_id.slice(0,8) : 'Not assigned'} · Run ID</summary>
             <code>Run {selected.run_id}</code>

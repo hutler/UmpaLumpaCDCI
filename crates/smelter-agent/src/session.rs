@@ -2,8 +2,9 @@ use crate::{credentials::Agent, workspace::Worker};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use smelter_protocol::{
-    AgentMessage, Assignment, Capabilities, ExtensionRegistry, ExtensionStatus, MAX_AGENT_MESSAGE,
-    PROTOCOL_HEADER, ServerMessage, WIRE_VERSION, compatible, extensions,
+    ACCELERATOR_WIRE, Acceleration, AgentMessage, Assignment, Capabilities, ExtensionRegistry,
+    ExtensionStatus, MAX_AGENT_MESSAGE, PROTOCOL_HEADER, ServerMessage, WIRE_VERSION, compatible,
+    extensions,
 };
 use std::time::Duration;
 use tokio::{
@@ -59,7 +60,7 @@ struct Attempt {
     seq: u64,
     cancel: Option<oneshot::Sender<()>>,
     log: mpsc::Receiver<String>,
-    task: JoinHandle<Result<Option<i32>>>,
+    task: JoinHandle<(Result<Option<i32>>, Option<Acceleration>)>,
 }
 
 impl Drop for Attempt {
@@ -89,20 +90,37 @@ impl Attempt {
         let (tx, log) = mpsc::channel(32);
         let task = tokio::spawn(async move {
             let timeout_secs = job.as_ref().map(|j| j.timeout_secs);
-            let run = worker.run(&run_id, &attempt, &argv, job.as_deref(), tx);
-            let timed_run = async {
-                if let Some(seconds) = timeout_secs {
-                    timeout(Duration::from_secs(seconds), run)
-                        .await
-                        .context("job timed out")?
-                } else {
-                    run.await
+            let mut acceleration =
+                job.as_ref()
+                    .and_then(|j| j.accelerator.as_ref())
+                    .map(|_| Acceleration {
+                        incomplete: true,
+                        ..Default::default()
+                    });
+            let result = {
+                let run = worker.run(
+                    &run_id,
+                    &attempt,
+                    &argv,
+                    job.as_deref(),
+                    tx,
+                    acceleration.as_mut(),
+                );
+                let timed_run = async {
+                    if let Some(seconds) = timeout_secs {
+                        timeout(Duration::from_secs(seconds), run)
+                            .await
+                            .context("job timed out")?
+                    } else {
+                        run.await
+                    }
+                };
+                tokio::select! {
+                    _ = stop => Ok(None),
+                    result = timed_run => result,
                 }
             };
-            tokio::select! {
-                _ = stop => Ok(None),
-                result = timed_run => result,
-            }
+            (result, acceleration)
         });
         Ok(Self {
             id,
@@ -131,7 +149,8 @@ impl Attempt {
             });
         }
         // The channel closes after both streams have been drained.
-        let (exit_code, reason) = match (&mut self.task).await? {
+        let (result, acceleration) = (&mut self.task).await?;
+        let (exit_code, reason) = match result {
             _ if self.cancel.is_none() => (None, Some("cancelled".to_owned())),
             Ok(Some(code)) => (Some(code), None),
             Ok(None) => (None, Some("terminated by signal".to_owned())),
@@ -141,6 +160,7 @@ impl Attempt {
             attempt_id,
             exit_code,
             reason,
+            acceleration,
         })
     }
 }
@@ -168,6 +188,10 @@ fn announcement(capabilities: Capabilities, held: bool) -> Result<(String, Exten
         if !capabilities.cache.is_empty() {
             // Only a scheduler preference. Prefer keeping all pinned versions.
             capabilities.cache.clear();
+        } else if !capabilities.accelerators.is_empty() {
+            capabilities.accelerators.clear();
+            capabilities.accelerator_wire = None;
+            eprintln!("agent message exceeds 1 MiB; all accelerator assignments suspended");
         } else if !capabilities.extensions.is_empty() {
             capabilities.extensions.clear();
             capabilities.extension_wire = None;
@@ -195,6 +219,8 @@ where
     let mut previous: Option<ExtensionRegistry> = None;
     let mut last_disk = None;
     let mut next_disk_update = Instant::now();
+    let mut next_probe = Instant::now();
+    let mut advertised = false;
     let mut reservation = None;
     let mut poll = true;
     let mut confirm = false;
@@ -202,11 +228,22 @@ where
         if poll || confirm {
             let worker = worker.clone();
             let last = previous.clone().filter(|_| !confirm);
+            let check_due = Instant::now() >= next_probe;
+            let data = worker
+                .work
+                .parent()
+                .expect("absolute work directory")
+                .to_owned();
             let disk_due = Instant::now() >= next_disk_update;
+            let registry = data.join(crate::accelerator::REGISTRY);
             let (caps, guard, disk) = tokio::task::spawn_blocking(move || {
                 let disk = crate::workspace::available_bytes(&worker.work).map(|n| n / 1_048_576);
                 // A disk change must wake the scheduler even if all module pins are unchanged.
-                let last = last.as_ref().filter(|_| !disk_due || disk == last_disk);
+                // Idle legacy installations without profiles need no extra Hello.
+                let probe = check_due && (advertised || registry.exists());
+                let last = last
+                    .as_ref()
+                    .filter(|_| !probe && (!disk_due || disk == last_disk));
                 let guard = if confirm {
                     worker
                         .work
@@ -222,7 +259,18 @@ where
                 )
             })
             .await?;
-            if let Some(caps) = caps {
+            if check_due {
+                next_probe = Instant::now() + Duration::from_secs(20);
+            }
+            if let Some(mut caps) = caps {
+                if !caps.isolation {
+                    caps.accelerator_wire = Some(ACCELERATOR_WIRE);
+                    match crate::accelerator::available(data).await {
+                        Ok(profiles) => caps.accelerators = profiles,
+                        Err(error) => eprintln!("accelerator assignments suspended: {error}"),
+                    }
+                }
+                advertised = !caps.accelerators.is_empty();
                 last_disk = disk;
                 // Bound unsolicited announcements on a busy volume. Ready and
                 // the first Hello after Finished always carry a fresh sample.
@@ -265,6 +313,9 @@ where
                     ServerMessage::Assign {run_id, attempt_id, command, lease_secs, job, ..} => {
                         ensure!(active.is_none(), "multiple concurrent assignments");
                         ensure!((1..=3600).contains(&lease_secs), "invalid lease duration");
+                        if job.as_ref().is_some_and(|job| job.accelerator.is_some()) {
+                            ensure!(reservation.is_some(), "unnegotiated accelerator assignment");
+                        }
                         reservation = None;
                         lease = Duration::from_secs(lease_secs);
                         deadline = Instant::now() + lease;
@@ -386,6 +437,46 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn accelerator_must_be_authorized_before_checkout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = test_worker(dir.path());
+        let assign: Assignment = serde_json::from_value(serde_json::json!({
+            "pipeline_id":"p","name":"job","timeout_secs":20,"inputs":[],"artifacts":[],
+            "sources":[{"kind":"git","url":"https://example.invalid/repo","path":"src"}],
+            "accelerator":{"provider":"uba","profile":"qa","mode":"prefer"}
+        }))?;
+        let command = [
+            "ubt",
+            "Probe",
+            "Win64",
+            "Development",
+            "-Project=src/Probe.uproject",
+        ]
+        .map(String::from);
+        let mut job = Attempt::start(
+            &worker,
+            "run".into(),
+            "missing".into(),
+            command.to_vec(),
+            Some(Box::new(assign)),
+        )?;
+        let AgentMessage::Finished {
+            exit_code,
+            reason,
+            acceleration,
+            ..
+        } = job.output().await?
+        else {
+            bail!("unexpected output before authorization")
+        };
+        assert!(exit_code.is_none() && reason.unwrap().contains("missing accelerator pin"));
+        let summary = acceleration.unwrap();
+        assert!(!summary.started && !summary.fallback && summary.incomplete);
+        assert!(!worker.work.join("missing").exists());
+        Ok(())
     }
 
     #[tokio::test]

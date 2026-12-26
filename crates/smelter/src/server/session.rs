@@ -228,6 +228,7 @@ async fn session(
                 attempt_id,
                 exit_code,
                 reason,
+                acceleration,
             } => {
                 if let Some(job) = active.as_ref().filter(|job| job.id == attempt_id) {
                     // A delayed write failure (e.g. ENOSPC) must not commit a successful run.
@@ -246,7 +247,9 @@ async fn session(
                         .await?;
                         reason = reason.or(gate);
                     }
-                    app.store.finish(&attempt_id, exit_code, reason).await?;
+                    app.store
+                        .finish_attempt(&attempt_id, exit_code, reason, acceleration.as_ref())
+                        .await?;
                     *active = None;
                     refresh = true;
                     app.changes.send_replace(());

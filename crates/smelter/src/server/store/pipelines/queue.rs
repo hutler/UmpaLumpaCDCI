@@ -1,8 +1,8 @@
 //! A read-only view of the scheduler. Never serialize the raw Hello frame:
 //! it may include private checkout URLs and tool locations.
 use super::{
-    Capabilities, Plan, Result, Row, Store, compatible, extension_support, now_ms, supports_pin,
-    unmet,
+    Capabilities, Plan, Result, Row, Store, accelerator_match, compatible, extension_support,
+    now_ms, supports_pin, unmet,
 };
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -25,6 +25,7 @@ fn reasons(slots: &[Slot], job: Option<(&Plan, &str)>, blocked: bool) -> Vec<&'s
         return vec!["no_agents"];
     }
     let mut missing = BTreeSet::new();
+    let now = now_ms() as u64;
     let mut busy = false;
     for slot in slots {
         match (job, slot.caps.as_ref()) {
@@ -36,6 +37,12 @@ fn reasons(slots: &[Slot], job: Option<(&Plan, &str)>, blocked: bool) -> Vec<&'s
                 }
                 if !slot.draining && !extension_support(c, plan, &plan.jobs[name]) {
                     missing.insert("extension");
+                    continue;
+                }
+                if !slot.draining
+                    && let Err(reason) = accelerator_match(c, plan, &plan.jobs[name], now)
+                {
+                    missing.insert(reason);
                     continue;
                 }
             }
@@ -78,6 +85,7 @@ fn disk_hint(slots: &[Slot], plan: &Plan, name: &str) -> Option<Value> {
             let c = s.caps.as_ref()?;
             (compatible(c, plan)
                 && extension_support(c, plan, job)
+                && accelerator_match(c, plan, job, now_ms() as u64).is_ok()
                 && unmet(c, &job.requires).eq(["disk"]))
             .then_some((s, c))
         })
@@ -173,6 +181,11 @@ impl Store {
             let reasons = reasons(&slots, job, row.try_get("blocked")?);
             let mut item = json!({"run_id":row.try_get::<&str,_>("run_id")?,
                 "wait_ms":elapsed,"reasons":reasons});
+            if let Some((plan, name)) = job
+                && let Some(spec) = &plan.jobs[name].accelerator
+            {
+                item["accelerator"] = json!(spec);
+            }
             if reasons.contains(&"disk")
                 && let Some((plan, name)) = job
                 && let Some(disk) = disk_hint(&slots, plan, name)

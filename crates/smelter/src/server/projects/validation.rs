@@ -85,6 +85,9 @@ impl Issue {
                 "project extension unavailable. Ask administrator to check installed versions"
             }
             "extension_configuration" => "invalid project extension configuration",
+            "accelerator_policy" => {
+                "invalid accelerator policy. Ask administrator to check jobs.accelerator"
+            }
             "git_resolution" | "lode_resolution" | "extension_resolution" => {
                 "source revision unavailable. Ask administrator to run check-projects --resolve"
             }

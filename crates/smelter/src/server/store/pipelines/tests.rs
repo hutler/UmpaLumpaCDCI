@@ -1,4 +1,5 @@
 use super::*;
+mod accelerators;
 use smelter_protocol::{Job, Source};
 use sqlx::{Connection, sqlite::SqliteConnectOptions};
 

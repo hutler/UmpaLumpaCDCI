@@ -1,3 +1,4 @@
+mod accelerator;
 mod artifacts;
 mod cleanup;
 mod credentials;
@@ -7,6 +8,7 @@ mod isolation;
 mod process_tree;
 mod reconnect;
 mod session;
+mod uba;
 mod workspace;
 
 use anyhow::{Context, Result};
@@ -28,6 +30,9 @@ struct Options {
     /// Private directory for agent.json and per-attempt workspaces.
     #[arg(long, global = true, default_value = ".smelter-agent")]
     data_dir: PathBuf,
+    /// Print local accelerator capabilities as JSON, without connecting or building.
+    #[arg(long)]
+    probe_accelerators: bool,
     /// File containing a one-time registration token. Required on first startup.
     #[arg(long)]
     token_file: Option<PathBuf>,
@@ -78,6 +83,15 @@ fn main() -> Result<std::process::ExitCode> {
 #[tokio::main(flavor = "current_thread")]
 async fn run() -> Result<()> {
     let options = Options::parse();
+    if options.probe_accelerators {
+        anyhow::ensure!(
+            options.action.is_none() && options.isolation_image.is_none(),
+            "probe requires a trusted agent and no other action"
+        );
+        let profiles = accelerator::profiles(options.data_dir).await?;
+        println!("{}", serde_json::to_string(&profiles)?);
+        return Ok(());
+    }
     if let Some(action) = options.action {
         return cleanup::run(&options.data_dir, action);
     }

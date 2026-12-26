@@ -1,4 +1,4 @@
-use super::{Run, Status, extensions::Identity};
+use super::{AcceleratorProfile, AcceleratorSpec, Run, Status, extensions::Identity};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -153,6 +153,12 @@ pub struct ReportSpec {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
+    #[serde(
+        default,
+        deserialize_with = "super::accelerator::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accelerator: Option<AcceleratorSpec>,
     #[serde(default)]
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +203,10 @@ pub struct ExtensionRegistry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Capabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accelerator_wire: Option<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accelerators: Vec<AcceleratorProfile>,
     pub os: String,
     pub labels: Vec<String>,
     pub tools: BTreeMap<String, String>,
@@ -223,6 +233,12 @@ pub struct Capabilities {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Assignment {
+    #[serde(
+        default,
+        deserialize_with = "super::accelerator::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accelerator: Option<AcceleratorSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<StepSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
