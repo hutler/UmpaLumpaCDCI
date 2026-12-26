@@ -1,4 +1,5 @@
 //! One installed UBT invocation, no shell, user XML, shared CAS or UAT rerun.
+use crate::accelerator::ProfileHint;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use smelter_protocol::Acceleration;
@@ -267,7 +268,9 @@ fn check_engine(config: &Config) -> Result<bool> {
     ensure!(
         build == config.engine_build
             && matches!(build.as_str(), "5.8.4-58902052" | "5.9.0-61469031"),
-        "unsupported engine build"
+        ProfileHint(
+            "unsupported or mismatched UE build; compare engine_build with Engine/Build/Build.version"
+        )
     );
     for item in ["Build/InstalledBuild.txt", DOTNET, UBT] {
         ensure!(
@@ -299,12 +302,12 @@ fn check_engine(config: &Config) -> Result<bool> {
 pub(crate) fn probe(config: &Config) -> Result<bool> {
     ensure!(
         cfg!(all(windows, target_arch = "x86_64")),
-        "UBA requires Win64"
+        ProfileHint("UBA requires Win64")
     );
     let local = appdata()?;
     ensure!(
         !local.join("AutomationTool/Saved/Logs").try_exists()?,
-        "UBT trace directory in use"
+        ProfileHint("UBT trace directory in use; check the dedicated Windows account")
     );
     check_engine(config)
 }
@@ -399,7 +402,9 @@ pub(crate) fn prepare(
     smelter_protocol::uba::validate(argv)?;
     ensure!(probe(config)? != fallback, "UBA readiness changed");
     let local = appdata()?;
-    let settings = settings_dirs(&local)?;
+    let settings = settings_dirs(&local).context(ProfileHint(
+        "check Windows user folders and LOCALAPPDATA before starting UBT",
+    ))?;
     invocation(config, argv, cwd, fallback, &settings)
 }
 

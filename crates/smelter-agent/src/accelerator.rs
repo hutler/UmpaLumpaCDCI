@@ -24,6 +24,24 @@ const MAX_BYTES: u64 = 64 * 1024;
 const MAX_PROFILES: usize = 8;
 const MAX_PROJECTS: usize = 64;
 
+// Only explicitly public diagnostics can cross the provider boundary. Never
+// forward a source error: it may contain a private path, URL or credential.
+#[derive(Debug)]
+pub(crate) struct ProfileHint(pub &'static str);
+
+impl std::fmt::Display for ProfileHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+fn diagnostic(error: anyhow::Error, fallback: &'static str) -> anyhow::Error {
+    let message = error
+        .downcast_ref::<ProfileHint>()
+        .map_or(fallback, |hint| hint.0);
+    anyhow::anyhow!(message)
+}
+
 trait Provider: Serialize {
     type Session: Session;
     const VERSION: &'static str;
@@ -89,7 +107,7 @@ impl<P: Provider> Profile<P> {
         let ready = self
             .config
             .probe()
-            .map_err(|_| anyhow::anyhow!("accelerator probe failed"))?;
+            .map_err(|error| diagnostic(error, "accelerator probe failed"))?;
         Ok(AcceleratorProfile {
             provider: self.provider.clone(),
             profile: self.profile.clone(),
@@ -130,7 +148,7 @@ impl<P: Provider> Profile<P> {
         let fallback = !self
             .config
             .probe()
-            .map_err(|_| anyhow::anyhow!("accelerator probe failed"))?;
+            .map_err(|error| diagnostic(error, "accelerator probe failed"))?;
         ensure!(
             !fallback || spec.mode == AcceleratorMode::Prefer,
             "required accelerator unavailable"
@@ -138,7 +156,7 @@ impl<P: Provider> Profile<P> {
         let session = self
             .config
             .prepare(argv, cwd, fallback)
-            .map_err(|_| anyhow::anyhow!("accelerator preparation failed"))?;
+            .map_err(|error| diagnostic(error, "accelerator preparation failed"))?;
         Ok((session, fallback))
     }
 }

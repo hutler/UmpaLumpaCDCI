@@ -59,6 +59,14 @@ fn local_profile_probe_is_bounded_and_does_not_disclose_settings() -> Result<()>
     let records: Vec<AcceleratorProfile> = serde_json::from_slice(&local_result.stdout)?;
     assert_eq!(records.len(), 1);
     assert!(records[0].ready);
+    let mut wrong = profile.clone();
+    wrong["config"]["engine_build"] = json!("5.9.0-61469031");
+    fs::write(&path, json!([wrong]).to_string())?;
+    let mismatch = run()?;
+    assert!(!mismatch.status.success());
+    let diagnostic = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(diagnostic.contains("Engine/Build/Build.version"));
+    assert!(!diagnostic.contains("private-path"));
     let token = root.join("auth");
     fs::write(&token, "private-token")?;
     profile["config"]["horde"] = json!({
@@ -92,7 +100,9 @@ fn local_profile_probe_is_bounded_and_does_not_disclose_settings() -> Result<()>
     fs::create_dir_all(&logs)?;
     let trace = logs.join("Trace.uba");
     fs::write(&trace, "already-owned")?;
-    assert!(!run()?.status.success());
+    let busy = run()?;
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("UBT trace directory in use"));
     assert_eq!(fs::read_to_string(trace)?, "already-owned");
     Ok(())
 }
