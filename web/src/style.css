@@ -48,6 +48,7 @@ nav a:focus-visible { outline-offset: -3px }
 .summary { justify-content: space-between }
 .summary code { color: var(--muted); font-size: .8rem }
 .ellipsis { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.run-project { color: var(--accent); font-size: .9rem; overflow-wrap: anywhere }
 .detail, .meta { flex-wrap: wrap }
 .detail h1, .pipeline { overflow-wrap: anywhere }
 .pipeline { margin-top: 20px; border-block: 1px solid var(--line); padding-block: 14px; font-size: .88rem }

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import {channels, ConflictError, staleReview, type Access, type Change, type Channel, type ChannelSnapshot, type Delivery, type Project, type client} from './api.ts';
+  import {onDestroy} from 'svelte';
+  import {channels, ConflictError, localPackageLimit, staleReview, type Access, type Change, type Channel, type ChannelSnapshot, type Delivery, type Project, type client} from './api.ts';
   import {poll} from './poll.ts';
   import Destinations from './Destinations.svelte';
   let {api, access, projects, navigate, notify}: {
@@ -15,6 +16,10 @@
   let builds = $state<string[]>([]);
   let chosen = $state('');
   let busy = $state(false);
+  let transfer = $state<{row:Delivery; controller:AbortController}>();
+  let received = $state(0);
+  let receipt = $state('');
+  onDestroy(()=>transfer?.controller.abort());
   let pending = $state<{change:Change;source:Delivery}>();
   let error = $state('');
   let offline = $state('');
@@ -30,6 +35,7 @@
   let monitor: ReturnType<typeof poll>;
   let previous: {name:string;heads:Delivery[]} | undefined;
   function choose(channel:Channel) {
+    receipt='';
     selected=channel;
     pages=[];
     builds=[];
@@ -85,19 +91,37 @@
     finally { await monitor.refresh(); busy=false; }
   }
   async function download(row:Delivery) {
+    if (busy) return;
+    const controller=new AbortController();
+    transfer={row,controller};
+    received=0;
     busy=true;
-    error='';
+    receipt=error='';
     try {
-      const blob=await api.channelFile(row);
+      const blob=await api.channelFile(row,controller.signal,n=>received=n);
+      controller.signal.throwIfAborted();
       const a=document.createElement('a');
       a.href=URL.createObjectURL(blob);
       a.download=row.package.split(/[\\/]/).pop() || 'package';
       a.click();
       setTimeout(()=>URL.revokeObjectURL(a.href),60000);
-    } catch(e) { error=message(e); }
-    finally { busy=false; }
+      receipt='Save requested for '+row.id+'. '+(row.size>localPackageLimit
+        ? 'Server verified SHA-256. Browser checked size only.' : 'Browser verified size and SHA-256.');
+    } catch(e) {
+      if (controller.signal.aborted) receipt='Download cancelled.';
+      else error=message(e);
+    } finally { transfer=undefined; busy=false; }
   }
 </script>
+
+{#snippet packageInfo(item:Delivery)}
+  <code>Assignment {item.id} · {item.size.toLocaleString()} bytes</code>
+  <code>SHA-256 {item.sha256}</code>
+  {#if item.size>localPackageLimit}
+    <p>Server verifies SHA-256. Browser checks size only. For a local checksum, stream to a new file</p>
+    <code>smelter --role reader fetch {item.id} --out package-{item.id}.zip</code>
+  {/if}
+{/snippet}
 
 <div class="summary heading">
   <h1>Delivery channels</h1>
@@ -137,8 +161,8 @@
     </div>
     {#if head}
       <h1>{head.package}</h1>
-      <p>{head.size.toLocaleString()} bytes · {when(head)} · {head.actor}</p>
-      <code>SHA-256 {head.sha256}</code>
+      <p>{when(head)} · {head.actor}</p>
+      {@render packageInfo(head)}
       <div class="row">
         <button class="primary" disabled={busy} onclick={()=>download(head!)}>Download package</button>
         <button onclick={()=>navigate(head!.run_id)}>Run {head.run_id.slice(0,8)} →</button>
@@ -146,9 +170,6 @@
           <button class="danger" disabled={busy || !!offline} onclick={()=>review('clear',head!)}>Clear channel</button>
         {/if}
       </div>
-      {#if head.size > 128*1024*1024}
-        <p>For a streamed download with local SHA-256 verification use <code>smelter fetch {head.id} --out package</code></p>
-      {/if}
     {:else}
       <p>{selected==='latest-green' ? 'Waiting for a trusted game build to pass its checks.' : 'No package assigned.'}</p>
     {/if}
@@ -183,6 +204,15 @@
         </div>
       </div>
     {/if}
+    {#if transfer}
+      <div class="row" data-testid="package-transfer">
+        <code>Downloading {transfer.row.package} · {transfer.row.id}</code>
+        <progress aria-label="Download progress" max={transfer.row.size || 1} value={received}></progress>
+        <span>{received.toLocaleString()} / {transfer.row.size.toLocaleString()} bytes</span>
+        <button onclick={()=>transfer?.controller.abort()}>Cancel download</button>
+      </div>
+    {/if}
+    {#if receipt}<p role="status">{receipt}</p>{/if}
     {#if error}<p role="alert">{error}</p>{/if}
   </div>
   {#if selected==='qa' && !pending}
@@ -200,7 +230,11 @@
   {#each history as r (r.id)}
     <div class="row entry">
       <span class="badge" class:succeeded={r.active}>{r.active ? 'Active' : r.action}</span>
-      <div class="info"><strong>{when(r)}</strong> · {r.actor}<code title={r.sha256}>{r.package} · {r.sha256.slice(0,16)}</code></div>
+      <div class="info">
+        <strong>{when(r)}</strong> · {r.actor}
+        <code>{r.package}</code>
+        {#if r.action!=='clear'}{@render packageInfo(r)}{/if}
+      </div>
       <button class="plain" onclick={()=>navigate(r.run_id)}>Run {r.run_id.slice(0,8)} →</button>
       {#if r.available && !r.active && r.action!=='clear'}
         <button disabled={busy} onclick={()=>download(r)}>Download</button>

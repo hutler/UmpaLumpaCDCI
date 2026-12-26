@@ -108,6 +108,21 @@ pub async fn download(
     Ok(())
 }
 
+/// Ordinary jobs require the entire set. Open each declared path before the
+/// first PUT, but recheck it in upload too: preflight is not a filesystem lock.
+pub async fn preflight(job: &Assignment, cwd: &Path) -> Result<()> {
+    for path in &job.artifacts {
+        async {
+            let src = local_path(cwd, path, false).await?;
+            File::open(src).await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await
+        .with_context(|| format!("missing or invalid artifact: {path}"))?;
+    }
+    Ok(())
+}
+
 pub async fn upload(
     client: &Client,
     server: &str,

@@ -66,8 +66,8 @@ export async function setup(provision) {
     return child;
   }
 
-  async function startServer(executable) {
-    const child = start('smelter', ['--data-dir', serverDir, 'serve', '--listen', listen], executable);
+  async function startServer(executable, extra = []) {
+    const child = start('smelter', ['--data-dir', serverDir, 'serve', '--listen', listen, ...extra], executable);
     await once(child, 'spawn');
     await until(() => {
       if (!children.has(child)) throw Error('Server exited before accepting connections');

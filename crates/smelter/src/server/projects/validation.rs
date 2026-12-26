@@ -123,6 +123,8 @@ pub(super) fn plan(
 struct Record {
     project: String,
     issue: Option<Issue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requires_schema: Option<i64>,
 }
 
 fn inspect(dir: &Path, resolve: bool) -> Vec<Record> {
@@ -142,6 +144,7 @@ fn inspect(dir: &Path, resolve: bool) -> Vec<Record> {
             return vec![Record {
                 project: "<registry>".into(),
                 issue: Some(issue),
+                requires_schema: None,
             }];
         }
     };
@@ -153,12 +156,21 @@ fn inspect(dir: &Path, resolve: bool) -> Vec<Record> {
         .enumerate()
         .map(|(i, mut project)| {
             let valid = config::identifier(&project.name);
+            let mut requires_schema = None;
             let issue = if !valid || !names.insert(project.name.clone()) {
                 Some(Issue::new("invalid_or_duplicate_name", "projects.name"))
             } else if project.resolve_file(dir, &mut paths).is_err() {
                 Some(Issue::new("invalid_or_duplicate_file", "projects.file"))
             } else {
-                plan(dir, &project.file, project.publish, resolve, &project.name).err()
+                match plan(dir, &project.file, project.publish, resolve, &project.name) {
+                    Ok(plan) => {
+                        if plan.jobs.values().any(|j| j.accelerator.is_some()) {
+                            requires_schema = Some(10);
+                        }
+                        None
+                    }
+                    Err(issue) => Some(issue),
+                }
             };
             Record {
                 project: if valid {
@@ -167,6 +179,7 @@ fn inspect(dir: &Path, resolve: bool) -> Vec<Record> {
                     format!("projects[{i}]")
                 },
                 issue,
+                requires_schema,
             }
         })
         .collect()
@@ -176,7 +189,34 @@ pub(in crate::server) fn valid_registry(dir: &Path) -> bool {
     inspect(dir, false).iter().all(|p| p.issue.is_none())
 }
 
-pub(crate) fn check_projects(dir: &Path, resolve: bool, json: bool) -> Result<()> {
+async fn current_schema(dir: &Path) -> Option<i64> {
+    let path = dir.join("smelter.db");
+    if !path.is_file() {
+        return None;
+    }
+    let guard = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("server.lock"))
+        .ok()?;
+    if guard.try_lock().is_ok() {
+        return smelter_db::schema(&path, &dir.join("smelter.db-wal"))
+            .await
+            .ok();
+    }
+    // On a live server query its committed WAL view, never copy a moving DB.
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let settings = SqliteConnectOptions::new().filename(path).read_only(true);
+    let mut db = SqliteConnection::connect_with(&settings).await.ok()?;
+    let version = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut db)
+        .await
+        .ok();
+    db.close().await.ok()?;
+    version
+}
+
+pub(crate) async fn check_projects(dir: &Path, resolve: bool, json: bool) -> Result<()> {
     let projects = inspect(dir, resolve);
     if std::env::var_os("SMELTER_BENCH_REGISTRY").is_some() {
         eprintln!(
@@ -185,11 +225,23 @@ pub(crate) fn check_projects(dir: &Path, resolve: bool, json: bool) -> Result<()
         );
     }
     let ok = projects.iter().all(|p| p.issue.is_none());
+    let accelerated = projects.iter().any(|p| p.requires_schema.is_some());
+    let schema = if accelerated {
+        current_schema(dir).await
+    } else {
+        None
+    };
+    let warning = "Accelerated submission requires schema 10 even if cancelled. Verify a schema 9 backup before the first submission.";
+    let warn = accelerated && schema != Some(10);
     if json {
-        println!(
-            "{}",
-            serde_json::json!({"ok":ok,"resolve":resolve,"projects":projects})
-        );
+        let mut report = serde_json::json!({"ok":ok,"resolve":resolve,"projects":projects});
+        if accelerated {
+            report["schema"] = schema.into();
+        }
+        if warn {
+            report["migration_warning"] = warning.into();
+        }
+        println!("{report}");
     } else {
         println!(
             "{} project entries. Resolve revisions: {resolve}",
@@ -209,6 +261,9 @@ pub(crate) fn check_projects(dir: &Path, resolve: bool, json: bool) -> Result<()
                 ),
                 None => println!("{}  OK", p.project),
             }
+        }
+        if warn {
+            println!("{warning}");
         }
     }
     ensure!(ok, "project validation failed");

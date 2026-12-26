@@ -184,6 +184,94 @@ async fn cancellation_and_timeout_win_against_late_completion() -> Result<()> {
 }
 
 #[tokio::test]
+async fn migration_gate_applies_to_event_and_registered_submissions_in_one_transaction()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path()).await?;
+    let (plan, _) = setup(AcceleratorMode::Required);
+    db.block_accelerator_migration = true;
+    for event in [true, false] {
+        let mut tx = db.pool.begin().await?;
+        let result = if event {
+            db.submit_tx(&mut tx, plan.clone()).await
+        } else {
+            db.submit_project(&mut tx, plan.clone(), Some("demo"), true)
+                .await
+        };
+        assert!(matches!(
+            result.err().unwrap().downcast_ref::<MigrationDenied>(),
+            Some(MigrationDenied::Blocked)
+        ));
+        tx.commit().await?;
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pipelines")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&db.pool)
+            .await?,
+        9
+    );
+    db.block_accelerator_migration = false;
+    let (a, b) = tokio::join!(db.submit(plan.clone()), db.submit(plan.clone()));
+    a?;
+    b?;
+    db.block_accelerator_migration = true;
+    db.submit(plan).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_accelerator_lost_before_finished_preserves_both_warnings() -> Result<()> {
+    for restart in [false, true] {
+        for timeout in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut db = Store::open(dir.path()).await?;
+            let (plan, caps) = setup(AcceleratorMode::Required);
+            let id = agent(&db, caps).await?;
+            db.submit(plan).await?;
+            let run = db.assign(&id).await?.unwrap();
+            let attempt = run.attempt_id.unwrap();
+            if timeout {
+                db.timeout(&attempt).await?;
+            } else {
+                db.cancel(&run.run_id).await?;
+            }
+            if restart {
+                db.pool.close().await;
+                drop(db);
+                db = Store::open(dir.path()).await?;
+            } else {
+                db.lost(&attempt).await?;
+            }
+            db.finish_attempt(&attempt, Some(0), None, Some(&Acceleration::default()))
+                .await?;
+            let saved = db.get(&run.run_id).await?.unwrap();
+            assert_eq!(saved.status, Status::Lost);
+            let reason = saved.reason.unwrap();
+            assert!(reason.contains(if timeout {
+                "timeout"
+            } else {
+                "cancel requested"
+            }));
+            assert!(reason.contains("remote leases"));
+            assert!(saved.acceleration.is_none());
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runs")
+                    .fetch_one(&db.pool)
+                    .await?,
+                1
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn opt_in_schema_guard_survives_restart_and_recovers_without_retry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path()).await?;

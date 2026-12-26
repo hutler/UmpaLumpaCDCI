@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 use smelter_protocol::{Capabilities, Registered, Run, Token};
 mod contacts;
 mod pipelines;
-pub(super) use pipelines::{Dispatch, accelerator_match, compatible, extension_support, supports};
+pub(super) use pipelines::{
+    Dispatch, MigrationDenied, accelerator_match, compatible, extension_support, supports,
+};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -17,6 +19,7 @@ use sqlx::{
 use uuid::Uuid;
 
 pub(super) struct Store {
+    pub(super) block_accelerator_migration: bool,
     contacts: contacts::Contacts,
     pub(super) pool: SqlitePool,
     pub(super) readers: SqlitePool,
@@ -60,8 +63,14 @@ fn history_environment(c: &Capabilities) -> Capabilities {
     }
 }
 
-fn run(row: SqliteRow) -> Result<Run> {
+fn listed_run(row: SqliteRow) -> Result<Run> {
+    let project = row.try_get("project")?;
+    run(row, project)
+}
+
+fn run(row: SqliteRow, project: Option<String>) -> Result<Run> {
     Ok(Run {
+        project,
         accelerator: row
             .try_get::<Option<&str>, _>("accelerator")?
             .map(serde_json::from_str)
@@ -205,6 +214,7 @@ impl Store {
         for id in attempts {
             pipelines::lost(&mut tx, &id, "server restarted").await?;
         }
+        super::artifacts::ingest::recover(&mut tx, &dir.join("artifacts"), None).await?;
         tx.commit().await?;
         let logs = dir.join("logs");
         tokio::fs::create_dir_all(&logs).await?;
@@ -222,6 +232,7 @@ impl Store {
                 )
         };
         Ok(Self {
+            block_accelerator_migration: false,
             contacts: Default::default(),
             pool,
             readers: readonly(),
@@ -307,19 +318,20 @@ impl Store {
             .bind(Uuid::new_v4().to_string())
             .bind(serde_json::to_string(command)?)
             .bind(now_ms())
-            .fetch_one(&self.pool).await?)
+            .fetch_one(&self.pool).await?, None)
     }
 
     pub(super) async fn export(&self, before: Option<String>) -> Result<axum::body::Body> {
         self.export_history(move |reader| {
             sqlx::query(
-                "SELECT * FROM runs WHERE rowid < CASE WHEN ? IS NULL THEN 9223372036854775807
-                 ELSE (SELECT rowid FROM runs WHERE run_id=?) END ORDER BY rowid DESC",
+                "SELECT r.*,p.project FROM runs r LEFT JOIN pipelines p USING(pipeline_id)
+                 WHERE r.rowid < CASE WHEN ? IS NULL THEN 9223372036854775807
+                 ELSE (SELECT rowid FROM runs WHERE run_id=?) END ORDER BY r.rowid DESC",
             )
             .bind(before.clone())
             .bind(before)
             .fetch(reader)
-            .map(|row| run(row?))
+            .map(|row| listed_run(row?))
             .boxed()
         })
         .await
@@ -380,12 +392,14 @@ impl Store {
         // Bound browser polling without hiding older jobs still in the queue.
         // Seek by rowid so new inserts cannot shift a subsequent page.
         let rows = if include_active {
-            "SELECT * FROM runs WHERE rowid IN (
+            "SELECT r.*,p.project FROM runs r LEFT JOIN pipelines p USING(pipeline_id)
+            WHERE r.rowid IN (
                 SELECT rowid FROM (SELECT rowid AS rowid FROM runs WHERE rowid < ? ORDER BY rowid DESC LIMIT ?)
                 UNION SELECT rowid FROM runs WHERE status IN ('queued','running','cancelling')
-            ) ORDER BY rowid DESC"
+            ) ORDER BY r.rowid DESC"
         } else {
-            "SELECT * FROM runs WHERE rowid < ? ORDER BY rowid DESC LIMIT ?"
+            "SELECT r.*,p.project FROM runs r LEFT JOIN pipelines p USING(pipeline_id)
+             WHERE r.rowid < ? ORDER BY r.rowid DESC LIMIT ?"
         };
         let mut reader = self.readers.acquire().await?;
         let cursor = match before {
@@ -402,17 +416,19 @@ impl Store {
             .fetch_all(&mut *reader)
             .await?
             .into_iter()
-            .map(run)
+            .map(listed_run)
             .collect()
     }
 
     pub(super) async fn get(&self, id: &str) -> Result<Option<Run>> {
-        sqlx::query("SELECT * FROM runs WHERE run_id=?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .map(run)
-            .transpose()
+        sqlx::query(
+            "SELECT r.*,p.project FROM runs r LEFT JOIN pipelines p USING(pipeline_id) WHERE r.run_id=?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(listed_run)
+        .transpose()
     }
 
     pub(super) async fn cancel(&self, id: &str) -> Result<Option<Run>> {

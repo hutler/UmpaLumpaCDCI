@@ -1,7 +1,50 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {client} from '../src/api.ts';
-import {attempts, mergeHistory, reconcile} from '../src/history.ts';
+import {attempts, fillGap, gapAnchor, mergeHistory, reconcile} from '../src/history.ts';
+
+const page = (high,n=200) => Array.from({length:Math.min(high,n)},(_,i)=>({run_id:String(high-i),status:'succeeded'}));
+for (const added of [0,1,200,201,250,450]) {
+  test('page continuity with '+added+' new runs and a concurrent older page',async()=>{
+    const previous=page(300), list=page(300+added);
+    const {updates}=await reconcile(previous,[],list,assert.fail);
+    // The operator requested page 2 before the poll, but it returns afterwards.
+    let rows=mergeHistory(previous,[],list,updates,true);
+    const anchor=gapAnchor(previous,list);
+    let reads=0;
+    if(anchor) {
+      let cursor=Number(list[199].run_id);
+      for (;;) {
+        const batch=page(cursor-1);
+        const result=fillGap(rows,anchor,batch);
+        rows=result.rows;
+        reads++;
+        if(result.complete) break;
+        assert.ok(reads<=2);
+        cursor=Number(batch.at(-1).run_id);
+      }
+    }
+    assert.equal(reads,Math.floor(added/200));
+    rows.push(...page(100));
+    assert.deepEqual([...list,...rows],page(300+added,300+added));
+    assert.deepEqual((await reconcile(list,rows,list,assert.fail)).alerts,[]);
+  });
+}
+
+test('active rows beyond the cursor do not hide a gap and a later poll preserves its position',()=>{
+  const active={run_id:'300',status:'running'};
+  const previous=[active,...page(299,199)],list=[...page(750),active];
+  const anchor=gapAnchor(previous,list);
+  assert.equal(anchor,'300');
+  const first=fillGap(mergeHistory(previous,page(100),list,new Map()),anchor,page(550));
+  assert.equal(first.complete,false);
+  const next=[...page(760),active];
+  const second=fillGap(mergeHistory(list,first.rows,next,new Map()),anchor,page(350));
+  const merged=[...next.slice(0,200),...second.rows];
+  assert.equal(second.complete,true);
+  assert.deepEqual(merged.map(r=>r.run_id),page(760,760).map(r=>r.run_id));
+  assert.equal(merged.find(r=>r.run_id==='300').status,'running');
+});
 
 const recent = Array.from({length:200}, (_, i) => ({run_id:'new-'+i, status:'succeeded'}));
 

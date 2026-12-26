@@ -30,7 +30,8 @@ tokio-util.workspace = true
 url.workspace = true
 futures-util.workspace = true
 smelter-protocol.workspace = true
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx.workspace = true
+smelter-db.workspace = true
 tokio.workspace = true
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }

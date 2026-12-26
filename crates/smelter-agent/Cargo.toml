@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+smelter-db.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 futures-util.workspace = true

@@ -5,9 +5,10 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setup, until } from './harness.mjs';
 
-const { dir, serverDir, serverUrl, bin, cli, startServer, startAgent, cleanup } = await setup();
+const { dir, serverDir, serverUrl, agentDir, bin, cli, startServer, startAgent, stop, cleanup } = await setup();
 
 function call(path, token, method = 'GET') {
   return new Promise((resolve, reject) => {
@@ -64,7 +65,7 @@ function mcp(run, pipeline, artifacts) {
 
 try {
   await startServer();
-  startAgent();
+  const worker = startAgent();
   const file = join(dir, 'smelter.yml');
   const path = 'build/asset binary.bin';
   const data = Buffer.alloc(3 * 1024 * 1024 + 11, 0xa5);
@@ -74,7 +75,10 @@ try {
     + 'console.log("packed");';
   const pack = { command: [process.execPath, '-e', producer], artifacts: [path] };
   writeFileSync(file, JSON.stringify({ version: 1, jobs: {
-    pack, incomplete: { ...pack, artifacts: [path, 'missing.bin'] },
+    pack, incomplete: {
+      command: [process.execPath, '-e', producer.replace('0xa5','0x5a')],
+      artifacts: [path, 'missing.bin'],
+    },
   } }));
   const pipeline = cli('pipeline', file);
   const finished = await until(() => {
@@ -85,7 +89,22 @@ try {
   const missing = finished.find(r => r.name === 'incomplete');
   assert.equal(run.status, 'succeeded', run.reason);
   assert.equal(missing.status, 'failed');
+  assert.match(missing.reason, /missing or invalid artifact: missing\.bin/);
   assert.deepEqual(cli('artifacts', missing.run_id), []);
+  const incompleteHash = createHash('sha256').update(Buffer.alloc(data.length,0x5a)).digest('hex');
+  assert.ok(!existsSync(join(serverDir,'artifacts',incompleteHash)));
+  const db = new DatabaseSync(join(serverDir,'smelter.db'),{readOnly:true});
+  try {
+    assert.equal(db.prepare('SELECT count(*) n FROM artifacts WHERE run_id=?').get(missing.run_id).n,0);
+  } finally { db.close(); }
+  await stop(worker);
+  const preview=JSON.parse(execFileSync(bin('smelter-agent'),[
+    '--data-dir',agentDir,'cleanup','--keep-last','0','--max-work-bytes','0',
+  ],{encoding:'utf8',windowsHide:true}));
+  const entry=preview.entries.find(e=>e.name===missing.attempt_id);
+  assert.equal(entry.state,'candidate');
+  assert.equal(entry.bytes,data.length);
+  assert.ok(existsSync(join(agentDir,'work',missing.attempt_id,path)));
   const artifacts = cli('artifacts', run.run_id);
   assert.deepEqual(artifacts, [{
     run_id: run.run_id, job_id: run.job_id, attempt_id: run.attempt_id, path, sha256: digest, size: data.length,

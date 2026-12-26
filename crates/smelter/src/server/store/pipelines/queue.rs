@@ -161,10 +161,11 @@ impl Store {
             .fetch_all(&mut *tx).await? {
             plans.insert(row.try_get("pipeline_id")?, serde_json::from_str(row.try_get("plan")?)?);
         }
-        let queued=sqlx::query("SELECT r.run_id,r.created_at,r.pipeline_id,r.name,
+        let queued=sqlx::query("SELECT r.run_id,r.created_at,r.pipeline_id,r.name,p.project,
             EXISTS(SELECT 1 FROM dependencies d JOIN runs parent ON parent.job_id=d.needs
                 WHERE d.job_id=r.job_id AND parent.current=1 AND parent.status!='succeeded') AS blocked
-            FROM runs r WHERE r.status='queued' ORDER BY r.rowid")
+            FROM runs r LEFT JOIN pipelines p USING(pipeline_id)
+            WHERE r.status='queued' ORDER BY r.rowid")
             .fetch_all(&mut *tx).await?;
         tx.commit().await?;
         let now = now_ms();
@@ -181,6 +182,9 @@ impl Store {
             let reasons = reasons(&slots, job, row.try_get("blocked")?);
             let mut item = json!({"run_id":row.try_get::<&str,_>("run_id")?,
                 "wait_ms":elapsed,"reasons":reasons});
+            if let Some(project) = row.try_get::<Option<&str>, _>("project")? {
+                item["project"] = json!(project);
+            }
             if let Some((plan, name)) = job
                 && let Some(spec) = &plan.jobs[name].accelerator
             {

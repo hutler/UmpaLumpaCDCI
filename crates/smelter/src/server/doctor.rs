@@ -9,7 +9,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
 use serde::Serialize;
-use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+use smelter_db::schema;
 use std::{
     collections::HashSet,
     env, fs,
@@ -43,6 +43,8 @@ pub(crate) struct Options {
 
 #[derive(Serialize)]
 struct Check {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<i64>,
     name: String,
     ok: bool,
     code: &'static str,
@@ -52,6 +54,7 @@ struct Check {
 impl Check {
     fn new(name: &str, ok: bool, code: &'static str, message: &'static str) -> Self {
         Self {
+            schema: None,
             name: name.into(),
             ok,
             code,
@@ -108,40 +111,6 @@ async fn certificate(dir: &Path, host: &str) -> Result<()> {
     Ok(())
 }
 
-async fn schema(path: &Path, wal: &Path) -> Result<i64> {
-    // A read-only SQLite connection can still create -wal and -shm. Immutable
-    // mode ignores pending WAL pages, so replay those on a private copy only.
-    let staging;
-    let settings = SqliteConnectOptions::new().read_only(true);
-    let settings = if wal.try_exists()? && wal.metadata()?.len() > 0 {
-        staging = tempfile::tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
-        }
-        let copy = staging.path().join("smelter.db");
-        fs::copy(path, &copy)?;
-        fs::copy(wal, staging.path().join("smelter.db-wal"))?;
-        settings.filename(copy)
-    } else {
-        settings.filename(path).immutable(true)
-    };
-    let mut db = SqliteConnection::connect_with(&settings).await?;
-    let version = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&mut db)
-        .await?;
-    ensure!((1..=10).contains(&version), "unsupported schema");
-    sqlx::query("SELECT run_id,status FROM runs LIMIT 0")
-        .execute(&mut db)
-        .await?;
-    sqlx::query("SELECT id,digest FROM agents LIMIT 0")
-        .execute(&mut db)
-        .await?;
-    db.close().await?;
-    Ok(version)
-}
-
 async fn database(dir: &Path) -> Check {
     let path = dir.join("smelter.db");
     if matches!(path.try_exists(), Ok(false)) {
@@ -152,7 +121,8 @@ async fn database(dir: &Path) -> Check {
             "Database will be created on first start",
         );
     }
-    match schema(&path, &dir.join("smelter.db-wal")).await {
+    let version = schema(&path, &dir.join("smelter.db-wal")).await;
+    let mut check = match version {
         Ok(10) => Check::new("database", true, "ok", "Schema 10 (accelerators enabled)"),
         Ok(9) => Check::new("database", true, "ok", "Schema 9"),
         Ok(_) => Check::new(
@@ -167,7 +137,9 @@ async fn database(dir: &Path) -> Check {
             "invalid_schema",
             "Cannot read a supported Smelter database schema",
         ),
-    }
+    };
+    check.schema = version.ok();
+    check
 }
 
 fn executable(path: &Path) -> bool {

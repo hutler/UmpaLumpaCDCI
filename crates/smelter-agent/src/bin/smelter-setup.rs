@@ -236,7 +236,7 @@ impl Installation {
         Ok(())
     }
 
-    fn verified_slot(&self, root: &Path, id: &str) -> Result<PathBuf> {
+    fn verified_slot(&self, root: &Path, id: &str) -> Result<(PathBuf, Manifest)> {
         ensure!(
             id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
             "invalid slot"
@@ -257,7 +257,7 @@ impl Installation {
         for name in self.component.names() {
             release.verify(&dir, name)?;
         }
-        Ok(dir)
+        Ok((dir, release.manifest))
     }
 }
 
@@ -293,6 +293,34 @@ fn install(root: &Path, component: Component, key: String, package: &Path) -> Re
     Ok(())
 }
 
+// The signed schema field is the fresh-install baseline. Starting in 1.3.0
+// the same server also reads schema 10 after the first accelerated submission.
+// Check the actual data while the service lock is held, before changing slots.
+fn check_server(data: &Path, target: &Manifest) -> Result<()> {
+    let path = data.join("smelter.db");
+    let wal = data.join("smelter.db-wal");
+    if !path.try_exists()? && !wal.try_exists()? {
+        return Ok(()); // A new installation may not have been started yet.
+    }
+    let version = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(smelter_db::schema(&path, &wal))
+        .context("cannot verify stopped server database; run doctor before switching")?;
+    if version == 10 {
+        ensure!(
+            target.version >= [1, 3, 0],
+            "server schema 10 requires Smelter 1.3.0 or later; keep the current server or restore a verified schema 9 backup into a new directory"
+        );
+    } else {
+        ensure!(
+            version <= i64::from(target.schema),
+            "incompatible server schema {version}"
+        );
+    }
+    Ok(())
+}
+
 fn switch(root: &Path, package: Option<&Path>) -> Result<()> {
     let initial = Installation::read(root)?;
     let data = root.join("data");
@@ -317,6 +345,7 @@ fn switch(root: &Path, package: Option<&Path>) -> Result<()> {
                 state.schema == release.manifest.schema,
                 "database schema change needs an offline backup and a fresh installation"
             );
+            check_server(&data, &release.manifest)?;
         }
         release.stage(package, root, state.component)?;
         state.highest = version;
@@ -324,7 +353,10 @@ fn switch(root: &Path, package: Option<&Path>) -> Result<()> {
         state.active = release.id();
     } else {
         let id = state.previous.take().context("no previous release")?;
-        state.verified_slot(root, &id)?;
+        let (_, target) = state.verified_slot(root, &id)?;
+        if state.component == Component::Server {
+            check_server(&data, &target)?;
+        }
         state.previous = Some(state.active);
         state.active = id;
     }
@@ -343,7 +375,7 @@ fn main() -> Result<()> {
         Action::Rollback { root } => switch(&root, None),
         Action::Path { root, game } => {
             let state = Installation::read(&root)?;
-            let dir = state.verified_slot(&std::path::absolute(root)?, &state.active)?;
+            let (dir, _) = state.verified_slot(&std::path::absolute(root)?, &state.active)?;
             let name = state
                 .component
                 .names()

@@ -8,6 +8,7 @@ export interface Accelerator {
 }
 
 export interface Run {
+  project?: string;
   accelerator?: Accelerator;
   acceleration?: {started:boolean; fallback:boolean; duration_ms:number; incomplete:boolean;
     local:number|null; remote:number|null; retried:number|null; cached:number|null};
@@ -25,6 +26,7 @@ export interface Run {
 }
 
 export interface Pipeline {
+  project?: string;
   pipeline_id: string;
   status: Status;
   plan: Snapshot;
@@ -52,7 +54,7 @@ export interface Queue {
     draining?:boolean; ready_to_stop?:boolean; attempt_id?:string|null}[];
   offline_agents?: {id:string; last_seen_ms:number|null; draining:boolean; revoked:boolean}[];
   offline_total?: number;
-  waiting: {run_id:string; wait_ms:number; reasons:string[]; extension_wire?:number;
+  waiting: {run_id:string; project?:string; wait_ms:number; reasons:string[]; extension_wire?:number;
     accelerator?: Accelerator;
     disk?: {agent_id:string; required_mb:number; available_mb:number|null; measured_at_ms:number|null};
     extension_agent_id?:string; missing_extensions?:Pin[]}[];
@@ -120,6 +122,7 @@ export const channels = {
 } as const;
 export type Channel = keyof typeof channels;
 export interface DeliveryPage {items:Delivery[]; next:string|null}
+export const localPackageLimit = 128 * 1024 * 1024;
 interface DeliveryExtension {
   identity:{id:string; version:string; sha256:string; kind:'delivery'};
   scope:string;
@@ -191,6 +194,7 @@ export function commandText(run: Run) {
   return run.command.map(arg => !arg || /\s|"/.test(arg) ? JSON.stringify(arg) : arg).join(' ');
 }
 
+export class MigrationConfirmation extends Error {}
 export class ConflictError extends Error {}
 export class LimitError extends Error {}
 export const limitMessage = 'Three submissions reached for this snapshot or retry chain. Use a changed revision or plan, or contact the administrator.';
@@ -225,6 +229,7 @@ export function client(token: string) {
     if (response.status === 403) throw Error('Your role does not allow this action.');
     if (response.status === 429 && /\/(start|retry)(\?|$)/.test(path)) throw new LimitError(limitMessage);
     if (response.status >= 500) throw Error('Server error. Check server availability and recent runs.');
+    if (response.status === 412 && path.includes('/start?')) throw new MigrationConfirmation(await response.text());
     if (response.status === 409) throw new ConflictError((await response.text()) || response.statusText);
     if (!response.ok) throw Error((await response.text()) || response.statusText);
     return response.json();
@@ -255,26 +260,43 @@ export function client(token: string) {
     inventory: () => request<Inventory>('extensions','GET'),
     queue: (signal?: AbortSignal) => request<Queue>('queue', 'GET', undefined, signal),
     change: (change: Change) => request<Delivery>('channels','POST',JSON.stringify(change)),
-    channelFile: async (item: Delivery) => {
+    channelFile: async (item: Delivery, cancel?:AbortSignal, progress?:(bytes:number)=>void) => {
+      const timeout=AbortSignal.timeout(7200000);
+      const signal=cancel ? AbortSignal.any([cancel,timeout]) : timeout;
+      signal.throwIfAborted();
       const res = await fetch('/api/v1/channels/' + encodeURIComponent(item.id) + '/download', {
         headers: {Authorization:'Bearer ' + token}, redirect:'error', cache:'no-store',
-        signal: AbortSignal.timeout(7200000),
+        signal,
       });
-      if (!res.ok || res.headers.get('x-smelter-sha256') !== item.sha256 ||
-          Number(res.headers.get('content-length')) !== item.size) throw Error('Package unavailable or changed');
-      const blob = await res.blob();
+      if (!res.ok || !res.body || res.headers.get('x-smelter-sha256') !== item.sha256 ||
+          res.headers.get('content-length') !== String(item.size)) {
+        await res.body?.cancel().catch(()=>{});
+        throw Error('Package unavailable or changed');
+      }
+      let received=0;
+      const body=res.body.pipeThrough(new TransformStream<Uint8Array,Uint8Array>({
+        transform(chunk,stream) {
+          received+=chunk.byteLength;
+          if (received>item.size) throw Error('Unexpected package size');
+          progress?.(received);
+          stream.enqueue(chunk);
+        },
+      }),{signal});
+      const blob = await new Response(body).blob();
+      signal.throwIfAborted();
       if (blob.size !== item.size) throw Error('Incomplete package');
       // Avoid loading multi-gigabyte packages into the JS heap. The server
       // rehashes the complete file before streaming even for large transfers.
-      if (item.size <= 128*1024*1024) {
+      if (item.size <= localPackageLimit) {
         const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+        signal.throwIfAborted();
         const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,'0')).join('');
         if (hash !== item.sha256) throw Error('Package checksum mismatch');
       }
       return blob;
     },
     projects: () => request<Project[]>('projects'),
-    build: (name: string, publish=false) => request<Pipeline>('projects/' + encodeURIComponent(name) + '/start' + (publish ? '?confirm_publish=true' : ''), 'POST'),
+    build: (name: string, publish=false, confirmMigration=false) => request<Pipeline>('projects/' + encodeURIComponent(name) + '/start?confirm_migration=' + confirmMigration + (publish ? '&confirm_publish=true' : ''), 'POST'),
     retry: (id:string, publish:boolean) => request<Pipeline>('pipelines/' + id + '/retry' + (publish ? '?confirm_publish=true' : ''), 'POST'),
     actions: (id:string, signal:AbortSignal) => request<Actions>('runs/' + id + '/actions','GET',undefined,signal),
     artifact: (file:RunFile, signal:AbortSignal) => fetch('/api/v1/runs/' + encodeURIComponent(file.run_id) + '/artifact?path=' + encodeURIComponent(file.path),{

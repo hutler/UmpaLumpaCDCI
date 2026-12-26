@@ -78,6 +78,7 @@
     {#if run && entry}
       <div class="wait" data-testid="queue-wait">
         <strong>Queued {duration(entry.wait_ms)}</strong>
+        {#if entry.project}<code>Project {entry.project}</code>{/if}
         <code>{run.run_id.slice(0,8)}</code>
         {#if entry.accelerator}
           <code>{entry.accelerator.provider} · {entry.accelerator.profile} · {entry.accelerator.mode}</code>

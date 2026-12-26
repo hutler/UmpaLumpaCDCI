@@ -5,7 +5,7 @@ mod providers;
 #[cfg(test)]
 mod tests;
 
-use super::{Error, Shared, Store, UNAUTHORIZED, checks, store::digest};
+use super::{Error, Shared, UNAUTHORIZED, checks, store::digest};
 use crate::config::Pin;
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -449,7 +449,7 @@ impl Worker {
             );
         }
         let mut tx = store.pool.begin().await?;
-        let pipeline = Store::submit_tx(&mut tx, plan).await?;
+        let pipeline = store.submit_tx(&mut tx, plan).await?;
         let row = sqlx::query(
             "UPDATE event_targets SET pipeline_id=? WHERE scope=? AND target=? AND pipeline_id IS NULL AND skipped=0"
         ).bind(&pipeline.pipeline_id).bind(&self.scope).bind(key).execute(&mut *tx).await?;
