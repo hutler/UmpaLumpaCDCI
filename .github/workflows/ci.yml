@@ -80,25 +80,6 @@ jobs:
           tar -xf $archive -C $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
           "SMELTER_OLD_AGENT=$(Join-Path $dir $exe)" | Out-File $env:GITHUB_ENV -Append
-      - name: Verify 1.2.1 for upgrade and rollback tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($IsWindows) {
-            $file = 'Smelter-1.2.1-windows-x64.zip'
-            $hash = '09d6be3cb50068ae06b1484bebbb0e06b5442acff0c21f16bd987fc87914aaba'
-          } else {
-            $file = 'Smelter-1.2.1-linux-x64.tar.gz'
-            $hash = '2822190090e1beefe7c670a0efbaace5db35693977e84810f2c98416b352c382'
-          }
-          $dir = Join-Path $env:RUNNER_TEMP 'smelter-121'
-          $archive = Join-Path $env:RUNNER_TEMP $file
-          New-Item -ItemType Directory -Path $dir | Out-Null
-          Invoke-WebRequest "https://github.com/hutler/UmpaLumpaCDCI/releases/download/v1.2.1/$file" -OutFile $archive -MaximumRetryCount 3
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.2.1 archive' }
-          tar -xf $archive -C $dir
-          if ($LASTEXITCODE) { throw 'Extraction failed' }
-          "UPGRADE_PACKAGE=$dir" | Out-File $env:GITHUB_ENV -Append
       - name: Verify 1.2.2 for accelerator compatibility and rollback
         shell: pwsh
         run: |
@@ -223,9 +204,9 @@ jobs:
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
-      - name: Verify three installed roles through 1.2.1 upgrade and rollback
+      - name: Verify three installed roles through 1.2.2 upgrade and rollback
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
           SMELTER_TEST_IMAGE: ''
-          SMELTER_UPGRADE_FROM: ${{ env.UPGRADE_PACKAGE }}
+          SMELTER_UPGRADE_FROM: ${{ env.SMELTER_M9_FROM }}
