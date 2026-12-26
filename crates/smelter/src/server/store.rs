@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use smelter_protocol::{Capabilities, Registered, Run, Token};
 mod contacts;
 mod pipelines;
-pub(super) use pipelines::{Dispatch, compatible, extension_support, supports};
+pub(super) use pipelines::{Dispatch, accelerator_match, compatible, extension_support, supports};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -29,7 +29,7 @@ pub(super) struct Store {
     pub(super) retention: tokio::sync::RwLock<()>,
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -62,6 +62,14 @@ fn history_environment(c: &Capabilities) -> Capabilities {
 
 fn run(row: SqliteRow) -> Result<Run> {
     Ok(Run {
+        accelerator: row
+            .try_get::<Option<&str>, _>("accelerator")?
+            .map(serde_json::from_str)
+            .transpose()?,
+        acceleration: row
+            .try_get::<Option<&str>, _>("acceleration")?
+            .map(serde_json::from_str)
+            .transpose()?,
         pipeline_id: row.try_get("pipeline_id")?,
         name: row.try_get("name")?,
         agent_id: row.try_get("agent_id")?,
@@ -98,7 +106,7 @@ impl Store {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        ensure!(version <= 9, "unsupported server schema {version}");
+        ensure!(version <= 10, "unsupported server schema {version}");
         if version == 0 {
             sqlx::raw_sql(include_str!("001_initial.sql"))
                 .execute(&mut *tx)
@@ -142,6 +150,21 @@ impl Store {
             sqlx::raw_sql(include_str!("009_channels.sql"))
                 .execute(&mut *tx)
                 .await?;
+        }
+        // Additive for ordinary installations. The first accelerated plan
+        // atomically raises user_version to prevent older servers reading it.
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name='accelerator')",
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            sqlx::raw_sql(
+                "ALTER TABLE runs ADD COLUMN accelerator TEXT;
+                           ALTER TABLE runs ADD COLUMN acceleration TEXT;",
+            )
+            .execute(&mut *tx)
+            .await?;
         }
         // The unique current_run index excludes prior attempts. Install this
         // additive index on existing schema 9 databases too, including 1.0.1.
@@ -401,11 +424,22 @@ impl Store {
         self.get(id).await
     }
 
+    #[cfg(test)]
     pub(super) async fn finish(
         &self,
         attempt: &str,
         code: Option<i32>,
         reason: Option<&str>,
+    ) -> Result<()> {
+        self.finish_attempt(attempt, code, reason, None).await
+    }
+
+    pub(super) async fn finish_attempt(
+        &self,
+        attempt: &str,
+        code: Option<i32>,
+        reason: Option<&str>,
+        acceleration: Option<&smelter_protocol::Acceleration>,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -413,13 +447,15 @@ impl Store {
             WHEN reason='timeout' THEN 'failed'
             WHEN status='cancelling' THEN 'cancelled'
             WHEN ?=0 AND ? IS NULL THEN 'succeeded' ELSE 'failed' END,
-            exit_code=?, reason=COALESCE(reason,?)
+            exit_code=?, reason=COALESCE(reason,?),
+            acceleration=CASE WHEN accelerator IS NOT NULL THEN ? END
             WHERE attempt_id=? AND status IN ('running','cancelling')",
         )
         .bind(code)
         .bind(reason)
         .bind(code)
         .bind(reason)
+        .bind(acceleration.map(serde_json::to_string).transpose()?)
         .bind(attempt)
         .execute(&mut *tx)
         .await?;

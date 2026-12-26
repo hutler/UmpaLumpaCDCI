@@ -5,8 +5,8 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use smelter_protocol::{
-    Assignment, Capabilities, EXTENSION_WIRE, ExtensionRegistry, ExtensionStatus, Source,
-    extensions, git, lode,
+    Acceleration, Assignment, Capabilities, EXTENSION_WIRE, ExtensionRegistry, ExtensionStatus,
+    Source, extensions, git, lode,
 };
 use std::{
     fs,
@@ -156,6 +156,7 @@ impl Worker {
         argv: &[String],
         job: Option<&Assignment>,
         log: mpsc::Sender<String>,
+        acceleration: Option<&mut Acceleration>,
     ) -> Result<Option<i32>> {
         let isolated = job.is_some_and(|job| job.isolated);
         ensure!(
@@ -170,6 +171,11 @@ impl Worker {
                     .all(|s| s.pr.is_none() && s.shelf.is_none())),
             "PRs and shelves require an isolated agent"
         );
+        let data = self.work.parent().context("missing agent directory")?;
+        let request = match job {
+            Some(job) => crate::accelerator::Request::check(data, job, argv).await?,
+            None => None,
+        };
         let cwd = self.work.join(id);
         fs::create_dir(&cwd).context("could not create fresh attempt directory")?;
         let _scratch = isolated.then(|| isolation::Scratch(cwd.clone()));
@@ -180,7 +186,6 @@ impl Worker {
             crate::cleanup::identity(&cwd).ok()
         };
         let t = &self.transfers;
-        let data = self.work.parent().context("missing agent directory")?;
         if let Some(job) = job {
             if job.step.is_some() || job.sources.iter().any(|s| s.kind == "extension") {
                 ensure!(
@@ -209,7 +214,16 @@ impl Worker {
             }
             artifacts::download(&t.client, &t.server, &t.token, id, job, &cwd).await?;
         }
-        let code = if let Some(job) = job.filter(|j| j.step.is_some()) {
+        let code = if let Some(request) = request {
+            request
+                .run(
+                    argv,
+                    &cwd,
+                    log.clone(),
+                    acceleration.context("missing acceleration state")?,
+                )
+                .await?
+        } else if let Some(job) = job.filter(|j| j.step.is_some()) {
             let code = extension::run(data, &cwd, job, run_id, id, &log).await?;
             Some(code)
         } else if let Some(image) = &self.isolation_image {
@@ -252,6 +266,13 @@ async fn sync_sources(cwd: &Path, sources: &[&Source], isolated: bool) -> Result
         }
     }
     command.env_remove("LODE_TOKEN");
+    // Even a manually inherited Horde environment must not reach Git or Lode.
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.starts_with("HORDE_") || key.starts_with("UE_HORDE") || key.starts_with("UBA_") {
+            command.env_remove(name);
+        }
+    }
     command
         .arg("__smelter-sync")
         .current_dir(cwd)

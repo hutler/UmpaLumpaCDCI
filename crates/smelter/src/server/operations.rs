@@ -222,7 +222,7 @@ async fn database(data: &Path) -> Result<SqliteConnection> {
         .fetch_one(&mut db)
         .await?;
     ensure!(
-        (1..=9).contains(&version),
+        (1..=10).contains(&version),
         "unsupported server schema {version}"
     );
     ensure!(

@@ -131,7 +131,7 @@ async fn schema(path: &Path, wal: &Path) -> Result<i64> {
     let version = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut db)
         .await?;
-    ensure!((1..=9).contains(&version), "unsupported schema");
+    ensure!((1..=10).contains(&version), "unsupported schema");
     sqlx::query("SELECT run_id,status FROM runs LIMIT 0")
         .execute(&mut db)
         .await?;
@@ -153,6 +153,7 @@ async fn database(dir: &Path) -> Check {
         );
     }
     match schema(&path, &dir.join("smelter.db-wal")).await {
+        Ok(10) => Check::new("database", true, "ok", "Schema 10 (accelerators enabled)"),
         Ok(9) => Check::new("database", true, "ok", "Schema 9"),
         Ok(_) => Check::new(
             "database",

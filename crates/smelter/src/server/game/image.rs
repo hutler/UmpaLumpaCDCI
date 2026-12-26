@@ -82,8 +82,11 @@ impl Image {
             changed_pixels,
             total_pixels,
             diff: changed_pixels as f64 / total_pixels as f64,
-            focus_x: (changed_pixels > 0)
-                .then(|| (sum_x as f64 / changed_pixels as f64 + 0.5) / self.width as f64),
+            focus_x: if changed_pixels == 0 {
+                None
+            } else {
+                Some((sum_x as f64 / changed_pixels as f64 + 0.5) / self.width as f64)
+            },
         })
     }
 }

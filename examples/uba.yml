@@ -1,0 +1,22 @@
+# Replace the example origin, target and relative project path before submitting.
+version: 1
+sources:
+  - kind: git
+    url: https://example.org/studio/Probe.git
+    branch: main
+    path: src
+jobs:
+  build:
+    command: [ubt, Probe, Win64, Development, -Project=src/Probe.uproject]
+    accelerator:
+      provider: uba
+      profile: build
+      mode: required
+    requires:
+      os: windows
+      disk_mb: 4096
+    timeout_secs: 1800
+    artifacts:
+      - src/Binaries/Win64/Probe.exe
+      - src/Binaries/Win64/tbb12.dll
+      - src/Binaries/Win64/tbbmalloc.dll

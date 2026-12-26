@@ -12,6 +12,11 @@
     no_online_agent:'No online agent outside maintenance',
     requirements_or_protocol:'Check platform, isolation, source provider and agent requirements',
     missing_pin_or_wire:'No matching agent has all required versions and protocol support',
+    accelerator_protocol:'Check agent support for accelerator API v1',
+    accelerator_profile:'Check accelerator profile name and version',
+    accelerator_project:'Check accelerator project approval',
+    accelerator_stale:'Check accelerator probe and clock synchronization',
+    accelerator_unavailable:'Required accelerator is unavailable',
   };
   async function refresh(){
     loading=true;

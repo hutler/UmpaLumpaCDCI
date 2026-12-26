@@ -2,8 +2,9 @@ use super::{Store, now_ms, run};
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use smelter_protocol::{
-    ArtifactInput, Assignment, Capabilities, ExtensionStatus, Job, Pipeline, Plan, Requirements,
-    Run, Status,
+    ACCELERATOR_TTL_MS, ACCELERATOR_WIRE, AcceleratorMode, AcceleratorProfile, ArtifactInput,
+    Assignment, Capabilities, ExtensionStatus, Job, Pipeline, Plan, Requirements, Run, Status,
+    accelerator_project,
 };
 use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeMap, HashMap};
@@ -106,6 +107,45 @@ fn score(agent: &Capabilities, plan: &Plan) -> usize {
         .iter()
         .filter(|s| agent.cache.contains(&s.url))
         .count()
+}
+
+// Use the very same decision for assignment, queue diagnostics and inventory.
+// Prefer can fall back only on a trusted, current profile for this project.
+pub(in crate::server) fn accelerator_match<'a>(
+    agent: &'a Capabilities,
+    plan: &Plan,
+    job: &Job,
+    now: u64,
+) -> Result<Option<&'a AcceleratorProfile>, &'static str> {
+    let Some(spec) = &job.accelerator else {
+        return Ok(None);
+    };
+    if agent.accelerator_wire != Some(ACCELERATOR_WIRE) || agent.extension_registry.is_none() {
+        return Err("accelerator_protocol");
+    }
+    let mut profiles = agent
+        .accelerators
+        .iter()
+        .filter(|p| p.provider == spec.provider && p.profile == spec.profile);
+    let profile = profiles.next().ok_or("accelerator_profile")?;
+    if profiles.next().is_some() || profile.pin.validate().is_err() {
+        return Err("accelerator_profile");
+    }
+    if !profile
+        .projects
+        .contains(&accelerator_project(&plan.sources))
+    {
+        return Err("accelerator_project");
+    }
+    if now.saturating_sub(profile.measured_at_ms) > ACCELERATOR_TTL_MS
+        || profile.measured_at_ms.saturating_sub(now) > 5_000
+    {
+        return Err("accelerator_stale");
+    }
+    if !profile.ready && spec.mode == AcceleratorMode::Required {
+        return Err("accelerator_unavailable");
+    }
+    Ok(Some(profile))
 }
 
 fn status(runs: &[Run]) -> Status {
@@ -226,6 +266,16 @@ impl Store {
             engine.run_id = run_id;
             engine.sha256 = sha256;
         }
+        if plan.jobs.values().any(|job| job.accelerator.is_some()) {
+            for job in plan.jobs.values() {
+                smelter_protocol::validate_accelerator_job(&plan, job)?;
+            }
+            // Pre-M9 Job rejects new fields. Never let an old server open a
+            // database it can no longer read, even after this attempt finishes.
+            sqlx::query("PRAGMA user_version=10")
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("INSERT INTO pipelines(pipeline_id,plan,created_at,project) VALUES (?,?,?,?)")
             .bind(&pipeline_id)
             .bind(serde_json::to_string(&plan)?)
@@ -238,8 +288,8 @@ impl Store {
         for (name, job) in &plan.jobs {
             let job_id = &ids[name];
             let row = sqlx::query(
-                "INSERT INTO runs (run_id,job_id,command,created_at,status,pipeline_id,name)
-                    VALUES (?,?,?,?,'queued',?,?) RETURNING *",
+                "INSERT INTO runs (run_id,job_id,command,created_at,status,pipeline_id,name,accelerator)
+                    VALUES (?,?,?,?,'queued',?,?,?) RETURNING *",
             )
             .bind(id())
             .bind(job_id)
@@ -247,6 +297,7 @@ impl Store {
             .bind(created_at)
             .bind(&pipeline_id)
             .bind(name)
+            .bind(job.accelerator.as_ref().map(serde_json::to_string).transpose()?)
             .fetch_one(&mut *tx)
             .await?;
             runs.push(run(row)?);
@@ -319,11 +370,27 @@ impl Store {
     }
 
     pub(in crate::server) async fn assignment(&self, id: &str) -> Result<Option<Box<Assignment>>> {
-        let Some((pipeline_id,name,json))=sqlx::query_as::<_,(String,String,String)>(
-            "SELECT r.pipeline_id,r.name,p.plan FROM runs r JOIN pipelines p USING(pipeline_id) WHERE r.run_id=?"
+        let Some((pipeline_id,name,json,pinned))=sqlx::query_as::<_,(String,String,String,Option<String>)>(
+            "SELECT r.pipeline_id,r.name,p.plan,r.accelerator FROM runs r JOIN pipelines p USING(pipeline_id) WHERE r.run_id=?"
         ).bind(id).fetch_optional(&self.pool).await? else {return Ok(None)};
         let mut plan: Plan = serde_json::from_str(&json)?;
         let job = plan.jobs.remove(&name).context("invalid stored snapshot")?;
+        let accelerator = pinned
+            .as_deref()
+            .map(serde_json::from_str::<smelter_protocol::AcceleratorSpec>)
+            .transpose()?;
+        anyhow::ensure!(
+            match (&job.accelerator, &accelerator) {
+                (None, None) => true,
+                (Some(request), Some(bound)) =>
+                    bound.pin.is_some()
+                        && bound.provider == request.provider
+                        && bound.profile == request.profile
+                        && bound.mode == request.mode,
+                _ => false,
+            },
+            "missing or inconsistent accelerator assignment"
+        );
         let mut inputs = Vec::new();
         if let Some(engine) = plan.engine.filter(|_| job.step.is_none()) {
             inputs.push(ArtifactInput {
@@ -353,6 +420,7 @@ impl Store {
             });
         }
         Ok(Some(Box::new(Assignment {
+            accelerator,
             isolated: plan.isolated,
             extension_wire: plan.extension_wire,
             step: job.step,
@@ -416,7 +484,9 @@ impl Store {
             .map(|(id, json)| Ok((id, serde_json::from_str(json)?)))
             .collect::<Result<_>>()?;
         let mut plans = HashMap::<String, Plan>::new();
+        let now = now_ms() as u64;
         for (key, pipeline, name) in choices {
+            let mut accelerator = None;
             if let (Some(pipeline), Some(name)) = (pipeline, name) {
                 // Older M0 agents do not send Hello and must never receive a checkout.
                 let Some(me) = available.get(agent) else {
@@ -435,18 +505,22 @@ impl Store {
                     }
                 };
                 let job = &plan.jobs[&name];
-                let eligible = |agent: &Capabilities| {
-                    compatible(agent, plan)
-                        && extension_support(agent, plan, job)
-                        && supports(agent, &job.requires)
+                let rank = |agent: &Capabilities| {
+                    if !compatible(agent, plan)
+                        || !extension_support(agent, plan, job)
+                        || !supports(agent, &job.requires)
+                    {
+                        return None;
+                    }
+                    let profile = accelerator_match(agent, plan, job, now).ok()?;
+                    Some((profile.is_some_and(|p| p.ready), score(agent, plan)))
                 };
-                if !eligible(me) {
+                let Some(mine) = rank(me) else {
                     continue;
-                }
-                let mine = score(me, plan);
+                };
                 if available
                     .values()
-                    .any(|other| eligible(other) && score(other, plan) > mine)
+                    .any(|other| rank(other).is_some_and(|r| r > mine))
                 {
                     continue;
                 }
@@ -454,20 +528,31 @@ impl Store {
                 // after the agent confirms its current pins under a read lock.
                 if !fresh
                     && me.extension_registry.is_some()
-                    && (job.requires.disk_mb > 0 || plan.agent_extensions(job).next().is_some())
+                    && (job.accelerator.is_some()
+                        || job.requires.disk_mb > 0
+                        || plan.agent_extensions(job).next().is_some())
                 {
                     tx.commit().await?;
                     return Ok(Dispatch::Refresh);
+                }
+                if let Some(mut spec) = job.accelerator.clone() {
+                    let profile = accelerator_match(me, plan, job, now)
+                        .ok()
+                        .flatten()
+                        .context("missing accelerator profile")?;
+                    spec.pin = Some(profile.pin.clone());
+                    accelerator = Some(serde_json::to_string(&spec)?);
                 }
             } else if available.get(agent).is_some_and(|c| c.isolation) {
                 continue;
             }
             let assigned = sqlx::query(
-                "UPDATE runs SET status='running',attempt_id=?,agent_id=?,capabilities=?
+                "UPDATE runs SET status='running',attempt_id=?,agent_id=?,accelerator=?,capabilities=?
                 WHERE run_id=? AND status='queued' RETURNING *",
             )
             .bind(id())
             .bind(agent)
+            .bind(accelerator)
             .bind(
                 available
                     .get(agent)
@@ -523,11 +608,15 @@ pub(super) async fn lost(tx: &mut SqliteConnection, attempt: &str, reason: &str)
         let plan: Plan = serde_json::from_str(&json)?;
         let job = &plan.jobs[&name];
         retry = job.safe_retry
+            && job.accelerator.is_none()
             && !job.publish
             && job.step.is_none()
             && state == "running"
             && count == 1;
-        if job.publish {
+        if job.accelerator.is_some() {
+            message =
+                "accelerated build outcome unknown; verify processes and remote leases before retry"
+        } else if job.publish {
             message = "publication status unknown; verify before retry"
         } else if job.step.is_some() {
             message = "extension step outcome unknown; verify before retry"

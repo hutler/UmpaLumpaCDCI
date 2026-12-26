@@ -211,6 +211,15 @@ enum Action {
     Metrics { id: Uuid },
     /// Ask the configured model for a hypothesis. This uses the server's model budget.
     Ask { id: Uuid, question: String },
+    /// Validate accelerator policy and print the project ID offline, without fetching sources.
+    AcceleratorProject {
+        #[arg(default_value = "smelter.yml")]
+        file: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_name = "NAME=VALUE")]
+        param: Vec<String>,
+    },
     /// Resolve all sources, freeze the plan, and enqueue its jobs.
     Pipeline {
         #[arg(default_value = "smelter.yml")]
@@ -390,6 +399,15 @@ async fn execute_command(args: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&result)?);
             return Ok(());
         }
+        Action::AcceleratorProject { file, name, param } => {
+            let project = crate::config::accelerator_id(file, name.as_deref(), param)?;
+            if args.json {
+                println!("{}", serde_json::json!({"project":project}));
+            } else {
+                println!("{project}");
+            }
+            return Ok(());
+        }
         Action::Pipeline {
             file,
             name,
@@ -547,6 +565,7 @@ async fn execute_command(args: Cli) -> Result<()> {
         | Action::RotateTokens { .. }
         | Action::Serve { .. }
         | Action::Pipeline { .. }
+        | Action::AcceleratorProject { .. }
         | Action::LodeInspect { .. } => {
             unreachable!()
         }
@@ -595,6 +614,38 @@ fn display_run(run: &Run) {
     }
     if let Some(reason) = &run.reason {
         print!("  {reason:?}");
+    }
+    if let Some(spec) = &run.accelerator {
+        print!(
+            "  accelerator={}/{} {:?}",
+            spec.provider, spec.profile, spec.mode
+        );
+        if let Some(pin) = &spec.pin {
+            print!("  v{} sha256={}", pin.version, pin.sha256);
+        }
+        if let Some(a) = &run.acceleration {
+            if !a.started {
+                print!("  not started");
+            } else {
+                let count = |n: Option<u64>| n.map_or_else(|| "?".to_owned(), |v| v.to_string());
+                if a.fallback {
+                    print!("  local fallback (provider unavailable)");
+                }
+                print!(
+                    "  {}ms local={} remote={} retried={} cached={}",
+                    a.duration_ms,
+                    count(a.local),
+                    count(a.remote),
+                    count(a.retried),
+                    count(a.cached)
+                );
+                if a.incomplete {
+                    print!("  incomplete");
+                }
+            }
+        } else if run.attempt_id.is_some() {
+            print!("  actions unknown");
+        }
     }
     println!("  {:?}", run.command);
 }

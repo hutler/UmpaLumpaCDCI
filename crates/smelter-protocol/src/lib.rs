@@ -7,11 +7,14 @@
 //! are ignored, and gaps fail the session. Stale IDs never update another job.
 
 use serde::{Deserialize, Serialize};
+mod accelerator;
 pub mod extensions;
 pub mod git;
 pub mod lode;
 mod pipeline;
 pub mod resources;
+pub mod uba;
+pub use accelerator::*;
 pub use pipeline::*;
 
 /// Both sides check this during the HTTP upgrade, before any assignment.
@@ -66,6 +69,10 @@ impl Status {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerator: Option<AcceleratorSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceleration: Option<Acceleration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -115,6 +122,8 @@ pub enum AgentMessage {
         attempt_id: String,
         exit_code: Option<i32>,
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acceleration: Option<Acceleration>,
     },
 }
 

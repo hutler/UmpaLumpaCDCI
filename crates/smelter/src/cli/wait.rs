@@ -7,8 +7,8 @@ use std::{process::ExitCode, time::Duration};
 use uuid::Uuid;
 
 enum Outcome {
-    Run(Run),
-    Pipeline(Pipeline),
+    Run(Box<Run>),
+    Pipeline(Box<Pipeline>),
     Error(&'static str, u8, Option<u16>),
 }
 
@@ -30,13 +30,13 @@ async fn poll(api: &Api, id: Uuid, pipeline: bool) -> Outcome {
             }
         };
         if pipeline {
-            match res.json::<Pipeline>().await {
+            match res.json::<Box<Pipeline>>().await {
                 Err(e) => return invalid(e),
                 Ok(p) if p.status.is_terminal() => return Outcome::Pipeline(p),
                 _ => {}
             }
         } else {
-            match res.json::<Run>().await {
+            match res.json::<Box<Run>>().await {
                 Err(e) => return invalid(e),
                 Ok(r) if r.status.is_terminal() => return Outcome::Run(r),
                 _ => {}

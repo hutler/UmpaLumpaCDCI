@@ -49,6 +49,8 @@ fn candidates(agents: &[Capabilities], plan: &Plan, job: &Job) -> Value {
             }
         } else if !store::extension_support(caps, plan, job) {
             reason = "missing_pin_or_wire";
+        } else if let Err(why) = store::accelerator_match(caps, plan, job, store::now_ms() as u64) {
+            reason = why;
         } else {
             count += 1;
         }
