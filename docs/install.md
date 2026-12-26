@@ -18,7 +18,7 @@
 В [выпуске на GitHub](https://github.com/hutler/UmpaLumpaCDCI/releases/tag/v1.3.0) выберите ZIP для Windows x64 или tar.gz для Linux x64. Linux-пакет собран на Ubuntu 24.04 для x86-64 с glibc. Скачайте также `SHA256SUMS.txt`. Для Linux выполните в каталоге загрузок следующие команды, затем проверьте сам установщик по разделу ниже.
 
 ```bash
-grep '  Smelter-1\.2\.2-linux-x64\.tar\.gz$' SHA256SUMS.txt | sha256sum --check - &&
+grep '  Smelter-1\.3\.0-linux-x64\.tar\.gz$' SHA256SUMS.txt | sha256sum --check - &&
   mkdir Smelter-1.3.0 &&
   tar -xzf Smelter-1.3.0-linux-x64.tar.gz -C Smelter-1.3.0 &&
   cd Smelter-1.3.0
