@@ -18,7 +18,7 @@ const source=resolve(process.env.SMELTER_SCENE || join(import.meta.dirname,'../e
 const exe=process.platform==='win32'?'scene.exe':'scene';
 // Exercise the previous release, upgrade and rollback in disposable installations.
 const baseline=process.env.SMELTER_UPGRADE_FROM;
-const previousVersion='smelter 1.2.2', targetVersion='smelter 1.3.0';
+const previousVersion='smelter 1.3.0', targetVersion='smelter 1.3.1';
 let candidate,installation;
 const h=await setup(options=>{
   candidate=options.dirBin;
@@ -226,8 +226,16 @@ try {
         delete c.extensions;
       }
     }
-    assert.deepEqual(cli('pipelines'),history);
-    assert.deepEqual(JSON.parse(run(old,['--data-dir',serverDir,'--server',serverUrl,'--json','pipelines'])),history);
+    // The extra project label is presentation metadata, absent on 1.3.0.
+    const upgraded=cli('pipelines');
+    for (const p of upgraded) {
+      const expected=[good.pipeline_id,failed.pipeline_id].includes(p.pipeline_id)?'tide':undefined;
+      assert.equal(p.project,expected);
+      for(const row of p.runs) assert.equal(row.project,expected);
+    }
+    const legacyShape=items=>items.map(({project,runs,...p})=>({...p,runs:runs.map(({project,...r})=>r)}));
+    assert.deepEqual(legacyShape(upgraded),history);
+    assert.deepEqual(legacyShape(JSON.parse(run(old,['--data-dir',serverDir,'--server',serverUrl,'--json','pipelines']))),history);
     assert.deepEqual(cli('channels','tide'),channels);
     download('upgraded.zip');
     worker=h.startAgent('trusted');
@@ -256,6 +264,12 @@ try {
     assert.equal(run(bin('smelter'),['--version']),previousVersion);
     server=await h.startServer();
     assert.deepEqual(credentials(),roles);
+    assert.equal(replay.project,'tide');
+    delete replay.project;
+    for(const row of replay.runs) {
+      assert.equal(row.project,'tide');
+      delete row.project;
+    }
     assert.deepEqual(cli('details',replay.pipeline_id),replay);
     assert.equal(cli('channels','tide').find(r=>r.active && r.channel==='qa').id,qa.id);
     download('rolled-back.zip');

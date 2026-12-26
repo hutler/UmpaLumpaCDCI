@@ -1,8 +1,7 @@
 //! Registered entry points are owned by the operator. Automation never supplies
 //! a shell command, a checkout address, or a filename to the server.
 use super::{
-    App, Error, Id, MISSING, RetryOptions, Shared, Store, diagnostics, digest, secret,
-    write_private,
+    App, Error, Id, MISSING, RetryOptions, Shared, diagnostics, digest, secret, write_private,
 };
 use anyhow::{Result, ensure};
 use axum::{
@@ -265,6 +264,7 @@ async fn start(
             publishing: project.publish,
             root: None,
         },
+        options.confirm_migration.unwrap_or(true),
     )
     .await
 }
@@ -274,6 +274,7 @@ pub(super) async fn schedule(
     role: Role,
     plan: Plan,
     access: Permission,
+    allow_migration: bool,
 ) -> Result<Json<Pipeline>, Error> {
     crate::config::validate(&plan).map_err(|_| INVALID)?;
     let (missing, _registry_guard) = actions::pins(app, &plan, true).await?;
@@ -287,9 +288,11 @@ pub(super) async fn schedule(
     if actions::chain_full(&mut tx, &access).await? {
         return Err(LIMIT);
     }
-    let pipeline = Store::submit_project(&mut tx, plan, access.project.as_deref())
+    let pipeline = app
+        .store
+        .submit_project(&mut tx, plan, access.project.as_deref(), allow_migration)
         .await
-        .map_err(|_| INVALID)?;
+        .map_err(|e| super::migration_error(&e).unwrap_or(INVALID))?;
     let (snapshot, full) = actions::snapshot(&mut tx, role, &access, &pipeline.plan).await?;
     if full {
         return Err(LIMIT);

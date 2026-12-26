@@ -29,12 +29,30 @@ export async function reconcile(
 
 // Merge against the latest pages after awaiting status requests. Load earlier
 // runs may have appended a page while those requests were in flight.
-export function mergeHistory(previous: Run[], older: Run[], list: Run[], updates: Map<string, Run>) {
-  if (!older.length) return older;
+export function mergeHistory(previous: Run[], older: Run[], list: Run[], updates: Map<string, Run>, expanded = older.length > 0) {
+  if (!expanded) return older;
   const keep = new Set(older.map(run => run.run_id));
   const recent = new Set(list.slice(0,200).map(run => run.run_id));
   const displaced = previous.slice(0,200).filter(run => !recent.has(run.run_id) && !keep.has(run.run_id));
   return [...displaced, ...older].map(run => updates.get(run.run_id) ?? run);
+}
+
+// A busy server can replace the whole first page between two polls. Keep the
+// former page as an anchor. Extra active rows are not contiguous history.
+export function gapAnchor(previous: Run[], list: Run[]) {
+  const first = previous[0]?.run_id;
+  return first && list.length >= 200 && !list.slice(0,200).some(r => r.run_id === first)
+    ? first : undefined;
+}
+
+// Insert at the current position of the anchor even if a newer page has
+// arrived while the cursor request was in flight. Never fetch the full log.
+export function fillGap(older: Run[], anchor: string, page: Run[]) {
+  const index = older.findIndex(run => run.run_id === anchor);
+  if (index < 0) return {rows: older, complete: true};
+  const overlap = page.findIndex(run => run.run_id === anchor);
+  const insert = overlap < 0 ? page : page.slice(0, overlap);
+  return {rows:[...older.slice(0,index), ...insert, ...older.slice(index)], complete:overlap >= 0};
 }
 
 // Pipeline details return current attempts first, followed by earlier ones.

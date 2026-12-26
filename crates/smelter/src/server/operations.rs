@@ -14,6 +14,9 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempDir};
 
+mod artifact_storage;
+pub(crate) use artifact_storage::artifact_storage;
+
 const ROTATING: &str = ".rotation-pending";
 
 pub(super) fn rotation_complete(data: &Path) -> Result<()> {
@@ -32,7 +35,7 @@ struct Entry {
 
 type Inventory = BTreeMap<String, Entry>;
 
-fn regular(path: &Path) -> Result<fs::Metadata> {
+pub(super) fn regular(path: &Path) -> Result<fs::Metadata> {
     let meta = path.symlink_metadata()?;
     #[cfg(windows)]
     {
@@ -331,6 +334,11 @@ pub(crate) async fn backup(data: &Path, out: &Path, limit: Option<u64>) -> Resul
     let budget = limit.unwrap_or(u64::MAX);
     walk(data, Some(&copy), budget, true)?;
     let mut db = database(&copy).await?;
+    let schema: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut db)
+        .await?;
+    // Drop only interrupted uploads in the private copy, never in the source.
+    super::artifacts::ingest::recover(&mut db, &copy.join("artifacts"), None).await?;
     let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
         .fetch_one(&mut db)
         .await?;
@@ -356,7 +364,7 @@ pub(crate) async fn backup(data: &Path, out: &Path, limit: Option<u64>) -> Resul
     drop(file);
     sync_dir(&copy)?;
     activate(tmp, out)?;
-    Ok(json!({"sha256":sha256,"bytes":bytes,"files":files.len()}))
+    Ok(json!({"sha256":sha256,"bytes":bytes,"files":files.len(),"schema":schema}))
 }
 
 // Revoke agent identities without deleting history or breaking run FK links.

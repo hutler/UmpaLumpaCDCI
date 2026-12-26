@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { active, client, commandText, parseCommand } from '../src/api.ts';
+import { active, client, commandText, localPackageLimit, parseCommand } from '../src/api.ts';
 import {createHash} from 'node:crypto';
 
 test('polls a bounded window including active jobs and requests history by cursor',async t=>{
@@ -29,6 +29,47 @@ test('QA downloads bind the selected version, byte count and content hash',async
   await assert.rejects(api.channelFile(row),/checksum/);
   content='ab';
   await assert.rejects(api.channelFile(row),/Incomplete/);
+});
+
+test('QA streams report progress and abort before saving a delayed response',async t=>{
+  const abort=new AbortController();
+  const row={id:'old',size:3,sha256:createHash('sha256').update('abc').digest('hex')};
+  const seen=[];
+  t.mock.method(globalThis,'fetch',async()=>new Response(new ReadableStream({
+    start(controller){controller.enqueue(new Uint8Array([97]));},
+  }),{headers:{'x-smelter-sha256':row.sha256,'content-length':'3'}}));
+  await assert.rejects(client('reader').channelFile(row,abort.signal,n=>{
+    seen.push(n);
+    abort.abort();
+  }));
+  assert.deepEqual(seen,[1]);
+});
+
+test('QA verifies up to and including 128 MiB locally and skips a second buffer above it',async t=>{
+  assert.equal(localPackageLimit,128*1024*1024);
+  const chunk=new Uint8Array(1024*1024);
+  const sha=createHash('sha256');
+  for(let i=0;i<128;i++) sha.update(chunk);
+  const row={id:'old',size:localPackageLimit,sha256:sha.copy().digest('hex')};
+  t.mock.method(globalThis,'fetch',async()=>{
+    let remaining=row.size;
+    return new Response(new ReadableStream({
+      pull(controller){
+        if(!remaining) return controller.close();
+        const part=chunk.subarray(0,remaining);
+        controller.enqueue(part);
+        remaining-=part.byteLength;
+      },
+    }),{headers:{'x-smelter-sha256':row.sha256,'content-length':String(row.size)}});
+  });
+  const api=client('reader');
+  const buffers=t.mock.method(Blob.prototype,'arrayBuffer');
+  assert.equal((await api.channelFile(row)).size,row.size);
+  assert.equal(buffers.mock.callCount(),1);
+  row.size++;
+  row.sha256=sha.update(chunk.subarray(0,1)).digest('hex');
+  assert.equal((await api.channelFile(row)).size,row.size);
+  assert.equal(buffers.mock.callCount(),1);
 });
 
 test('channel history and confirmed rollback preserve the reviewed head and request ID',async t=>{

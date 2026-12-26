@@ -11,7 +11,7 @@
 | Переменная | Пример |
 |---|---|
 | `$archive` | Полный путь к скачанному архиву |
-| `$pkg` | `$HOME/Smelter-1.3.0` |
+| `$pkg` | `$HOME/Smelter-1.3.1` |
 | `$s`, `$a`, `$p` | `$HOME/SmelterServer`, `$HOME/SmelterAgent`, `$HOME/SmelterPublisher` |
 | `$data` | `$s/data` |
 | `$adminClient`, `$client` | `$HOME/SmelterAdmin` и `$HOME/SmelterClient`, отдельные каталоги данных клиентов |
@@ -30,7 +30,7 @@ Expand-Archive -LiteralPath $archive -DestinationPath $pkg
 $setup = "$pkg\smelter-setup.exe"
 if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $setupSha) { throw 'setup' }
 $version = & $setup --version
-if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter-setup 1.3.0') { throw 'version' }
+if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter-setup 1.3.1') { throw 'version' }
 ```
 
 ```bash
@@ -45,7 +45,7 @@ tar -xzf "$archive" -C "$pkg"
 setup="$pkg/smelter-setup"
 test "$(sha256sum < "$setup" | cut -d' ' -f1)" = "$setupSha"
 chmod u+x "$setup"
-test "$("$setup" --version)" = 'smelter-setup 1.3.0'
+test "$("$setup" --version)" = 'smelter-setup 1.3.1'
 ```
 
 При неверном хеше или версии не запускайте непроверенные программы. Если только распаковка прервалась, сохраните её отдельно и повторите в новом каталоге. Установщик проверит Ed25519 и хеши программ роли при установке.
@@ -80,7 +80,7 @@ if ($LASTEXITCODE -ne 0) { throw 'publisher install' }
 $pub = & "$p\smelter-setup.exe" path $p
 if ($LASTEXITCODE -ne 0 -or !$pub) { throw 'publisher path' }
 $version = & $pub --version
-if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter 1.3.0') { throw 'publisher version' }
+if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter 1.3.1') { throw 'publisher version' }
 ```
 
 ```bash
@@ -88,7 +88,7 @@ set -euo pipefail
 test ! -e "$p"
 "$setup" install "$p" --component publisher --package "$pkg" --key "$key"
 pub=$("$p/smelter-setup" path "$p")
-test "$("$pub" --version)" = 'smelter 1.3.0'
+test "$("$pub" --version)" = 'smelter 1.3.1'
 ```
 
 ## Проверка путей
@@ -100,20 +100,20 @@ $data = "$s\data"
 $ci = & "$s\smelter-setup.exe" path $s
 if ($LASTEXITCODE -ne 0 -or !$ci) { throw 'server path' }
 $version = & $ci --version
-if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter 1.3.0') { throw 'server version' }
+if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter 1.3.1') { throw 'server version' }
 $worker = & "$a\smelter-setup.exe" path $a
 if ($LASTEXITCODE -ne 0 -or !$worker) { throw 'agent path' }
 $version = & $worker --version
-if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter-agent 1.3.0') { throw 'agent version' }
+if ($LASTEXITCODE -ne 0 -or $version -ne 'smelter-agent 1.3.1') { throw 'agent version' }
 ```
 
 ```bash
 set -euo pipefail
 data="$s/data"
 ci=$("$s/smelter-setup" path "$s")
-test "$("$ci" --version)" = 'smelter 1.3.0'
+test "$("$ci" --version)" = 'smelter 1.3.1'
 worker=$("$a/smelter-setup" path "$a")
-test "$("$worker" --version)" = 'smelter-agent 1.3.0'
+test "$("$worker" --version)" = 'smelter-agent 1.3.1'
 ```
 
 ## Первый запуск сервера

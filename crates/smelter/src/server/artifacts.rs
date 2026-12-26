@@ -21,6 +21,8 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
+pub(super) mod ingest;
+
 const HASH: &str = "x-smelter-sha256";
 const INVALID: Error = Error(
     StatusCode::UNPROCESSABLE_ENTITY,
@@ -45,6 +47,13 @@ pub(super) async fn init(pool: &mut SqliteConnection) -> Result<()> {
         job_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
         path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
         PRIMARY KEY(run_id, attempt_id, path))",
+    )
+    .execute(&mut *pool)
+    .await?;
+    // Independent of the public protocol and SQLite user_version.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS artifact_uploads (
+         stage TEXT PRIMARY KEY NOT NULL, sha256 TEXT)",
     )
     .execute(pool)
     .await?;
@@ -134,35 +143,72 @@ async fn upload(
         .ok_or(INVALID)?;
     let dir = directory(store);
     tokio::fs::create_dir_all(&dir).await?;
-    let stage = receive(&dir, body, hash, size).await?;
+    let (name, file, stage) = ingest::begin(store, &dir).await?;
+    let result = match receive(file, stage, body, hash, size).await {
+        Ok(stage) => publish(store, stage, &name, hash, size, &id, &q.path).await,
+        Err(err) => Err(err),
+    };
+    if result.is_err() {
+        // A competing receiver may be about to commit a reference to the same hash.
+        // Do not wait for the exclusive lock while holding a reader or SQLite writer.
+        let _guard = store.retention.write().await;
+        ingest::recover(&mut *store.pool.acquire().await?, &dir, Some(&name)).await?;
+    }
+    result
+}
+
+async fn publish(
+    store: &Store,
+    stage: tempfile::TempPath,
+    name: &str,
+    hash: &str,
+    size: i64,
+    id: &str,
+    path: &str,
+) -> Result<StatusCode, Error> {
+    let dir = directory(store);
     // Receive over the network without a lock. From the moment the blob can
     // be observed until its reference is committed, cleanup must not unlink it.
     let _guard = store.retention.read().await;
+    if !dir.join(hash).try_exists()? {
+        sqlx::query("UPDATE artifact_uploads SET sha256=? WHERE stage=?")
+            .bind(hash)
+            .bind(name)
+            .execute(&store.pool)
+            .await?;
+    }
     persist(stage, &dir, hash, size).await?;
     // Re-check the lease after streaming. A stale completion cannot publish
     // an artifact and an existing path never changes to a different digest.
+    let mut tx = store.pool.begin().await?;
     let rows = sqlx::query(
         "INSERT INTO artifacts (run_id,job_id,attempt_id,path,sha256,size)
         SELECT run_id,job_id,attempt_id,?,?,? FROM runs WHERE attempt_id=? AND status='running'
         AND NOT EXISTS (SELECT 1 FROM game_reports gr WHERE gr.attempt_id=runs.attempt_id)
         ON CONFLICT(run_id,attempt_id,path) DO NOTHING",
     )
-    .bind(q.path)
+    .bind(path)
     .bind(hash)
     .bind(size)
     .bind(id)
-    .execute(&store.pool)
+    .execute(&mut *tx)
     .await
     .map_err(anyhow::Error::from)?
     .rows_affected();
     if rows != 1 {
         return Err(Error(StatusCode::CONFLICT, "stale or duplicate artifact"));
     }
+    sqlx::query("DELETE FROM artifact_uploads WHERE stage=?")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(StatusCode::CREATED)
 }
 
 async fn receive(
-    dir: &Path,
+    file: std::fs::File,
+    stage: tempfile::TempPath,
     body: Body,
     hash: &str,
     size: i64,
@@ -170,7 +216,6 @@ async fn receive(
     if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(INVALID);
     }
-    let (file, stage) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
     let mut file = File::from_std(file);
     let mut stream = body.into_data_stream();
     let mut digest = Sha256::new();
@@ -233,17 +278,21 @@ pub(super) async fn verified(path: &Path, hash: &str, size: i64) -> Result<File>
     Ok(file)
 }
 
+// Use one rule for reader access and offline storage accounting. Internal
+// inspectors may additionally see the active attempt while assessing a game.
+pub(super) const READABLE: &str = "(r.status='succeeded'
+          OR (r.status='failed' AND g.report IS NOT NULL AND
+             (a.path IN ('game.jsonl','junit.xml','screen.png','crash.dmp')
+              OR a.path=json_extract(g.report,'$.build.package'))))";
+
 async fn available(store: &Store, id: &str, inspecting: bool) -> Result<Vec<Artifact>> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "SELECT a.* FROM artifacts a JOIN runs r
         ON a.run_id=r.run_id AND a.attempt_id=r.attempt_id
         LEFT JOIN game_reports g ON g.run_id=r.run_id AND g.attempt_id=r.attempt_id
-        WHERE r.run_id=? AND (r.status='succeeded' OR (? AND r.status='running')
-          OR (r.status='failed' AND g.report IS NOT NULL AND
-             (a.path IN ('game.jsonl','junit.xml','screen.png','crash.dmp')
-              OR a.path=json_extract(g.report,'$.build.package'))))
-        ORDER BY a.path",
-    )
+        WHERE r.run_id=? AND ({READABLE} OR (? AND r.status='running'))
+        ORDER BY a.path"
+    ))
     .bind(id)
     .bind(inspecting)
     .fetch_all(&store.pool)
@@ -329,7 +378,14 @@ pub(super) fn stream(file: File, hash: &str, size: i64) -> Response {
 mod tests {
     use super::*;
     async fn save(dir: &Path, body: Body, hash: &str, size: i64) -> Result<(), Error> {
-        persist(receive(dir, body, hash, size).await?, dir, hash, size).await
+        let (file, stage) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
+        persist(
+            receive(file, stage, body, hash, size).await?,
+            dir,
+            hash,
+            size,
+        )
+        .await
     }
     #[tokio::test]
     async fn staged_content_is_verified_before_publish_and_before_read() -> Result<()> {

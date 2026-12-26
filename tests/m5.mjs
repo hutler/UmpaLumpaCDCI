@@ -8,7 +8,7 @@ import {join,resolve} from 'node:path';
 import {setup,until} from './harness.mjs';
 import {cmake} from './fixtures/probe.mjs';
 import {checkMigration,checkTargets} from './deployments.mjs';
-import {interruptedUploads} from './fixtures/interrupted-upload.mjs';
+import {auditStorage,interruptedUploads} from './fixtures/interrupted-upload.mjs';
 
 const tool=cmake(), windows=process.platform==='win32';
 const source=resolve(import.meta.dirname,'../examples/scene');
@@ -186,14 +186,19 @@ try {
   for(const item of recent) assert.equal(digest(join(serverDir,'artifacts',item.sha256)),item.sha256);
   assert.deepEqual(await retire(),{retired:0,deleted:0});
   verifyQA('after-retention');
+  assert.throws(()=>cli('artifact-storage'),/already in use/);
   await h.stop(server);
+  const reconcile=auditStorage(h,original.sha256);
+  server=await h.startServer();
+  await h.stop(server);
+  reconcile();
   server=await h.startServer();
   await interrupted.check();
   verifyQA('after-restart');
   const out=join(dir,b.id+'.zip');
   assert.equal(cli('--role','reader','fetch',b.id,'--out',out).sha256,b.sha256);
   assert.equal(digest(out),b.sha256);
-  assert.equal(cli('list').length,9);
+  assert.equal(cli('list').length,10);
   await checkTargets(context,server,back,second);
   console.log('M5 passed: five Tide packages, interrupted uploads, work and channel cleanup, QA fetch, restart, rollback and offline SteamCMD');
 } finally {

@@ -99,6 +99,25 @@ jobs:
           tar -xf $archive -C $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
           "SMELTER_M9_FROM=$dir" | Out-File $env:GITHUB_ENV -Append
+      - name: Verify 1.3.0 for accelerator compatibility and rollback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($IsWindows) {
+            $file = 'Smelter-1.3.0-windows-x64.zip'
+            $hash = 'a428029d89c1b868c5732e64cec9f61a062689fe059caa7b86dbf7d4e2dfc20e'
+          } else {
+            $file = 'Smelter-1.3.0-linux-x64.tar.gz'
+            $hash = '1baeecde338d961b99b9883a17935452941285b9ad8c72ceed0892b26256edf3'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'smelter-130'
+          $archive = Join-Path $env:RUNNER_TEMP $file
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Invoke-WebRequest "https://github.com/hutler/UmpaLumpaCDCI/releases/download/v1.3.0/$file" -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.3.0 archive' }
+          tar -xf $archive -C $dir
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          "SMELTER_V130=$dir" | Out-File $env:GITHUB_ENV -Append
       - run: node tests/extensions.mjs
       - run: node tests/sdk-author.mjs
       - run: node tests/m8-refresh.mjs
@@ -124,6 +143,8 @@ jobs:
           node tests/browser-stabilization.mjs
           if ($LASTEXITCODE) { throw 'Queue browser test failed' }
           node tests/m9.mjs
+          if ($LASTEXITCODE) { throw 'Accelerator test failed' }
+          node tests/migration.mjs
       - run: node tests/history-pages.mjs
       - run: node tests/wait.mjs
       - run: node tests/artifacts.mjs
@@ -172,7 +193,7 @@ jobs:
             Write-Output $actual
           }
           $bin | Out-File $env:GITHUB_PATH -Append
-      - run: node tests/agent-package.mjs --bin-dir target/debug
+      - run: node tests/agent-package.mjs --bin-dir target/debug --previous-dir "${{ env.SMELTER_V130 }}"
       - name: Exercise Windows source and install tests with a deep TEMP
         if: runner.os == 'Windows'
         shell: pwsh
@@ -204,9 +225,9 @@ jobs:
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
-      - name: Verify three installed roles through 1.2.2 upgrade and rollback
+      - name: Verify three installed roles through 1.3.0 upgrade and rollback
         run: node tests/m6.mjs
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
           SMELTER_TEST_IMAGE: ''
-          SMELTER_UPGRADE_FROM: ${{ env.SMELTER_M9_FROM }}
+          SMELTER_UPGRADE_FROM: ${{ env.SMELTER_V130 }}

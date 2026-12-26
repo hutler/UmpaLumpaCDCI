@@ -196,7 +196,9 @@ async fn step(db: &Store, project: &str, rev: &str, log: &str) -> Result<String>
         },
     );
     let mut tx = db.pool.begin().await?;
-    let p = Store::submit_project(&mut tx, plan, Some(project)).await?;
+    let p = db
+        .submit_project(&mut tx, plan, Some(project), true)
+        .await?;
     tx.commit().await?;
     let id = p.runs[0].run_id.clone();
     sqlx::query("UPDATE runs SET status='running',attempt_id=? WHERE run_id=?")

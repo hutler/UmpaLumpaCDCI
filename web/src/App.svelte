@@ -9,10 +9,10 @@
   import ModulePin from './ModulePin.svelte';
   import Templates from './Templates.svelte';
   import Modules from './Modules.svelte';
-  import { attempts, mergeHistory, reconcile } from './history.ts';
+  import { attempts, fillGap, gapAnchor, mergeHistory, reconcile } from './history.ts';
   import ArtifactFile from './ArtifactFile.svelte';
   import { blocks, follow, followLog, tail } from './follow.ts';
-  import { ConflictError, limitMessage, LimitError, active, client, commandText, parseCommand, type Access, type Project, type RunFile, type Actions, type Run, type Pipeline } from './api.ts';
+  import { MigrationConfirmation, ConflictError, limitMessage, LimitError, active, client, commandText, parseCommand, type Access, type Project, type RunFile, type Actions, type Run, type Pipeline } from './api.ts';
 
   let password = $state('');
   let access = $state<Access>();
@@ -37,6 +37,8 @@
   let opening = $state<string>();
   let runs = $state<Run[]>([]);
   let older = $state<Run[]>([]);
+  let expanded = false;
+  let gaps = $state<string[]>([]);
   let more = $state(true);
   const recent = $derived(runs.slice(0,200));
   const visible = $derived.by(()=>{
@@ -45,11 +47,19 @@
     const live = new Map(runs.map(r=>[r.run_id,r]));
     return [...recent,...older.filter(r=>!seen.has(r.run_id)).map(r=>live.get(r.run_id) ?? r)];
   });
-  function loadMore() {
+  function bridge(anchor:string, batch:Run[]) {
+    const {rows,complete}=fillGap(older,anchor,batch);
+    older=rows;
+    if (complete) gaps=gaps.filter(id=>id!==anchor);
+  }
+  function loadMore(anchor?:string) {
     void act(async ()=>{
-      const last=visible.at(-1);
+      const last=anchor ? visible[visible.findIndex(r=>r.run_id===anchor)-1] : visible.at(-1);
       if (!last) return;
-      const batch=await api!.list(last.run_id);
+      // Start retaining displaced rows before awaiting the first history page.
+      expanded=true;
+      const batch=await api!.list(last.run_id,lifetime.signal);
+      if (anchor) return bridge(anchor,batch);
       older=[...older,...batch];
       more=batch.length===200;
     });
@@ -103,12 +113,18 @@
       follow(signal,async()=>{
         const list=await session.list(undefined,signal);
         const delta=await reconcile(runs,older,list,session.status);
-        return {list,...delta};
-      },({list,updates,alerts})=>{
+        const anchor=expanded && gapAnchor(runs,list);
+        const batch=anchor ? await session.list(list[199].run_id,signal) : undefined;
+        return {list,anchor,batch,...delta};
+      },({list,updates,alerts,anchor,batch})=>{
         if (listReady) {
-          for (const r of alerts) notify((r.name || 'Run') + ' · ' + r.status, r.run_id);
+          for (const r of alerts) notify([r.project,r.name || 'Run',r.status].filter(Boolean).join(' · '), r.run_id);
         }
-        older=mergeHistory(runs,older,list,updates);
+        older=mergeHistory(runs,older,list,updates,expanded);
+        if (anchor && batch) {
+          gaps=[anchor,...gaps];
+          bridge(anchor,batch);
+        }
         runs=list;
         listReady=true;
         listError='';
@@ -221,19 +237,18 @@
     void act(async () => {
       const result = await api!.start(parseCommand(command));
       editing = false;
-      runs = [result, ...runs.filter(r => r.run_id !== result.run_id)];
+      // Only list responses can advance the shared history cursor.
       navigate(result.run_id);
     });
   }
 
-  function submitProject(request:()=>Promise<Pipeline>) {
+  function submitProject(request:()=>Promise<Pipeline | undefined>) {
     const epoch=generation;
     void act(async () => {
       try {
         const result = await request();
-        if (generation!==epoch) return;
+        if (!result || generation!==epoch) return;
         editing = false;
-        runs = [...result.runs, ...runs.filter(r => !result.runs.some(s => s.run_id === r.run_id))];
         navigate(result.runs[0].run_id);
       } catch(e) {
         if (epoch!==generation) return;
@@ -250,7 +265,16 @@
   function buildProject() {
     const item=launchable.find(p=>p.name===project);
     if (!item || (item.publish && !confirm('Start '+item.name+'? This pipeline can publish externally.'))) return;
-    submitProject(()=>api!.build(item.name,item.publish));
+    const epoch = generation;
+    submitProject(async () => {
+      try {
+        return await api!.build(item.name,item.publish);
+      } catch (e) {
+        if (!(e instanceof MigrationConfirmation)) throw e;
+        if (generation !== epoch || !confirm(e.message+' Continue with '+item.name+'?')) return;
+        return api!.build(item.name,item.publish,true);
+      }
+    });
   }
 
   function retry(id:string) {
@@ -368,6 +392,9 @@
         </div>
         <nav>
           {#each visible as run (run.run_id)}
+            {#if !queue && gaps.includes(run.run_id)}
+              <button disabled={busy} class="plain" onclick={()=>loadMore(run.run_id)}>Load intervening runs</button>
+            {/if}
             <a href={'/runs/' + run.run_id} aria-current={selected?.run_id === run.run_id ? 'page' : undefined}
               onclick={e => {
                 if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
@@ -375,6 +402,7 @@
                 navigate(run.run_id);
               }}>
               <span class="summary"><span class="badge {run.status}">{run.status}</span><code>{run.run_id.slice(0, 8)}</code></span>
+              {#if run.project}<strong class="run-project">{run.project}</strong>{/if}
               <span class="ellipsis" title={commandText(run) || run.name}>{run.name ?? commandText(run)}</span>
               {#if run.pipeline_id}<small>Pipeline {run.pipeline_id.slice(0, 8)}</small>{/if}
               <small>{new Date(run.created_at).toLocaleString()}</small>
@@ -383,7 +411,7 @@
             <p>{!listReady ? 'Loading runs…' : queue ? 'Queue is empty' : 'No runs yet'}</p>
           {/each}
           {#if !queue && more && recent.length===200}
-            <button disabled={busy} class="plain" onclick={loadMore}>Load earlier runs</button>
+            <button disabled={busy} class="plain" onclick={()=>loadMore()}>Load earlier runs</button>
           {/if}
         </nav>
       </aside>
@@ -391,6 +419,7 @@
       {#if selected}
         <section>
           <div class="detail">
+            {#if selected.project}<strong class="run-project" data-testid="run-project">Project {selected.project}</strong>{/if}
             <h1>{selected.name ?? 'Run'} <code>{selected.run_id.slice(0, 8)}</code></h1>
             <span class="badge {selected.status}">{selected.status}</span>
             {#if actions?.cancel && (selected.status === 'running' || selected.status === 'queued')}

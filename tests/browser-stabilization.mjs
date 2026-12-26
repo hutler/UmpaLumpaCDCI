@@ -1,8 +1,8 @@
 // Optional acceptance. Set NODE_PATH to a disposable playwright-core installation
 // and SMELTER_CHROME to a local Chromium executable. No external server required.
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
-import {readFileSync, writeFileSync} from 'node:fs';
+import {createHash, randomUUID} from 'node:crypto';
+import {readFileSync, unlinkSync, writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -25,6 +25,8 @@ try {
   await h.startServer();
   const first=h.startAgent();
   const p=cli('start','demo');
+  assert.equal(p.project,'demo');
+  assert.ok(p.runs.every(r=>r.project==='demo'));
   const original=p.runs.find(r=>r.name==='build').run_id;
   await until(()=>cli('logs',original).text.includes('original'));
   await h.stop(first);
@@ -34,12 +36,16 @@ try {
   await until(()=>cli('details',p.pipeline_id).status==='succeeded');
   const {runs}=cli('details',p.pipeline_id);
   assert.equal(runs.length,3);
+  assert.ok(runs.every(r=>r.project==='demo'));
   const completed=runs.find(r=>r.name==='build' && r.status==='succeeded');
   assert.equal(completed.job_id,runs.find(r=>r.run_id===original).job_id);
   await h.stop(second);
   await until(()=>cli('queue').offline_total===2);
   browser=await chromium.launch({executablePath:process.env.SMELTER_CHROME,headless:true});
   await checkQueue(browser, runs.find(r=>r.run_id===original).agent_id);
+  await checkProjects(browser,gate);
+  await checkHistory(browser,completed);
+  await checkDownloads(browser,completed);
   const queued=cli('run','--',process.execPath,'--version').run_id;
   for(let i=0;i<201;i++) cli('run','--',process.execPath,'--version');
 
@@ -152,6 +158,7 @@ try {
 
 async function checkQueue(browser,id) {
   const task=cli('run','--',process.execPath,'--version').run_id;
+  assert.equal(cli('status',task).project,undefined);
   const page=await browser.newPage({ignoreHTTPSErrors:true});
   const errors=[];
   page.on('pageerror',err=>errors.push(err.message));
@@ -166,6 +173,7 @@ async function checkQueue(browser,id) {
   await page.locator('#token').fill(readFileSync(join(serverDir,'reader.token'),'utf8').trim());
   await page.locator('#token').press('Enter');
   await slot.filter({hasText:'start the agent manually with its existing profile'}).waitFor();
+  assert.equal(await page.getByTestId('run-project').count(),0);
   assert.match(await slot.innerText(),/Last contact .* UTC/);
   for(const width of [1440,390]) await narrow(width);
 
@@ -212,4 +220,152 @@ async function checkQueue(browser,id) {
   assert.deepEqual(errors,[]);
   await page.close();
   console.log('Queue, offline contacts, legacy API, revoked agent, single disk sample, 390/1440 and real reconnect passed');
+}
+
+async function connect(browser,role,id,prepare) {
+  const page=await browser.newPage({ignoreHTTPSErrors:true});
+  page.setDefaultTimeout(15000);
+  await prepare?.(page);
+  await page.goto(serverUrl+'/runs/'+id);
+  await page.locator('#token').fill(readFileSync(join(serverDir,role+'.token'),'utf8').trim());
+  await page.locator('#token').press('Enter');
+  return page;
+}
+
+async function checkProjects(browser,gate) {
+  const ids={};
+  for(const name of ['demo','empty']) {
+    const result=cli('--role','operator','start',name);
+    const id=result.runs.find(run=>run.name==='build').run_id;
+    ids[name]=id;
+    assert.equal(cli('--role','reader','details',result.pipeline_id).project,name);
+    assert.equal(cli('queue').waiting.find(row=>row.run_id===id).project,name);
+    assert.equal(cli('list').find(row=>row.run_id===id).project,name);
+  }
+  const reader=await connect(browser,'reader',ids.empty);
+  const operator=await connect(browser,'operator',ids.demo);
+  const cancel=page=>page.getByRole('button',{name:'Cancel run'});
+  const check=async(page,project)=>{
+    await page.getByTestId('run-project').filter({hasText:'Project '+project}).waitFor();
+    await page.getByTestId('queue-wait').filter({hasText:'Project '+project}).waitFor();
+    for (const [name,id] of Object.entries(ids)) {
+      await page.locator('nav a[href="/runs/'+id+'"] .run-project').filter({hasText:name}).waitFor();
+    }
+    for(const width of [390,1440]) {
+      await page.setViewportSize({width,height:900});
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'project width '+width);
+    }
+  };
+  await check(reader,'empty');
+  await check(operator,'demo');
+  assert.equal(await cancel(reader).count(),0);
+  unlinkSync(gate);
+  const worker=h.startAgent();
+  await operator.locator('.detail .running').waitFor();
+  await until(()=>cli('logs',ids.demo).text.includes('original'));
+  assert.equal(cli('status',ids.demo).project,'demo');
+  writeFileSync(gate,'ok');
+  await cancel(operator).click();
+  await operator.locator('.detail .cancelled').waitFor();
+  await reader.locator('.detail .succeeded').waitFor();
+  assert.equal(cli('status',ids.empty).status,'succeeded');
+  await operator.getByRole('button',{name:'Retry pipeline'}).click();
+  await operator.waitForURL(url=>!url.pathname.endsWith(ids.demo));
+  await operator.getByTestId('run-project').filter({hasText:'Project demo'}).waitFor();
+  const retry=operator.url().split('/').at(-1);
+  assert.equal(cli('status',retry).project,'demo');
+  await until(()=>cli('details',cli('status',retry).pipeline_id).status==='succeeded');
+  await h.stop(worker);
+  await reader.close();
+  await operator.close();
+  console.log('Registered project identity passed on two identical job names, reader, operator, cancel and retry');
+}
+
+async function checkHistory(browser,completed) {
+  // Keep the selected run and its actual log. Only the list pages are fixtures.
+  const id=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+  let high=300, fail=false;
+  const cursors=[];
+  const page=await connect(browser,'reader',completed.run_id,async page=>{
+    await page.route('**/api/v1/runs?**',async route=>{
+      const before=new URL(route.request().url()).searchParams.get('before');
+      if(!before && fail){fail=false;return route.abort();}
+      const last=before ? parseInt(before,10)-1 : high;
+      if(before) cursors.push(before);
+      const rows=Array.from({length:Math.min(last,200)},(_,i)=>({...completed,project:undefined,run_id:id(last-i)}));
+      await route.fulfill({json:rows});
+    });
+  });
+  const nav=page.locator('nav a');
+  await page.getByRole('button',{name:'Load earlier runs'}).click();
+  await until(async()=>await nav.count()===300);
+  assert.equal(await nav.locator('.run-project').count(),0);
+  fail=true;
+  high=501;
+  await until(async()=>await nav.count()===501);
+  assert.deepEqual(cursors,[id(101),id(302)]);
+  assert.deepEqual(await nav.evaluateAll(links=>links.map(a=>a.pathname)),Array.from({length:501},(_,i)=>'/runs/'+id(501-i)));
+  assert.ok(page.url().endsWith(completed.run_id));
+  await page.locator('pre').filter({hasText:'resumed'}).waitFor();
+  await page.close();
+  console.log('201 new runs during reconnect, 501/501 in order, selection and log retained');
+}
+
+async function checkDownloads(browser,completed) {
+  const body=Buffer.from('QA test package');
+  const sha256=createHash('sha256').update(body).digest('hex');
+  const initial={id:randomUUID(),project:'demo',channel:'qa',action:'assign',actor:'publisher',created_at:Date.now(),
+    run_id:completed.run_id,attempt_id:completed.attempt_id,pipeline_id:completed.pipeline_id,available:true,
+    active:true,package:'current.zip',size:body.length,sha256};
+  const previous={...initial,id:randomUUID(),package:'previous.zip',active:false};
+  const large={...previous,id:randomUUID(),package:'large.zip',size:505*1024*1024};
+  const downloads=[],requests=[];
+  let head=initial;
+  const page=await connect(browser,'reader',completed.run_id, async page=>{
+    page.on('download',item=>downloads.push(item.suggestedFilename()));
+    await page.route('**/api/v1/channels?**',route=>route.fulfill({json:{
+      heads:[head],history:{items:[head,previous,large],next:null},green:{items:[],next:null},
+    }}));
+    await page.route('**/api/v1/channels/*/download',async route=>{
+      const {promise,resolve}=Promise.withResolvers();
+      requests.push({id:route.request().url().split('/').at(-2),release:resolve});
+      await promise;
+      await route.fulfill({body,headers:{'content-length':String(body.length),'x-smelter-sha256':sha256}});
+    });
+  });
+  const button=name=>page.getByRole('button',{name,exact:true});
+  const previousButton=page.locator('.entry').filter({hasText:'previous.zip'}).getByRole('button',{name:'Download',exact:true});
+  const transfer=page.getByTestId('package-transfer');
+  await button('Channels').click();
+  const info=await page.locator('.entry').filter({hasText:'large.zip'}).innerText();
+  assert.ok(info.includes(sha256) && info.includes('smelter --role reader fetch '+large.id));
+  assert.ok(info.includes('Browser checks size only'));
+  await previousButton.click();
+  await transfer.filter({hasText:previous.id}).waitFor();
+  await transfer.getByRole('progressbar').waitFor();
+  await until(()=>requests.length===1);
+  await button('Cancel download').click();
+  await page.getByText('Download cancelled.').waitFor();
+  requests[0].release();
+  await button('Download package').click();
+  await until(()=>requests.length===2);
+  head={...initial,id:randomUUID(),package:'new-head.zip'};
+  await page.locator('#review h1').filter({hasText:'new-head.zip'}).waitFor();
+  assert.ok((await transfer.innerText()).includes(initial.id));
+  requests[1].release();
+  await until(()=>downloads.length===1);
+  await previousButton.click();
+  await until(()=>requests.length===3);
+  requests[2].release();
+  await until(()=>downloads.length===2);
+  await previousButton.click();
+  await until(()=>requests.length===4);
+  await button('Runs').click();
+  await transfer.waitFor({state:'detached'});
+  requests[3].release();
+  await delay(500);
+  assert.deepEqual(requests.map(r=>r.id),[previous.id,initial.id,previous.id,previous.id]);
+  assert.deepEqual(downloads,['current.zip','previous.zip']);
+  await page.close();
+  console.log('QA download identity, old assignment, head switch, cancellation and navigation passed');
 }

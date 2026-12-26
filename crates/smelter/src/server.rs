@@ -135,7 +135,7 @@ fn lock_data(dir: &Path) -> Result<fs::File> {
     Ok(lock)
 }
 
-pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
+pub async fn serve(dir: &Path, addr: SocketAddr, block_accelerator_migration: bool) -> Result<()> {
     // Take the maintenance lock before reading any potentially rotated credentials.
     let _lock = lock_data(dir)?;
     operations::rotation_complete(dir)?;
@@ -159,7 +159,8 @@ pub async fn serve(dir: &Path, addr: SocketAddr) -> Result<()> {
         "invalid read-only token"
     );
     let access = Access::load(dir, token.trim(), reader.trim())?;
-    let store = Store::open(dir).await?;
+    let mut store = Store::open(dir).await?;
+    store.block_accelerator_migration = block_accelerator_migration;
     let app = Arc::new(App {
         model: ai::Model::load(dir, store.pool.clone()).await,
         access,
@@ -245,6 +246,15 @@ async fn css() -> impl IntoResponse {
 
 #[derive(Debug)]
 struct Error(StatusCode, &'static str);
+
+fn migration_error(err: &anyhow::Error) -> Option<Error> {
+    let denied = err.downcast_ref::<store::MigrationDenied>()?;
+    let status = match denied {
+        store::MigrationDenied::Blocked => StatusCode::CONFLICT,
+        store::MigrationDenied::Confirm => StatusCode::PRECONDITION_FAILED,
+    };
+    Some(Error(status, denied.message()))
+}
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
@@ -389,7 +399,9 @@ async fn queue(app: Shared, plan: Plan) -> Result<Json<Pipeline>, Error> {
     crate::config::validate(&plan)
         .map_err(|_| Error(StatusCode::BAD_REQUEST, "invalid pipeline snapshot"))?;
     let pipeline = app.store.submit(plan).await.map_err(|err| {
-        if err.to_string() == "no matching successful engine build" {
+        if let Some(error) = migration_error(&err) {
+            error
+        } else if err.to_string() == "no matching successful engine build" {
             Error(StatusCode::CONFLICT, "no matching successful engine build")
         } else {
             Error::from(err)
@@ -401,6 +413,8 @@ async fn queue(app: Shared, plan: Plan) -> Result<Json<Pipeline>, Error> {
 
 #[derive(Deserialize)]
 struct RetryOptions {
+    // Omitted by 1.3.0 clients and unattended automation.
+    confirm_migration: Option<bool>,
     #[serde(default)]
     confirm_publish: bool,
 }
@@ -424,7 +438,14 @@ async fn retry(
             "verify external publication status before retrying with --confirm-publish",
         ));
     }
-    projects::schedule(&app, role, saved.plan, access).await
+    projects::schedule(
+        &app,
+        role,
+        saved.plan,
+        access,
+        opts.confirm_migration.unwrap_or(true),
+    )
+    .await
 }
 
 async fn issue(State(app): State<Shared>) -> Result<Json<Token>, Error> {

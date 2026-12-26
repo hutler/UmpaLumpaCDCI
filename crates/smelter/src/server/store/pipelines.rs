@@ -170,7 +170,7 @@ fn history(
     // export on a direct ordered scan without materializing a list of IDs.
     let rows = match limit {
         Some(n) => sqlx::query(
-            "SELECT p.pipeline_id AS id,p.plan,p.created_at AS submitted,r.*
+            "SELECT p.pipeline_id AS id,p.plan,p.project,p.created_at AS submitted,r.*
              FROM pipelines p LEFT JOIN runs r ON r.pipeline_id=p.pipeline_id
              WHERE p.rowid IN (
                SELECT rowid FROM pipelines WHERE rowid < CASE WHEN ?1 IS NULL THEN 9223372036854775807
@@ -179,7 +179,7 @@ fn history(
              ORDER BY p.rowid DESC,r.rowid",
         ).bind(before).bind(project).bind(n),
         None => sqlx::query(
-            "SELECT p.pipeline_id AS id,p.plan,p.created_at AS submitted,r.*
+            "SELECT p.pipeline_id AS id,p.plan,p.project,p.created_at AS submitted,r.*
              FROM pipelines p LEFT JOIN runs r ON r.pipeline_id=p.pipeline_id
              WHERE p.rowid < CASE WHEN ?1 IS NULL THEN 9223372036854775807
                ELSE (SELECT rowid FROM pipelines WHERE pipeline_id=?1 AND (?2 IS NULL OR project=?2)) END
@@ -196,14 +196,15 @@ fn history(
             },
         };
         let pipeline_id: String = row.try_get("id")?;
+        let project: Option<String> = row.try_get("project")?;
         let plan = serde_json::from_str(row.try_get("plan")?)?;
         let created_at = row.try_get("submitted")?;
         let mut runs = Vec::new();
         let mut previous = Vec::new();
         let pending = loop {
             match row.try_get::<Option<bool>, _>("current")? {
-                Some(true) => runs.push(run(row)?),
-                Some(false) => previous.push(run(row)?),
+                Some(true) => runs.push(run(row, project.clone())?),
+                Some(false) => previous.push(run(row, project.clone())?),
                 None => {} // A pipeline without any runs.
             }
             let Some(next) = rows.try_next().await? else {
@@ -217,6 +218,7 @@ fn history(
         let status = status(&runs);
         runs.extend(previous);
         let pipeline = Pipeline {
+            project,
             pipeline_id,
             plan,
             created_at,
@@ -228,25 +230,54 @@ fn history(
     .boxed()
 }
 
+#[derive(Debug)]
+pub(in crate::server) enum MigrationDenied {
+    Blocked,
+    Confirm,
+}
+
+impl MigrationDenied {
+    pub(in crate::server) fn message(&self) -> &'static str {
+        match self {
+            Self::Blocked => {
+                "Server owner blocked schema 10 migration. Verify a schema 9 backup before restarting without --block-accelerator-migration."
+            }
+            Self::Confirm => {
+                "This submission upgrades the database to schema 10 even if cancelled. Verify a schema 9 backup before proceeding."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for MigrationDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl std::error::Error for MigrationDenied {}
+
 impl Store {
     pub(in crate::server) async fn submit(&self, plan: Plan) -> Result<Pipeline> {
         let mut tx = self.pool.begin().await?;
-        let pipeline = Self::submit_tx(&mut tx, plan).await?;
+        let pipeline = self.submit_tx(&mut tx, plan).await?;
         tx.commit().await?;
         Ok(pipeline)
     }
 
     pub(in crate::server) async fn submit_tx(
+        &self,
         tx: &mut SqliteConnection,
         plan: Plan,
     ) -> Result<Pipeline> {
-        Self::submit_project(tx, plan, None).await
+        self.submit_project(tx, plan, None, true).await
     }
 
     pub(in crate::server) async fn submit_project(
+        &self,
         tx: &mut SqliteConnection,
         mut plan: Plan,
         project: Option<&str>,
+        allow_migration: bool,
     ) -> Result<Pipeline> {
         let pipeline_id = id();
         let created_at = now_ms();
@@ -272,9 +303,23 @@ impl Store {
             }
             // Pre-M9 Job rejects new fields. Never let an old server open a
             // database it can no longer read, even after this attempt finishes.
-            sqlx::query("PRAGMA user_version=10")
-                .execute(&mut *tx)
-                .await?;
+            // Check the resolved plan and the schema on the single writer in
+            // this transaction. A project may have changed since validation.
+            if sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+                .fetch_one(&mut *tx)
+                .await?
+                < 10
+            {
+                if self.block_accelerator_migration {
+                    return Err(MigrationDenied::Blocked.into());
+                }
+                if !allow_migration {
+                    return Err(MigrationDenied::Confirm.into());
+                }
+                sqlx::query("PRAGMA user_version=10")
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         sqlx::query("INSERT INTO pipelines(pipeline_id,plan,created_at,project) VALUES (?,?,?,?)")
             .bind(&pipeline_id)
@@ -300,7 +345,7 @@ impl Store {
             .bind(job.accelerator.as_ref().map(serde_json::to_string).transpose()?)
             .fetch_one(&mut *tx)
             .await?;
-            runs.push(run(row)?);
+            runs.push(run(row, project.map(str::to_owned))?);
             for dep in &job.needs {
                 sqlx::query("INSERT INTO dependencies(job_id,needs) VALUES (?,?)")
                     .bind(job_id)
@@ -310,6 +355,7 @@ impl Store {
             }
         }
         Ok(Pipeline {
+            project: project.map(str::to_owned),
             pipeline_id,
             plan,
             created_at,
@@ -319,8 +365,8 @@ impl Store {
     }
 
     pub(in crate::server) async fn pipeline(&self, id: &str) -> Result<Option<Pipeline>> {
-        let Some((json, created_at)) = sqlx::query_as::<_, (String, i64)>(
-            "SELECT plan,created_at FROM pipelines WHERE pipeline_id=?",
+        let Some((json, created_at, project)) = sqlx::query_as::<_, (String, i64, Option<String>)>(
+            "SELECT plan,created_at,project FROM pipelines WHERE pipeline_id=?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -336,15 +382,16 @@ impl Store {
             .await?
         {
             if row.try_get::<bool, _>("current")? {
-                runs.push(run(row)?)
+                runs.push(run(row, project.clone())?)
             } else {
-                previous.push(run(row)?)
+                previous.push(run(row, project.clone())?)
             }
         }
         let status = status(&runs);
         // Current attempts come first for consumers searching by job name.
         runs.extend(previous);
         Ok(Some(Pipeline {
+            project,
             pipeline_id: id.to_owned(),
             plan: serde_json::from_str(&json)?,
             created_at,
@@ -564,7 +611,8 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
             tx.commit().await?;
-            return Ok(Dispatch::Assign(Box::new(run(assigned)?)));
+            // Project names are for history and the queue, not worker dispatch.
+            return Ok(Dispatch::Assign(Box::new(run(assigned, None)?)));
         }
         tx.commit().await?;
         Ok(Dispatch::Idle)
@@ -623,8 +671,9 @@ pub(super) async fn lost(tx: &mut SqliteConnection, attempt: &str, reason: &str)
         }
     }
     sqlx::query(
-        "UPDATE runs SET status='lost',reason=COALESCE(reason,?),current=? WHERE attempt_id=?",
+        "UPDATE runs SET status='lost',reason=CASE WHEN accelerator IS NOT NULL AND reason IS NOT NULL THEN reason || '; ' || ? ELSE COALESCE(reason,?) END,current=? WHERE attempt_id=?",
     )
+    .bind(message)
     .bind(message)
     .bind(!retry)
     .bind(attempt)

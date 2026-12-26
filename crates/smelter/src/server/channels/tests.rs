@@ -58,7 +58,9 @@ async fn staged(store: &Store, bytes: &str) -> anyhow::Result<Run> {
         ..Default::default()
     };
     let mut tx = store.pool.begin().await?;
-    Store::submit_project(&mut tx, plan, Some("tide")).await?;
+    store
+        .submit_project(&mut tx, plan, Some("tide"), true)
+        .await?;
     tx.commit().await?;
     let run = store.assign(&agent).await?.unwrap();
     for (name, data) in files {

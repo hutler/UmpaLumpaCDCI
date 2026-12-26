@@ -265,6 +265,8 @@ pub struct ArtifactInput {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Pipeline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub pipeline_id: String,
     pub created_at: i64,
     pub plan: Plan,

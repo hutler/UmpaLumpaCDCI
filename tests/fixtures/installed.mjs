@@ -41,11 +41,13 @@ export function installed({dir,dirBin,file,upgrade=false}) {
   if(process.env.SMELTER_TEST_IMAGE) agents.isolated=install('isolated','agent');
   const programs={smelter:server.path,'smelter-agent':trusted.path,
     'smelter-game':call(join(trusted.root,setup),'path',trusted.root,'--game')};
+  let updaterDir;
   function switchVersion(candidate) {
     assert.ok(!agents.isolated && (!signed || upgrade), 'Use a separate upgrade test without an isolated agent');
     let args=['rollback'];
     if(candidate && signed) {
       verifySetup(candidate,process.env.SMELTER_TEST_SETUP_SHA256);
+      updaterDir=candidate;
       args=['update','--package',candidate];
     } else if(candidate) {
       const pkg=join(dir,'candidate');
@@ -54,10 +56,12 @@ export function installed({dir,dirBin,file,upgrade=false}) {
         copyFileSync(join(candidate,file(name)),join(pkg,file(name)));
       call(process.execPath,resolve(import.meta.dirname,'../../scripts/sign-release.mjs'),
         'sign',join(dir,'temporary.key'),pkg);
+      updaterDir=pkg;
       args=['update','--package',pkg];
     }
     for (const target of [server,trusted,publisher].filter(Boolean)) {
-      const updater=join(target.root,setup);
+      // The bootstrap executable in ROOT is never replaced by update.
+      const updater=join(updaterDir,setup);
       call(updater,args[0],target.root,...args.slice(1));
       target.path=call(updater,'path',target.root);
     }

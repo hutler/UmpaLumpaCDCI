@@ -95,6 +95,15 @@ enum Action {
     Queue,
     /// Inspect extension pins and the impact of disabling modules (administrator only).
     ExtensionOverview,
+    /// Audit a stopped server's artifact files. Only unreferenced verified blobs can be removed.
+    ArtifactStorage {
+        /// Remove candidates from a previously reviewed plan.
+        #[arg(long, requires = "expect_plan")]
+        apply: bool,
+        /// Exact plan_id from a preview on this server.
+        #[arg(long, requires = "apply")]
+        expect_plan: Option<String>,
+    },
     /// Make a verified offline backup of a stopped server.
     Backup {
         #[arg(long)]
@@ -147,6 +156,9 @@ enum Action {
     },
     /// Start the HTTPS server
     Serve {
+        /// Reject first accelerated submissions until a schema 9 backup is verified.
+        #[arg(long)]
+        block_accelerator_migration: bool,
         #[arg(long, default_value = "127.0.0.1:7443")]
         listen: SocketAddr,
     },
@@ -354,7 +366,20 @@ async fn execute_command(args: Cli) -> Result<()> {
             return options.run(&args.data_dir, args.json).await;
         }
         Action::CheckProjects { resolve } => {
-            return crate::server::projects::check_projects(&args.data_dir, *resolve, args.json);
+            return crate::server::projects::check_projects(&args.data_dir, *resolve, args.json)
+                .await;
+        }
+        Action::ArtifactStorage { apply, expect_plan } => {
+            println!(
+                "{}",
+                Box::pin(operations::artifact_storage(
+                    &args.data_dir,
+                    *apply,
+                    expect_plan.as_deref(),
+                ))
+                .await?
+            );
+            return Ok(());
         }
         Action::Backup { out, max_bytes } => {
             println!(
@@ -387,8 +412,16 @@ async fn execute_command(args: Cli) -> Result<()> {
             }
             return Ok(());
         }
-        Action::Serve { listen } => {
-            return Box::pin(crate::server::serve(&args.data_dir, *listen)).await;
+        Action::Serve {
+            listen,
+            block_accelerator_migration,
+        } => {
+            return Box::pin(crate::server::serve(
+                &args.data_dir,
+                *listen,
+                *block_accelerator_migration,
+            ))
+            .await;
         }
         Action::LodeInspect {
             workspace,
@@ -416,6 +449,11 @@ async fn execute_command(args: Cli) -> Result<()> {
         } => {
             let plan = crate::config::load(file, name.as_deref(), param)?;
             if *dry_run {
+                if plan.jobs.values().any(|job| job.accelerator.is_some()) {
+                    eprintln!(
+                        "Accelerated plan requires server schema 10. Verify a schema 9 backup before the first submission."
+                    );
+                }
                 println!("{}", serde_json::to_string_pretty(&plan)?);
                 return Ok(());
             }
@@ -560,6 +598,7 @@ async fn execute_command(args: Cli) -> Result<()> {
         | Action::Doctor(_)
         | Action::CheckProjects { .. }
         | Action::Init { .. }
+        | Action::ArtifactStorage { .. }
         | Action::Backup { .. }
         | Action::Restore { .. }
         | Action::RotateTokens { .. }

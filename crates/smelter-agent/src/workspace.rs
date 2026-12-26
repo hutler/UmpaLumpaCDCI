@@ -231,9 +231,24 @@ impl Worker {
         } else {
             executor::execute(argv, &cwd, log.clone()).await?
         };
+        let complete = || {
+            if let Some(owner) = &owned
+                && let Err(err) = crate::cleanup::complete(&self.work, id, owner)
+            {
+                eprintln!("Keeping workspace {id}: {err}");
+            }
+        };
         if let Some(job) = job
             && (code == Some(0) || job.artifacts.iter().any(|p| p == "game.jsonl"))
         {
+            // A deterministic local failure after the command exits is a
+            // completed attempt. Interrupted transfers still have no receipt.
+            if !job.artifacts.iter().any(|p| p == "game.jsonl")
+                && let Err(err) = artifacts::preflight(job, &cwd).await
+            {
+                complete();
+                return Err(err);
+            }
             artifacts::upload(
                 &t.client,
                 &t.server,
@@ -245,11 +260,7 @@ impl Worker {
             )
             .await?;
         }
-        if let Some(owner) = owned
-            && let Err(err) = crate::cleanup::complete(&self.work, id, &owner)
-        {
-            eprintln!("Keeping workspace {id}: {err}");
-        }
+        complete();
         Ok(code)
     }
 }

@@ -68,6 +68,9 @@ impl Status {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
+    /// Registered project at submission, absent on direct commands and ad-hoc plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accelerator: Option<AcceleratorSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
