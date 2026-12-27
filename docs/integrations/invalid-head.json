@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "installation_id": "ci-a",
+  "project_id": "tide",
+  "local_project": "Tide",
+  "pipeline_id": "22222222-2222-4222-8222-222222222222",
+  "run_id": "33333333-3333-4333-8333-333333333333",
+  "attempt_id": "44444444-4444-4444-8444-444444444444",
+  "lode": {
+    "installation_id": "source-a",
+    "depot": "game",
+    "depot_id": 17,
+    "branch": "main",
+    "revision": "HEAD",
+    "shelf": {
+      "id": 5,
+      "version": 2
+    },
+    "path": "Source/main.cpp",
+    "object_id": "d56a173369175901c86e2718b79485226f39ee160194a6d9d4b8ac4e4655f89a"
+  }
+}

@@ -276,6 +276,64 @@ pub(super) async fn schedule(
     access: Permission,
     allow_migration: bool,
 ) -> Result<Json<Pipeline>, Error> {
+    enqueue(app, role, plan, access, allow_migration, None).await
+}
+
+pub(super) async fn managed(
+    app: &App,
+    name: &str,
+    prior: Option<&str>,
+    ticket: &super::psina::Ticket,
+) -> Result<Json<Pipeline>, Error> {
+    let project = app.access.projects.get(name).ok_or(FORBIDDEN)?;
+    if project.publish {
+        return Err(FORBIDDEN);
+    }
+    let role = Role::Operator;
+    let (plan, access) = if let Some(id) = prior {
+        let access = permission(app, role, id).await?;
+        let saved = app.store.pipeline(id).await?.ok_or(MISSING)?;
+        if access.project.as_deref() != Some(name) || !saved.status.is_terminal() {
+            return Err(FORBIDDEN);
+        }
+        (saved.plan, access)
+    } else {
+        let data = app.store.logs.parent().ok_or(INVALID)?.to_owned();
+        let file = project.file.clone();
+        let key = name.to_owned();
+        let plan =
+            tokio::task::spawn_blocking(move || validation::plan(&data, &file, false, true, &key))
+                .await
+                .map_err(anyhow::Error::from)?
+                .map_err(|issue| issue.http())?;
+        (
+            plan,
+            Permission {
+                project: Some(name.into()),
+                publishing: false,
+                root: None,
+            },
+        )
+    };
+    if plan.engine.is_some()
+        || plan
+            .jobs
+            .values()
+            .any(|job| job.publish || job.accelerator.is_some())
+    {
+        return Err(FORBIDDEN);
+    }
+    enqueue(app, role, plan, access, false, Some(ticket)).await
+}
+
+async fn enqueue(
+    app: &App,
+    role: Role,
+    plan: Plan,
+    access: Permission,
+    allow_migration: bool,
+    ticket: Option<&super::psina::Ticket>,
+) -> Result<Json<Pipeline>, Error> {
     crate::config::validate(&plan).map_err(|_| INVALID)?;
     let (missing, _registry_guard) = actions::pins(app, &plan, true).await?;
     if missing.is_some() {
@@ -305,6 +363,9 @@ pub(super) async fn schedule(
         .execute(&mut *tx)
         .await
         .map_err(anyhow::Error::from)?;
+    if let Some(ticket) = ticket {
+        ticket.record(&mut tx, &pipeline.pipeline_id).await?;
+    }
     tx.commit().await.map_err(anyhow::Error::from)?;
     app.changes.send_replace(());
     Ok(Json(pipeline))

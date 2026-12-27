@@ -1,7 +1,10 @@
-//! Shared offline schema inspection for doctor and the signed installer.
+//! Shared schema inspection for the server, doctor and the signed installer.
 use anyhow::{Result, ensure};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{fs, path::Path};
+
+mod psina;
+pub use psina::{check_directory, check_open, ensure_unlinked, init_psina, switch_mode};
 
 /// Caller holds the maintenance lock. Close the connection before dropping
 /// the returned staging guard, particularly on Windows.
@@ -44,7 +47,22 @@ pub async fn snapshot(
 }
 
 pub async fn schema(path: &Path, wal: &Path) -> Result<i64> {
+    inspect(path, wal, false).await
+}
+
+/// Existing release manifests do not attest to PSina support. Do not select
+/// any other version of the server for a linked installation, even on schema 9.
+pub async fn switchable_schema(path: &Path, wal: &Path) -> Result<i64> {
+    inspect(path, wal, true).await
+}
+
+async fn inspect(path: &Path, wal: &Path, switching: bool) -> Result<i64> {
     let (mut db, _stage) = snapshot(path, wal).await?;
+    if switching {
+        ensure_unlinked(&mut db).await?;
+    } else {
+        check_open(&mut db, false).await?;
+    }
     let version = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut db)
         .await?;

@@ -90,7 +90,7 @@ fn stage(source: &Path, dest: &Path) -> Result<TempDir> {
     Ok(tmp)
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
@@ -221,6 +221,7 @@ async fn database(data: &Path) -> Result<SqliteConnection> {
     ensure!(regular(&path)?.is_file(), "missing database");
     let mut db =
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path)).await?;
+    smelter_db::ensure_unlinked(&mut db).await?;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut db)
         .await?;
@@ -449,6 +450,10 @@ async fn revoke(data: &Path, restoring: bool) -> Result<Value> {
 
 pub(crate) async fn rotate(data: &Path) -> Result<Value> {
     let _lock = lock_data(data)?;
+    ensure!(
+        !smelter_db::check_directory(data, false).await?,
+        "PSina data requires coordinated token rotation"
+    );
     revoke(data, false).await
 }
 

@@ -1,6 +1,7 @@
 mod deploy;
 mod extension;
 mod history;
+mod integration;
 mod mcp;
 mod steam;
 mod wait;
@@ -83,6 +84,13 @@ enum Action {
         id: Uuid,
         #[arg(value_enum, default_value_t=AgentMode::Status)]
         mode: AgentMode,
+    },
+    /// Validate a local PSina integration profile and optional exact build reference.
+    IntegrationCheck {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long)]
+        link: Option<PathBuf>,
     },
     /// Validate local projects.json and project YAML without scheduling work.
     CheckProjects {
@@ -342,6 +350,9 @@ enum AgentMode {
 
 pub async fn execute() -> Result<std::process::ExitCode> {
     let args = Cli::parse();
+    if let Action::IntegrationCheck { profile, link } = &args.action {
+        return Ok(integration::check(profile, link.as_deref()));
+    }
     if let Action::Wait {
         id,
         pipeline,
@@ -595,6 +606,7 @@ async fn execute_command(args: Cli) -> Result<()> {
             return Ok(());
         }
         Action::Extension { .. }
+        | Action::IntegrationCheck { .. }
         | Action::Doctor(_)
         | Action::CheckProjects { .. }
         | Action::Init { .. }

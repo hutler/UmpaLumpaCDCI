@@ -130,6 +130,32 @@ async function exercise(baseline, legacy) {
     assert.equal(cli('backup','--out',join(dir,'after')).schema,10);
     server=await guarded();
     assert.equal(cli('start','probe').runs[0].status,'queued');
+    await h.stop(server);
+    // The external 1.2.2 adapter also used schema 10 for managed mode.
+    // A marker in the WAL alone must override apparent UBA compatibility.
+    reader=new DatabaseSync(data);
+    reader.exec(`PRAGMA wal_checkpoint(TRUNCATE);
+      CREATE TABLE psina_state(id INTEGER PRIMARY KEY,installation TEXT,mode TEXT,pilot TEXT);
+      INSERT INTO psina_state VALUES(1,'test','managed','[]');
+      CREATE TABLE psina_links(local_id TEXT);
+      CREATE TABLE psina_jobs(request_id TEXT)`);
+    assert.equal(readFileSync(data).readUInt32BE(60),10);
+    const linked=[data,wal,state].map(hash);
+    const refuse=(bin,...args)=>{
+      const result=spawnSync(bin,args,{encoding:'utf8',windowsHide:true,timeout:5000});
+      assert.equal(result.status,1,result.stderr);
+      assert.match(result.stderr,/PSina/);
+      assert.deepEqual([data,wal,state].map(hash),linked);
+    };
+    refuse(setupExe,'rollback',root);
+    refuse(current,'--data-dir',serverDir,'serve','--listen','127.0.0.1:0');
+    refuse(current,'psina-stdio',serverDir);
+    refuse(current,'--data-dir',serverDir,'backup','--out',join(dir,'legacy-backup'));
+    refuse(current,'--data-dir',serverDir,'rotate-tokens','--confirm');
+    refuse(current,'--data-dir',serverDir,'artifact-storage');
+    assert.equal(active(),current);
+    reader.close();
+    reader=undefined;
     console.log('Migration guard, backup and rollback passed with',run(old,'--version'));
   } finally {
     reader?.close();

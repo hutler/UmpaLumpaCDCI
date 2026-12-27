@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 mod accelerator;
 pub mod extensions;
 pub mod git;
+pub mod integration_profile;
 pub mod lode;
 mod pipeline;
 pub mod resources;

@@ -296,13 +296,36 @@ impl Change {
 async fn change(
     State(app): State<Shared>,
     Extension(role): Extension<Role>,
-    Json(mut cmd): Json<Change>,
+    Json(cmd): Json<Change>,
 ) -> Result<Json<Entry>, Error> {
     let actor = match role {
         Role::Admin => "admin",
         Role::Publisher => "publisher",
         _ => return Err(FORBIDDEN),
     };
+    change_as(&app, actor, cmd, None).await
+}
+
+pub(super) async fn managed(
+    app: &Shared,
+    actor: &str,
+    data: Value,
+    deadline: i64,
+) -> Result<Value, Error> {
+    let cmd: Change = serde_json::from_value(data).map_err(|_| INVALID)?;
+    if cmd.action != "assign" {
+        return Err(INVALID);
+    }
+    let entry = change_as(app, actor, cmd, Some(deadline)).await?.0;
+    Ok(json!({"event":entry.id,"run":entry.run_id,"attempt":entry.attempt_id}))
+}
+
+async fn change_as(
+    app: &Shared,
+    actor: &str,
+    mut cmd: Change,
+    deadline: Option<i64>,
+) -> Result<Json<Entry>, Error> {
     if !cmd.confirm || !app.access.registered(&cmd.project) {
         return Err(FORBIDDEN);
     }
@@ -377,6 +400,9 @@ async fn change(
         return Err(INVALID);
     }
     let record = Entry::lookup(&mut tx, &id).await?;
+    if let Some(until) = deadline {
+        super::psina::fresh(until)?;
+    }
     tx.commit().await?;
     Ok(Json(record))
 }

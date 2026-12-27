@@ -27,6 +27,10 @@ pub(in crate::server) async fn server(dir: &Path) -> Shared {
 
 // Use the real M4 validator, including its report seal and attempt identity.
 async fn staged(store: &Store, bytes: &str) -> anyhow::Result<Run> {
+    staged_project(store, bytes, "tide").await
+}
+
+async fn staged_project(store: &Store, bytes: &str, project: &str) -> anyhow::Result<Run> {
     let agent = store
         .register(&store.issue().await?.token)
         .await?
@@ -59,7 +63,7 @@ async fn staged(store: &Store, bytes: &str) -> anyhow::Result<Run> {
     };
     let mut tx = store.pool.begin().await?;
     store
-        .submit_project(&mut tx, plan, Some("tide"), true)
+        .submit_project(&mut tx, plan, Some(project), true)
         .await?;
     tx.commit().await?;
     let run = store.assign(&agent).await?.unwrap();
@@ -106,6 +110,93 @@ fn assign(source: &Entry, expected: Option<&Entry>) -> Change {
         request_id: Uuid::new_v4().to_string(),
         confirm: true,
     }
+}
+
+// Generate an actual schema-9 installation before the bridge ever opens it.
+#[tokio::test]
+#[ignore = "requires an empty, disposable SMELTER_SEED directory"]
+async fn psina_seed() -> anyhow::Result<()> {
+    let path = std::env::var_os("SMELTER_SEED").unwrap();
+    let dir = Path::new(&path);
+    assert!(dir.read_dir()?.next().is_none());
+    crate::server::init(dir, "localhost")?;
+    let app = server(dir).await;
+    for file in ["game.yml", "other.yml"] {
+        std::fs::write(
+            dir.join(file),
+            "version: 1\njobs:\n  build:\n    command: [node, --version]\n    timeout_secs: 30\n",
+        )?;
+    }
+    let store = &app.store;
+    for (name, project, channel) in [
+        ("tide-one", "tide", "qa"),
+        ("tide-two", "tide", "release-candidate"),
+        ("classified", "other", "qa"),
+        ("orphan", "unregistered", "qa"),
+    ] {
+        let run = staged_project(store, name, project).await?;
+        std::fs::write(
+            store.log_path(&run.run_id),
+            format!("{name}\n").repeat(2048),
+        )?;
+        store
+            .finish(run.attempt_id.as_deref().unwrap(), Some(0), None)
+            .await?;
+        if project != "unregistered" {
+            let source = lookup(store, &run.run_id).await.unwrap();
+            let mut cmd = assign(&source, None);
+            cmd.project = project.into();
+            cmd.channel = channel.into();
+            publish(&app, cmd).await.unwrap();
+        }
+    }
+    // Exercise the real first UBA submission, never fake user_version.
+    let accelerated = std::env::var("SMELTER_SEED_FLOOR").as_deref() == Ok("10");
+    if accelerated {
+        use smelter_protocol::{AcceleratorMode, AcceleratorSpec, Source};
+        let build = Job {
+            command: [
+                "ubt",
+                "Probe",
+                "Win64",
+                "Development",
+                "-Project=src/Probe.uproject",
+            ]
+            .map(String::from)
+            .to_vec(),
+            accelerator: Some(AcceleratorSpec {
+                provider: "uba".into(),
+                profile: "qa".into(),
+                mode: AcceleratorMode::Required,
+                pin: None,
+            }),
+            timeout_secs: 30,
+            ..Default::default()
+        };
+        let pipeline = store
+            .submit(Plan {
+                version: 1,
+                config_hash: "uba".into(),
+                jobs: [("build".into(), build)].into(),
+                sources: vec![Source {
+                    kind: "git".into(),
+                    url: "https://example.org/ue".into(),
+                    path: "src".into(),
+                    branch: "main".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await?;
+        store.cancel(&pipeline.runs[0].run_id).await?.unwrap();
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await?,
+        if accelerated { 10 } else { 9 }
+    );
+    Ok(())
 }
 
 async fn publish(app: &Shared, cmd: Change) -> Result<Entry, Error> {
