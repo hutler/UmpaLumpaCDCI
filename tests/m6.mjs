@@ -18,7 +18,8 @@ const source=resolve(process.env.SMELTER_SCENE || join(import.meta.dirname,'../e
 const exe=process.platform==='win32'?'scene.exe':'scene';
 // Exercise the previous release, upgrade and rollback in disposable installations.
 const baseline=process.env.SMELTER_UPGRADE_FROM;
-const previousVersion='smelter 1.3.0', targetVersion='smelter 1.3.1';
+const legacy=process.env.SMELTER_UPGRADE_VERSION==='1.3.0';
+const previousVersion=legacy?'smelter 1.3.0':'smelter 1.3.1', targetVersion='smelter 1.4.0';
 let candidate,installation;
 const h=await setup(options=>{
   candidate=options.dirBin;
@@ -219,7 +220,7 @@ try {
     server=await h.startServer();
     assert.deepEqual(credentials(),roles);
     // The new server strips scheduler-only fields from old attempts on read.
-    for (const {runs} of history) for (const {capabilities:c} of runs) {
+    if(legacy) for (const {runs} of history) for (const {capabilities:c} of runs) {
       if (c) {
         c.cache=[];
         delete c.extension_wire;
@@ -233,7 +234,7 @@ try {
       assert.equal(p.project,expected);
       for(const row of p.runs) assert.equal(row.project,expected);
     }
-    const legacyShape=items=>items.map(({project,runs,...p})=>({...p,runs:runs.map(({project,...r})=>r)}));
+    const legacyShape=items=>!legacy?items:items.map(({project,runs,...p})=>({...p,runs:runs.map(({project,...r})=>r)}));
     assert.deepEqual(legacyShape(upgraded),history);
     assert.deepEqual(legacyShape(JSON.parse(run(old,['--data-dir',serverDir,'--server',serverUrl,'--json','pipelines']))),history);
     assert.deepEqual(cli('channels','tide'),channels);
@@ -265,10 +266,10 @@ try {
     server=await h.startServer();
     assert.deepEqual(credentials(),roles);
     assert.equal(replay.project,'tide');
-    delete replay.project;
+    if(legacy) delete replay.project;
     for(const row of replay.runs) {
       assert.equal(row.project,'tide');
-      delete row.project;
+      if(legacy) delete row.project;
     }
     assert.deepEqual(cli('details',replay.pipeline_id),replay);
     assert.equal(cli('channels','tide').find(r=>r.active && r.channel==='qa').id,qa.id);

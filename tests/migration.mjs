@@ -35,7 +35,7 @@ async function exercise(baseline, legacy) {
     await h.stop(server);
     installation.switchVersion(candidate);
     const current=active();
-    assert.equal(run(current,'--version'),'smelter 1.3.1');
+    assert.equal(run(current,'--version'),'smelter 1.4.0');
     assert.equal(doctor().schema,9);
     run(setupExe,'rollback',root);
     assert.equal(active(),old);
