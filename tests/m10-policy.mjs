@@ -34,4 +34,30 @@ claims.exp=Date.now()/1000-1;
 authority.expire();
 assert.equal(second.active(),false);
 await assert.rejects(authority.finish());
+// Simulate a coalesced pull with an old cursor, then a post-revocation
+// acknowledgement. Neither the old session nor a failed pull can authorize.
+claims.exp=Date.now()/1000+60;
+const stale=Promise.withResolvers(),started=Promise.withResolvers();
+let revoked=false,ack=false,pulls=0,offline=false;
+const live=createAuthority({installation,client,policy,ready:()=>!revoked || ack,
+  rp:{...rp,revoke:async()=>{revoked=true;ack=false;}},
+  async sync(){
+    assert.ok(revoked);
+    if(++pulls===1){started.resolve();return stale.promise;}
+    if(offline) throw Error('offline');
+    ack=true;
+  }});
+const previous=await live.finish();
+const closing=previous.logout();
+assert.equal(previous.active(),false);
+await started.promise;
+await assert.rejects(live.finish());
+stale.resolve();
+await closing;
+assert.ok(ack && pulls===2);
+const next=await live.finish();
+offline=true;
+await assert.rejects(next.logout(),/offline/);
+assert.equal(next.active(),false);
+await assert.rejects(live.finish());
 console.log('M10 local ACL, capability mismatch, expiry, logout and assignment version OK');

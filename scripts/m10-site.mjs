@@ -45,7 +45,7 @@ export function manageSite({host,installation,accounts,file,Adapter,bridge,rp,se
     return s.mode==='managed' && !s.pendingAck && !s.reconcile &&
       verified.generation===s.generation && verified.sequence===s.sequence;
   }
-  const authority=createAuthority({call,installation,client,rp,bridge,post,policy,ready});
+  const authority=createAuthority({call,installation,client,rp,bridge,post,policy,ready,sync});
   async function apply(state,acknowledged) {
     const {mode,pilot,generation,sequence,inventory_id}=state;
     check(!state.reconcile && state.installation===installation);

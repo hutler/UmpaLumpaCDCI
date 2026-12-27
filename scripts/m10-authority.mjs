@@ -76,7 +76,7 @@ export function localPolicy(accounts) {
 
 // The issuer client owns nonce, state, PKCE, signature, audience, sid and expiry
 // validation. There is deliberately no signIn(loginResult) entry point here.
-export function createAuthority({installation,call,rp,client,bridge,post,policy,ready}) {
+export function createAuthority({installation,call,rp,client,bridge,post,policy,ready,sync}) {
   const sessions=new Map();
   function current(s) {
     const state=client.state();
@@ -179,7 +179,14 @@ export function createAuthority({installation,call,rp,client,bridge,post,policy,
     try {
       const choices=await projects();
       return {choices,projects,select,run,active:()=>sessions.has(s.id),
-        async logout(){forget(s);await rp.revoke(accessToken);}};
+        async logout(){
+          forget(s);
+          await rp.revoke(accessToken);
+          // A pull already in flight can predate the issuer's logout event.
+          // Drain it and finish a fresh acknowledged pull before re-entry.
+          await sync();
+          await sync();
+        }};
     } catch (error) {forget(s);throw error;}
   }
   const sessionsByOrigin=new Map();
