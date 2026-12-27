@@ -68,8 +68,22 @@ try {
       artifact:{path:first.path,size:first.size,sha256:first.sha256},channel:{name:'qa',assignment_id:first.event}};
     const reader=bind(reviewer);
     assert.deepEqual(await reader.card(exact),{status:'succeeded'});
-    const bytes=[];
-    await reader.download(exact,async b=>bytes.push(b));
+    // Time the real adapter's online checks separately from stdio, hashing and card lookups.
+    const bytes=[], live=site.client;
+    let checks=0, onlineMs=0;
+    const timedClient={state:()=>live.state(),check:async fields=>{
+      const startedAt=performance.now();
+      try {return await live.check(fields);}
+      finally {checks++; onlineMs+=performance.now()-startedAt;}
+    }};
+    const timedSite=Object.create(site,{client:{get:()=>site.client===live?timedClient:site.client}});
+    const timedSession=await adapter.signIn(timedSite,await site.login(artists.a));
+    const startedAt=performance.now();
+    try {await bind(timedSession).download(exact,async b=>bytes.push(b));}
+    finally {timedSession.logout();}
+    assert(checks>=bytes.length && bytes.length>0);
+    console.log('F14 download',JSON.stringify({bytes:first.size,chunks:bytes.length,checks,
+      onlineMs:Math.round(onlineMs),totalMs:Math.round(performance.now()-startedAt)}));
     assert.equal(hash(Buffer.concat(bytes)),first.sha256);
     await assert.rejects(reader.card({...exact,attempt_id:randomUUID()}));
     await assert.rejects(reader.card({...exact,local_project:'other'}));

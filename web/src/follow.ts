@@ -1,4 +1,4 @@
-import type {LogChunk} from './api.ts';
+import {ForbiddenError,type LogChunk} from './api.ts';
 
 // Each resource owns its clock. A read schedules its successor only after
 // completion, and changing the selected attempt aborts the entire group.
@@ -19,7 +19,7 @@ export function follow<T>(
     } catch (e) {
       if (signal.aborted) return;
       reject(e);
-      delay=2000;
+      if (!(e instanceof ForbiddenError)) delay=2000;
     }
     if (!signal.aborted && delay!==undefined) timer=setTimeout(next,delay);
   }

@@ -68,14 +68,15 @@ export function bindSmelterReader({session,installationId,projectId,localProject
   async function status(link) {
     check(link.installation_id===installationId && link.project_id===projectId &&
       link.local_project===localProject,'unavailable');
-    // F14 lists only runs belonging to this authorized project. Bound the scan
-    // by the first total even if other builds are continuously arriving.
-    let ceiling=Infinity;
-    for (let offset=0;offset<ceiling;offset+=100) {
+    // F14 orders this project's runs newest first. A prepend between reads
+    // pushes earlier rows right. Follow the moving tail, but allow only two
+    // extra reads beyond the first snapshot's page count, even under churn.
+    let remaining,previousTotal=0,offset=0;
+    do {
       const page=await read('runs',{offset,limit:100});
       check(Number.isSafeInteger(page?.total) && page.total>=0 && Array.isArray(page.items)
         && page.items.length<=100,'unavailable');
-      ceiling=Math.min(ceiling,page.total);
+      remaining??=Math.ceil(page.total/100)+2;
       const item=page.items.find(row => row?.run===link.run_id);
       if (item) {
         check(item.pipeline===link.pipeline_id && item.attempt===link.attempt_id
@@ -83,7 +84,10 @@ export function bindSmelterReader({session,installationId,projectId,localProject
         return {status:item.status};
       }
       if (page.items.length<100) break;
-    }
+      // When more than a page arrived, skip the rows already inspected.
+      offset+=offset===0 ? 100 : Math.max(100,page.total-previousTotal);
+      previousTotal=page.total;
+    } while (offset<previousTotal && --remaining>0);
     check(false,'unavailable');
   }
 

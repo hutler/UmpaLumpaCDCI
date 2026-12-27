@@ -91,6 +91,9 @@ enum Action {
         profile: PathBuf,
         #[arg(long)]
         link: Option<PathBuf>,
+        /// Compare one installation and proposed F14 bindings with --data-dir/projects.json.
+        #[arg(long, conflicts_with = "link")]
+        bindings: Option<PathBuf>,
     },
     /// Validate local projects.json and project YAML without scheduling work.
     CheckProjects {
@@ -350,8 +353,18 @@ enum AgentMode {
 
 pub async fn execute() -> Result<std::process::ExitCode> {
     let args = Cli::parse();
-    if let Action::IntegrationCheck { profile, link } = &args.action {
-        return Ok(integration::check(profile, link.as_deref()));
+    if let Action::IntegrationCheck {
+        profile,
+        link,
+        bindings,
+    } = &args.action
+    {
+        return Ok(integration::check(
+            profile,
+            link.as_deref(),
+            bindings.as_deref(),
+            &args.data_dir,
+        ));
     }
     if let Action::Wait {
         id,
@@ -363,7 +376,19 @@ pub async fn execute() -> Result<std::process::ExitCode> {
         return wait::execute(&api, id, pipeline, timeout_secs, args.json).await;
     }
     // Keep the largest command futures off the Windows main thread stack.
-    Box::pin(execute_command(args)).await?;
+    let json = args.json;
+    if let Err(error) = Box::pin(execute_command(args)).await {
+        if json && error.is::<smelter_db::MaintenanceDenied>() {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "version":1,"ok":false,"code":"psina_maintenance_required",
+                    "message":smelter_db::MaintenanceDenied.to_string()
+                })
+            );
+        }
+        return Err(error);
+    }
     Ok(std::process::ExitCode::SUCCESS)
 }
 

@@ -1,6 +1,6 @@
 <script lang="ts">
   import {onDestroy} from 'svelte';
-  import {channels, ConflictError, localPackageLimit, staleReview, type Access, type Change, type Channel, type ChannelSnapshot, type Delivery, type Project, type client} from './api.ts';
+  import {channels, ConflictError, ForbiddenError, localPackageLimit, staleReview, type Access, type Change, type Channel, type ChannelSnapshot, type Delivery, type Project, type client} from './api.ts';
   import {poll} from './poll.ts';
   import Destinations from './Destinations.svelte';
   let {api, access, projects, navigate, notify}: {
@@ -64,7 +64,14 @@
       data=records;
       synced=new Date();
       offline='';
-    }, e=>offline=message(e));
+    }, e=>{
+      if (e instanceof ForbiddenError) {
+        transfer?.controller.abort();
+        data=previous=pending=synced=undefined;
+        chosen=receipt=error='';
+      }
+      offline=message(e)+(e instanceof ForbiddenError ? '' : ' Retrying…');
+    });
     return monitor.stop;
   });
 
@@ -101,10 +108,9 @@
       const blob=await api.channelFile(row,controller.signal,n=>received=n);
       controller.signal.throwIfAborted();
       const a=document.createElement('a');
-      a.href=URL.createObjectURL(blob);
+      a.href=api.downloadUrl(blob);
       a.download=row.package.split(/[\\/]/).pop() || 'package';
       a.click();
-      setTimeout(()=>URL.revokeObjectURL(a.href),60000);
       receipt='Save requested for '+row.id+'. '+(row.size>localPackageLimit
         ? 'Server verified SHA-256. Browser checked size only.' : 'Browser verified size and SHA-256.');
     } catch(e) {
@@ -140,7 +146,7 @@
     {:else if !offline}
       <p role="status">Loading channels…</p>
     {/if}
-    {#if offline}<p role="alert">{offline} {synced ? 'Showing the last synced assignments.' : ''} Retrying…</p>{/if}
+    {#if offline}<p role="alert">{offline} {synced ? 'Showing the last synced assignments.' : ''}</p>{/if}
   </div>
 {/if}
 {#if projects.length && synced}

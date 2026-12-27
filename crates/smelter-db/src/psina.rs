@@ -3,7 +3,55 @@
 use super::snapshot;
 use anyhow::{Result, ensure};
 use sqlx::{Connection, SqliteConnection};
-use std::path::Path;
+use std::{fmt, path::Path};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Standalone,
+    LinkedStandalone,
+    Pilot,
+    Managed,
+}
+
+pub struct Catalogue {
+    pub schema: i64,
+    pub mode: Mode,
+}
+
+impl Catalogue {
+    pub fn base_schema(&self) -> i64 {
+        match self.mode {
+            Mode::Pilot | Mode::Managed => self.schema - 1000,
+            _ => self.schema,
+        }
+    }
+
+    fn allow_open(&self, bridge: bool) -> Result<bool> {
+        ensure!(
+            bridge || !matches!(self.mode, Mode::Pilot | Mode::Managed),
+            "PSina managed data requires psina-stdio"
+        );
+        Ok(self.mode != Mode::Standalone)
+    }
+}
+
+#[derive(Debug)]
+pub struct LegacyPsina(pub i64);
+impl std::error::Error for LegacyPsina {}
+impl fmt::Display for LegacyPsina {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("legacy PSina catalogue; use the matching adapter and coordinate migration")
+    }
+}
+
+#[derive(Debug)]
+pub struct MaintenanceDenied;
+impl std::error::Error for MaintenanceDenied {}
+impl fmt::Display for MaintenanceDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PSina data requires coordinated maintenance; do not switch versions or edit the database")
+    }
+}
 
 async fn markers(db: &mut SqliteConnection) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
@@ -15,26 +63,41 @@ async fn markers(db: &mut SqliteConnection) -> Result<Vec<String>> {
 
 /// Generic maintenance tools lack the PSina recovery and revocation protocol.
 pub async fn ensure_unlinked(db: &mut SqliteConnection) -> Result<()> {
-    ensure!(
-        markers(db).await?.is_empty(),
-        "PSina data requires coordinated maintenance; do not switch versions or edit the database"
-    );
+    ensure!(markers(db).await?.is_empty(), MaintenanceDenied);
     Ok(())
 }
 
 /// Validate the state and the physical schema fence together. Even the bridge
 /// must not upgrade a legacy adapter's schema 10 (or its standalone schema 9).
 pub async fn check_open(db: &mut SqliteConnection, bridge: bool) -> Result<bool> {
+    catalogue(db).await?.allow_open(bridge)
+}
+
+async fn catalogue(db: &mut SqliteConnection) -> Result<Catalogue> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *db)
         .await?;
+    let mode = mode(db, version).await?;
+    if version != 0 {
+        super::check_core(db).await?;
+    }
+    Ok(Catalogue {
+        schema: version,
+        mode,
+    })
+}
+
+async fn mode(db: &mut SqliteConnection, version: i64) -> Result<Mode> {
     let names = markers(db).await?;
     if names.is_empty() {
         ensure!(
             (0..=10).contains(&version),
             "unsupported server schema {version}"
         );
-        return Ok(false);
+        return Ok(Mode::Standalone);
+    }
+    if matches!(version, 9 | 10) && names == ["psina_jobs", "psina_links", "psina_state"] {
+        return Err(LegacyPsina(version).into());
     }
     ensure!(
         names == ["psina_jobs", "psina_links", "psina_meta", "psina_state"]
@@ -71,31 +134,41 @@ pub async fn check_open(db: &mut SqliteConnection, bridge: bool) -> Result<bool>
         anyhow::bail!("invalid PSina state");
     };
     match (mode.as_str(), version) {
-        ("standalone", 9 | 10) => {}
+        ("standalone", 9 | 10) => Ok(Mode::LinkedStandalone),
         ("pilot" | "managed", 1009 | 1010) => {
             ensure!(
                 site.as_deref().is_some_and(|s| !s.is_empty()),
                 "missing PSina installation"
             );
-            ensure!(bridge, "PSina managed data requires psina-stdio");
+            Ok(if mode == "pilot" {
+                Mode::Pilot
+            } else {
+                Mode::Managed
+            })
         }
         _ => anyhow::bail!("inconsistent PSina state and server schema"),
     }
-    Ok(true)
 }
 
 /// The caller holds the service lock. Inspect a private WAL copy before the
 /// writer can checkpoint a rejected database or perform restart recovery.
 pub async fn check_directory(dir: &Path, bridge: bool) -> Result<bool> {
+    match inspect_directory(dir).await? {
+        Some(state) => state.allow_open(bridge),
+        None => Ok(false),
+    }
+}
+
+pub async fn inspect_directory(dir: &Path) -> Result<Option<Catalogue>> {
     let path = dir.join("smelter.db");
     let wal = dir.join("smelter.db-wal");
     if !path.try_exists()? && !wal.try_exists()? {
-        return Ok(false);
+        return Ok(None);
     }
     let (mut db, _stage) = snapshot(&path, &wal).await?;
-    let result = check_open(&mut db, bridge).await;
+    let result = catalogue(&mut db).await;
     db.close().await?;
-    result
+    result.map(Some)
 }
 
 /// Only after successful bridge preflight, in the transaction creating all
@@ -104,7 +177,7 @@ pub async fn init_psina(db: &mut SqliteConnection) -> Result<()> {
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS psina_meta(
            id INTEGER PRIMARY KEY CHECK(id=1), format INTEGER NOT NULL CHECK(format=1));
-         INSERT OR IGNORE INTO psina_meta VALUES(1,1);",
+         INSERT OR IGNORE INTO psina_meta(id,format) VALUES(1,1);",
     )
     .execute(&mut *db)
     .await?;

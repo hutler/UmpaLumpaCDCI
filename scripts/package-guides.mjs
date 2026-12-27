@@ -57,7 +57,7 @@ write('START.txt', `Smelter ${version} • ${windows ? 'Windows x64 • PowerShe
 Руководство пользователя находится в docs/user-guide.md.
 Диагностика, роли и MCP описаны в docs/diagnostics.md и docs/automation.md.
 
-Для пилота PSina сначала прочтите docs/integrations/psina.md. Не открывайте старый каталог PSina штатным сервером.
+Для пилота PSina сначала прочтите docs/integrations/psina.md. После link остановите исполнителей. Не обновляйте связанную 1.4.0 на месте даже в standalone. Используйте копию до привязки в новом каталоге.
 Перед обновлением остановите роли и сохраните данные по docs/agents/administration.md.
 Для восстановления используйте docs/agents/disaster-recovery.md.
 Перед первым планом с расширениями сохраните копию для возврата к 1.0.6.

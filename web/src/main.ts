@@ -1,5 +1,5 @@
 import { mount } from 'svelte';
-import App from './App.svelte';
+import Session from './Session.svelte';
 import './style.css';
 
-mount(App, { target: document.getElementById('app')! });
+mount(Session, { target: document.getElementById('app')! });

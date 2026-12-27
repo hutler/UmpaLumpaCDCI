@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "installation_id": "ci-a",
+  "bindings": [
+    { "local_id": "operator", "subject_ref": "person-a", "project_id": "tide" }
+  ]
+}

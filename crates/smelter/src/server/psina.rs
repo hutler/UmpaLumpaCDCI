@@ -1,8 +1,10 @@
 //! Adapted from hutler/PSina adapters/smelter/server.patch (MIT, 6d813f7).
 //! Private inherited pipes. The host checks OIDC, mTLS and local assignments.
 //! No route on the HTTP listener accepts caller-supplied identity headers.
+mod packages;
 use super::{Access, App, Role, Shared, Store, artifacts, channels, digest, projects};
 use anyhow::{Context, Result, ensure};
+use packages::Packages;
 use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
 use std::{
@@ -57,6 +59,45 @@ fn credentials(dir: &Path) -> Result<(String, String, Access)> {
     Ok((digest(a), digest(r), Access::load(dir, a, r)?))
 }
 
+// Run in the mode transition transaction, and before scheduling on any linked
+// standalone restart (including a directory previously returned by 1.4.0).
+// Keep receipts for idempotent replays. A new decision gets a new pipeline.
+pub(super) async fn return_to_local(db: &mut SqliteConnection, transition: bool) -> Result<()> {
+    // A worker on 1.4.0 could already have picked up a step. Terminate its
+    // attempt here before ordinary restart recovery can apply safe_retry.
+    let retired = sqlx::query(
+        "UPDATE runs SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'lost' END,
+         reason=CASE WHEN status='queued' THEN 'PSina mode ended; start a new build explicitly'
+                     ELSE 'PSina mode ended; verify external effects before retry' END
+         WHERE status IN ('queued','running','cancelling')
+         AND pipeline_id IN (SELECT pipeline_id FROM psina_jobs)",
+    )
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
+    // A link by itself has no effect on existing workers. Older format-1
+    // catalogues lack a record of revocation, so reconcile their job history
+    // only once. Don't revoke newly enrolled local workers on every restart.
+    let reconciled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('psina_meta') WHERE name='reconciled')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    let legacy_jobs = !reconciled
+        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM psina_jobs)")
+            .fetch_one(&mut *db)
+            .await?;
+    if transition || retired > 0 || legacy_jobs {
+        super::operations::revoke_workers(db).await?;
+    }
+    if !reconciled {
+        sqlx::query("ALTER TABLE psina_meta ADD COLUMN reconciled INTEGER NOT NULL DEFAULT 1")
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn mode(app: &mut Shared, dir: &Path, q: &Value) -> Result<Value> {
     let new = field(q, "mode")?;
     let site = field(q, "installation")?;
@@ -84,6 +125,7 @@ async fn mode(app: &mut Shared, dir: &Path, q: &Value) -> Result<Value> {
     // Rotate while the database is still fenced. A crash during rotation
     // keeps the managed schema and a subsequent recovery can repeat the rotation.
     let rotated = if new == "standalone" && old != new {
+        return_to_local(&mut tx, true).await?;
         for name in super::ROLE_TOKENS {
             let path = dir.join(name);
             ensure!(path.symlink_metadata()?.is_file(), "credential");
@@ -126,12 +168,13 @@ async fn chunk(mut file: tokio::fs::File, q: &Value, until: i64) -> Result<Value
     Ok(json!({"hex":hex::encode(buf),"size":size}))
 }
 
-async fn handle(app: &mut Shared, dir: &Path, q: &Value) -> Result<Value> {
+async fn handle(app: &mut Shared, packages: &mut Packages, dir: &Path, q: &Value) -> Result<Value> {
     let op = field(q, "op")?;
     if op == "protocol" {
         return Ok(json!({"protocol":1,"format":1,"version":env!("CARGO_PKG_VERSION")}));
     }
     if op == "mode" {
+        packages.clear();
         return mode(app, dir, q).await;
     }
     let pool = &app.store.pool;
@@ -177,6 +220,10 @@ async fn handle(app: &mut Shared, dir: &Path, q: &Value) -> Result<Value> {
         let id = field(q, "local_id")?;
         let subject = field(q, "subject")?;
         let project = field(q, "project")?;
+        ensure!(
+            smelter_protocol::integration_profile::project_name(project),
+            "unsupported project name"
+        );
         ensure!(app.access.registered(project), "unknown project");
         let mut tx = pool.begin().await?;
         if !linked {
@@ -325,10 +372,10 @@ async fn handle(app: &mut Shared, dir: &Path, q: &Value) -> Result<Value> {
                 sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
                 "hash"
             );
-            let file =
-                artifacts::verified(&artifacts::directory(&app.store).join(&sha), &sha, size)
-                    .await?;
-            chunk(file, q, deadline).await
+            let offset = q["offset"].as_u64().context("offset")?;
+            let path = artifacts::directory(&app.store).join(&sha);
+            let bytes = packages.read(&path, &sha, size, offset, deadline)?;
+            Ok(json!({"hex":hex::encode(bytes),"size":size}))
         }
         "publish" => {
             let run = uuid(q, "run")?;
@@ -411,6 +458,7 @@ async fn handle(app: &mut Shared, dir: &Path, q: &Value) -> Result<Value> {
 pub(crate) async fn serve(dir: &Path) -> Result<()> {
     let _guard = super::lock_data(dir)?;
     super::operations::rotation_complete(dir)?;
+    smelter_db::check_directory(dir, true).await?;
     let (admin, reader, access) = credentials(dir)?;
     let store = Store::open_psina(dir).await?;
     let mut app: Shared = App {
@@ -423,6 +471,7 @@ pub(crate) async fn serve(dir: &Path) -> Result<()> {
         changes: tokio::sync::watch::channel(()).0,
     }
     .into();
+    let mut packages = Packages::default();
     let mut stdin = io::stdin().lock();
     loop {
         let mut line = String::new();
@@ -432,12 +481,14 @@ pub(crate) async fn serve(dir: &Path) -> Result<()> {
         }
         ensure!(line.len() <= 32768 && line.ends_with('\n'), "invalid frame");
         let q: Value = serde_json::from_str(&line)?;
-        let result = Box::pin(handle(&mut app, dir, &q)).await.and_then(|data| {
-            if let Some(deadline) = q["deadline"].as_i64() {
-                fresh(deadline)?;
-            }
-            Ok(data)
-        });
+        let result = Box::pin(handle(&mut app, &mut packages, dir, &q))
+            .await
+            .and_then(|data| {
+                if let Some(deadline) = q["deadline"].as_i64() {
+                    fresh(deadline)?;
+                }
+                Ok(data)
+            });
         let reply = match result {
             Ok(data) => json!({"ok":true,"data":data}),
             Err(_) => json!({"ok":false}),

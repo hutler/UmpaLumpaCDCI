@@ -10,6 +10,7 @@ const MAX_INTEGER: u64 = (1 << 53) - 1; // Shared with JavaScript consumers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileError {
     InvalidProfile,
+    UnsupportedProjectName,
     InvalidLink,
     UnsupportedVersion,
     Unmapped,
@@ -22,6 +23,7 @@ impl ProfileError {
     pub fn code(self) -> &'static str {
         match self {
             InvalidProfile => "invalid_profile",
+            UnsupportedProjectName => "unsupported_project_name",
             InvalidLink => "invalid_link",
             UnsupportedVersion => "unsupported_version",
             Unmapped => "unmapped",
@@ -51,6 +53,11 @@ fn id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// F14 project identifiers are narrower than standalone registry names.
+pub fn project_name(value: &str) -> bool {
+    id(value)
 }
 
 fn alias(value: &str) -> bool {
@@ -169,6 +176,9 @@ impl Installation {
         let mut projects = HashSet::new();
         let mut locals = HashSet::new();
         for m in &self.projects {
+            if self.product == Product::Smelter && !project_name(&m.local_project) {
+                return Err(UnsupportedProjectName);
+            }
             let depot_ok = match (&m.depot, m.depot_id) {
                 (Some(name), Some(n)) => {
                     self.product == Product::Lode && alias(name) && positive(n)
@@ -231,6 +241,22 @@ impl IntegrationProfile {
 
     pub fn installations(&self) -> usize {
         self.0.len()
+    }
+
+    /// Local names of one exact Smelter installation. No lookup by alias.
+    pub fn smelter_projects(
+        &self,
+        installation: &str,
+    ) -> Result<impl Iterator<Item = (&str, &str)>, ProfileError> {
+        let site = self
+            .0
+            .iter()
+            .find(|i| i.product == Product::Smelter && i.installation_id == installation)
+            .ok_or(Unmapped)?;
+        Ok(site
+            .projects
+            .iter()
+            .map(|m| (m.project_id.as_str(), m.local_project.as_str())))
     }
 
     fn mapping(

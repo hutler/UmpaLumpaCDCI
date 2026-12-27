@@ -1,3 +1,5 @@
+import {ForbiddenError} from './api.ts';
+
 // Schedule the next poll after completion. A manual refresh after a mutation
 // supersedes a pending read and waits for a new one without overlapping it.
 export function poll<T>(
@@ -20,6 +22,7 @@ export function poll<T>(
         if (!signal.aborted && !requested) accept(result);
       } catch (error) {
         if (!signal.aborted && !requested) reject(error);
+        if (error instanceof ForbiddenError && !requested) stop();
       }
     } while (requested && !signal.aborted);
     running = undefined;

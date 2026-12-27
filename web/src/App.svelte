@@ -12,8 +12,9 @@
   import { attempts, fillGap, gapAnchor, mergeHistory, reconcile } from './history.ts';
   import ArtifactFile from './ArtifactFile.svelte';
   import { blocks, follow, followLog, tail } from './follow.ts';
-  import { MigrationConfirmation, ConflictError, limitMessage, LimitError, active, client, commandText, parseCommand, type Access, type Project, type RunFile, type Actions, type Run, type Pipeline } from './api.ts';
+  import { MigrationConfirmation, ConflictError, ForbiddenError, tokenMessage, limitMessage, LimitError, active, client, commandText, parseCommand, type Access, type Project, type RunFile, type Actions, type Run, type Pipeline } from './api.ts';
 
+  let {expired,reset}: {expired:boolean;reset:(expired:boolean)=>void} = $props();
   let password = $state('');
   let access = $state<Access>();
   let catalog = $state<Project[]>([]);
@@ -22,7 +23,7 @@
   const canLaunch = $derived(access?.role==='admin' || launchable.length>0);
   let project = $state('');
   let focused = $state<{offset: number; text: string}>();
-  let api = $state<ReturnType<typeof client>>();
+  let api = $state.raw<ReturnType<typeof client>>();
   let busy = $state(false);
   let error = $state('');
   let listError = $state('');
@@ -37,6 +38,8 @@
   let opening = $state<string>();
   let runs = $state<Run[]>([]);
   let older = $state<Run[]>([]);
+  const denied=new Set<string>();
+  const allowed=(r:Run)=>!denied.has(r.run_id);
   let expanded = false;
   let gaps = $state<string[]>([]);
   let more = $state(true);
@@ -58,7 +61,7 @@
       if (!last) return;
       // Start retaining displaced rows before awaiting the first history page.
       expanded=true;
-      const batch=await api!.list(last.run_id,lifetime.signal);
+      const batch=(await api!.list(last.run_id,lifetime.signal)).filter(allowed);
       if (anchor) return bridge(anchor,batch);
       older=[...older,...batch];
       more=batch.length===200;
@@ -87,9 +90,25 @@
   let command = $state('');
   const lifetime = new AbortController();
   let selection = new AbortController();
+  let logReads = new AbortController();
   let generation = 0;
   const pathRun = () => /^\/runs\/([0-9a-f-]{36})\/?$/i.exec(location.pathname)?.[1];
   const message = (e: unknown) => e instanceof Error ? e.message : String(e);
+
+  function dispose() {
+    generation++;
+    selection.abort();
+    logReads.abort();
+    lifetime.abort();
+  }
+  onDestroy(dispose);
+
+  function signOut(expired:boolean) {
+    if (lifetime.signal.aborted) return;
+    dispose();
+    reset(expired);
+    history.replaceState(null,'','/');
+  }
 
   async function act(task: () => Promise<void>) {
     if (busy) return;
@@ -101,7 +120,10 @@
 
   function signIn() {
     void act(async () => {
-      const session = client(password.trim());
+      const session = client(password.trim(),{
+        signal:lifetime.signal,
+        expired:()=>{ if (api===session) signOut(true); else password=''; },
+      });
       access = await session.access();
       catalog = await session.projects();
       project = launchable[0]?.name ?? '';
@@ -111,45 +133,64 @@
       // A deep link can stream its log before the first list arrives.
       const {signal}=lifetime;
       follow(signal,async()=>{
-        const list=await session.list(undefined,signal);
+        const list=(await session.list(undefined,signal)).filter(allowed);
         const delta=await reconcile(runs,older,list,session.status);
         const anchor=expanded && gapAnchor(runs,list);
         const batch=anchor ? await session.list(list[199].run_id,signal) : undefined;
         return {list,anchor,batch,...delta};
       },({list,updates,alerts,anchor,batch})=>{
         if (listReady) {
-          for (const r of alerts) notify([r.project,r.name || 'Run',r.status].filter(Boolean).join(' · '), r.run_id);
+          for (const r of alerts.filter(allowed)) notify([r.project,r.name || 'Run',r.status].filter(Boolean).join(' · '), r.run_id);
         }
         older=mergeHistory(runs,older,list,updates,expanded);
         if (anchor && batch) {
           gaps=[anchor,...gaps];
-          bridge(anchor,batch);
+          bridge(anchor,batch.filter(allowed));
         }
-        runs=list;
+        runs=list.filter(allowed);
         listReady=true;
         listError='';
-        if (!opening && list.length && page==='Runs') selectRun(list[0].run_id);
+        if (!opening && !statusError && runs.length && page==='Runs') selectRun(runs[0].run_id);
         return 2000;
-      },e=>listError=message(e));
+      },e=>{
+        if (e instanceof ForbiddenError) {
+          runs=[];
+          older=[];
+          notices=[];
+          gaps=[];
+          unread=0;
+          listReady=true;
+          clearSelection();
+        }
+        listError=message(e);
+      });
     });
   }
 
-  function selectRun(id?: string) {
-    page = 'Runs';
-    inbox = false;
+  function clearSelection() {
     selection.abort();
-    selection=new AbortController();
+    logReads.abort();
     generation++;
-    opening=id;
+    opening=undefined;
+    selected=undefined;
     log = '';
     focused = undefined;
     details = actions = undefined;
     artifacts = [];
     loading = true;
     shortened = false;
-    selected = runs.find(r => r.run_id === id) ?? older.find(r => r.run_id === id);
     error = disconnected = statusError = pipelineError = fileError = actionError = '';
+  }
+
+  function selectRun(id?: string) {
+    page = 'Runs';
+    inbox = false;
+    clearSelection();
     if (!api || !id) return;
+    opening=id;
+    selection=new AbortController();
+    logReads=new AbortController();
+    selected = runs.find(r => r.run_id === id) ?? older.find(r => r.run_id === id);
     const session=api, {signal}=selection;
     let terminal=false;
     let pipelineRequested=false;
@@ -164,18 +205,35 @@
           pipelineError='';
           details=p;
           return active(p.status) ? 2000 : undefined;
-        },e=>pipelineError=message(e));
+        },e=>{
+          if (e instanceof ForbiddenError) details=undefined;
+          pipelineError=message(e);
+        });
       }
       if (pipelineId && (run.status==='succeeded' || run.status==='failed')) {
         follow(signal,()=>session.artifacts(id),files=>{
           fileError='';
           artifacts=files.filter(f=>f.run_id===id && f.attempt_id===run.attempt_id);
           return undefined;
-        },e=>fileError=message(e));
+        },e=>{
+          if (e instanceof ForbiddenError) artifacts=[];
+          fileError=message(e);
+        });
       }
       return terminal ? undefined : 1000;
-    },e=>statusError=message(e));
-    followLog(signal,()=>terminal,position=>session.logs(id,position,signal),async text=>{
+    },e=>{
+      if (e instanceof ForbiddenError) {
+        denied.add(id);
+        runs=runs.filter(allowed);
+        older=older.filter(allowed);
+        notices=notices.filter(n=>n.id!==id);
+        unread=Math.min(unread,notices.length);
+        clearSelection();
+      }
+      statusError=message(e);
+    });
+    const logs=logReads.signal;
+    followLog(logs,()=>terminal,position=>session.logs(id,position,logs),async text=>{
       disconnected='';
       loading=false;
       if (!text) return;
@@ -185,7 +243,7 @@
       log=tail(content);
       await tick();
       if (!signal.aborted && stick && output) output.scrollTop=output.scrollHeight;
-    },e=>disconnected=message(e));
+    },logError);
     const position = new URLSearchParams(location.search).get('offset');
     if (position && /^\d+$/.test(position)) void focusLog(id, Number(position));
   }
@@ -211,15 +269,29 @@
     return ()=>controller.abort();
   });
 
+  function logError(e:unknown) {
+    if (e instanceof ForbiddenError) {
+      logReads.abort();
+      log='';
+      focused=undefined;
+      shortened=loading=false;
+    }
+    disconnected=message(e);
+  }
+
   async function focusLog(id: string, position: number) {
     const epoch = generation;
     try {
-      const chunk = await api!.logs(id, position,selection.signal);
-      if (epoch !== generation) return;
+      const chunk = await api!.logs(id, position,logReads.signal);
+      if (epoch !== generation || logReads.signal.aborted) return;
       focused = {offset: position, text: chunk.text.split('\n').slice(0, 7).join('\n')};
       await tick();
-      document.getElementById('evidence')?.scrollIntoView({block:'center'});
-    } catch (e) { if (epoch === generation) error = message(e); }
+      if (epoch===generation) document.getElementById('evidence')?.scrollIntoView({block:'center'});
+    } catch (e) {
+      if (epoch!==generation || logReads.signal.aborted) return;
+      if (e instanceof ForbiddenError) logError(e);
+      else error=message(e);
+    }
   }
 
   function showEvidence(position: number) {
@@ -229,6 +301,7 @@
   }
 
   function navigate(id: string) {
+    if (lifetime.signal.aborted) return;
     history.pushState(null, '', '/runs/' + id);
     selectRun(id);
   }
@@ -290,12 +363,6 @@
       if (selected?.run_id === result.run_id) selected = result;
     });
   }
-
-  onDestroy(() => {
-    generation++;
-    selection.abort();
-    lifetime.abort();
-  });
 </script>
 
 <svelte:window onpopstate={() => selectRun(pathRun() ?? runs[0]?.run_id)} />
@@ -309,7 +376,7 @@
     Smelter
   </div>
   {#if api}
-    <button class="plain" onclick={() => location.reload()}>Sign out</button>
+    <button class="plain" onclick={() => signOut(false)}>Sign out</button>
     {#if canLaunch}
     <button class="primary" onclick={() => { editing = !editing; error = ''; }}>
       {editing ? 'Close' : '+ New run'}
@@ -326,7 +393,8 @@
       <p>Use your server access token. It stays in memory until you refresh or close this tab.</p>
       <label for="token">Access token</label>
       <input id="token" autocomplete="off" type="password" required bind:value={password} />
-      {#if error}<p role="alert">{error}</p>{/if}
+      {#if error}<p role="alert">{error}</p>
+      {:else if expired && !busy}<p role="alert">{tokenMessage}</p>{/if}
       <button class="primary" disabled={busy || !password.trim()}>{busy ? 'Connecting…' : 'Connect →'}</button>
     </form>
   </main>

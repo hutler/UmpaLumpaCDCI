@@ -19,7 +19,9 @@ const exe=process.platform==='win32'?'scene.exe':'scene';
 // Exercise the previous release, upgrade and rollback in disposable installations.
 const baseline=process.env.SMELTER_UPGRADE_FROM;
 const legacy=process.env.SMELTER_UPGRADE_VERSION==='1.3.0';
-const previousVersion=legacy?'smelter 1.3.0':'smelter 1.3.1', targetVersion='smelter 1.4.0';
+const fromVersion=process.env.SMELTER_UPGRADE_VERSION??'1.4.0';
+assert(['1.3.0','1.3.1','1.4.0'].includes(fromVersion));
+const previousVersion='smelter '+fromVersion, targetVersion='smelter 1.4.1';
 let candidate,installation;
 const h=await setup(options=>{
   candidate=options.dirBin;
