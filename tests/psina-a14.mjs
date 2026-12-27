@@ -47,7 +47,8 @@ try {
       .replace('unsupported server schema 10','PSina managed data requires psina-stdio'));
     const script=suite
       .replace("await site.setMode('managed');", "await site.setMode('managed'); assert.equal(store.schema(),"+(floor+1000)+");")
-      .replace('    store.checkHistory();\n    const native=',"    await host.close(); assertFenced(store.root); host=launch(store.root);\n    store.checkHistory();\n    const native=")
+      // Wait until SQLite has finished opening the WAL before history reads.
+      .replace('    store.checkHistory();\n    const native=',"    await host.close(); assertFenced(store.root); host=launch(store.root);\n    assert.equal((await call({op:'protocol'})).protocol,1);\n    store.checkHistory();\n    const native=")
       .replace('./smelter-store.mjs',host)
       .replace("smelter:'1.2.2'",'smelter:'+JSON.stringify(version)+',protocol:1,floor:'+floor)
       .replace('store.schema(),10','store.schema(),'+(1000+floor))
