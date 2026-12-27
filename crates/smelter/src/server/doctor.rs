@@ -9,7 +9,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
 use serde::Serialize;
-use smelter_db::schema;
+use smelter_db::Mode;
 use std::{
     collections::HashSet,
     env, fs,
@@ -45,6 +45,12 @@ pub(crate) struct Options {
 struct Check {
     #[serde(skip_serializing_if = "Option::is_none")]
     schema: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_schema: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maintenance_allowed: Option<bool>,
     name: String,
     ok: bool,
     code: &'static str,
@@ -55,6 +61,9 @@ impl Check {
     fn new(name: &str, ok: bool, code: &'static str, message: &'static str) -> Self {
         Self {
             schema: None,
+            base_schema: None,
+            mode: None,
+            maintenance_allowed: None,
             name: name.into(),
             ok,
             code,
@@ -111,35 +120,104 @@ async fn certificate(dir: &Path, host: &str) -> Result<()> {
     Ok(())
 }
 
-async fn database(dir: &Path) -> Check {
-    let path = dir.join("smelter.db");
-    if matches!(path.try_exists(), Ok(false)) {
-        return Check::new(
-            "database",
-            true,
-            "not_initialized",
-            "Database will be created on first start",
-        );
-    }
-    let version = schema(&path, &dir.join("smelter.db-wal")).await;
-    let mut check = match version {
-        Ok(10) => Check::new("database", true, "ok", "Schema 10 (accelerators enabled)"),
-        Ok(9) => Check::new("database", true, "ok", "Schema 9"),
-        Ok(_) => Check::new(
-            "database",
-            true,
-            "upgrade",
-            "Earlier schema. Back up before starting the server",
-        ),
-        Err(_) => Check::new(
-            "database",
-            false,
-            "invalid_schema",
-            "Cannot read a supported Smelter database schema",
-        ),
+async fn database(dir: &Path, listen: SocketAddr) -> (Check, Option<Check>) {
+    let state = match smelter_db::inspect_directory(dir).await {
+        Ok(Some(state)) if state.schema > 0 => state,
+        Ok(_) => {
+            return (
+                Check::new(
+                    "database",
+                    true,
+                    "not_initialized",
+                    "Database will be created on first start",
+                ),
+                None,
+            );
+        }
+        Err(error) => {
+            let mut check = if let Some(legacy) = error.downcast_ref::<smelter_db::LegacyPsina>() {
+                let mut c = Check::new(
+                    "database",
+                    false,
+                    "legacy_psina",
+                    "Legacy PSina database. Stop and coordinate migration with the original adapter",
+                );
+                c.schema = Some(legacy.0);
+                c
+            } else {
+                Check::new(
+                    "database",
+                    false,
+                    "invalid_schema",
+                    "Unsupported or damaged database. Stop and verify a known good backup",
+                )
+            };
+            check.maintenance_allowed = Some(false);
+            return (check, None);
+        }
     };
-    check.schema = version.ok();
-    check
+    let mut blocked = None;
+    let (mode, mut check) = match state.mode {
+        Mode::Standalone => (
+            "standalone",
+            match state.schema {
+                10 => Check::new("database", true, "ok", "Schema 10 (accelerators enabled)"),
+                9 => Check::new("database", true, "ok", "Schema 9"),
+                _ => Check::new(
+                    "database",
+                    true,
+                    "upgrade",
+                    "Earlier schema. Back up before starting the server",
+                ),
+            },
+        ),
+        Mode::LinkedStandalone => {
+            if !listen.ip().is_loopback() {
+                blocked = Some(Check::new(
+                    "listen",
+                    false,
+                    "psina_loopback_required",
+                    "Linked standalone requires a loopback address. Use --listen 127.0.0.1:8443",
+                ));
+            }
+            (
+                "linked_standalone",
+                Check::new(
+                    "database",
+                    true,
+                    "linked_standalone",
+                    "Linked standalone. Serve on loopback only. Coordinate maintenance with PSina",
+                ),
+            )
+        }
+        Mode::Pilot | Mode::Managed => {
+            let mode = if state.mode == Mode::Pilot {
+                "pilot"
+            } else {
+                "managed"
+            };
+            blocked = Some(Check::new(
+                "listen",
+                false,
+                "psina_host_required",
+                "HTTP serve disabled. Use the trusted PSina host with psina-stdio",
+            ));
+            (
+                mode,
+                Check::new(
+                    "database",
+                    false,
+                    "psina_host_required",
+                    "Valid PSina database. Use the trusted PSina host and coordinate maintenance",
+                ),
+            )
+        }
+    };
+    check.mode = Some(mode);
+    check.schema = Some(state.schema);
+    check.base_schema = Some(state.base_schema());
+    check.maintenance_allowed = Some(state.mode == Mode::Standalone);
+    (check, blocked)
 }
 
 fn executable(path: &Path) -> bool {
@@ -169,22 +247,7 @@ fn available(program: &Path) -> bool {
 impl Options {
     pub(crate) async fn run(&self, dir: &Path, json: bool) -> Result<()> {
         let mut checks = vec![];
-        let port = match TcpListener::bind(self.listen) {
-            Ok(_) => Check::new("listen", true, "ok", "Address available"),
-            Err(e) if e.kind() == ErrorKind::AddrInUse => Check::new(
-                "listen",
-                false,
-                "port_in_use",
-                "Port already in use. Stop the other listener or change --listen",
-            ),
-            Err(_) => Check::new(
-                "listen",
-                false,
-                "bind_failed",
-                "Cannot bind the requested address",
-            ),
-        };
-        checks.push(port);
+        let mut blocked = None;
         let lock = dir.join("server.lock");
         let guard = fs::OpenOptions::new().read(true).write(true).open(&lock);
         let access = dir.is_dir()
@@ -221,7 +284,9 @@ impl Options {
                     "invalid_certificate",
                     "Check cert.pem, key.pem, validity and --host",
                 ));
-                checks.push(database(dir).await);
+                let (database, limit) = database(dir, self.listen).await;
+                blocked = limit;
+                checks.push(database);
                 checks.push(match crate::deployment::Catalog::load(dir) {
                     Ok(catalog) if catalog.targets.is_empty() => Check::new(
                         "destinations",
@@ -255,6 +320,22 @@ impl Options {
                 );
             }
         }
+        let port = blocked.unwrap_or_else(|| match TcpListener::bind(self.listen) {
+            Ok(_) => Check::new("listen", true, "ok", "Address available"),
+            Err(e) if e.kind() == ErrorKind::AddrInUse => Check::new(
+                "listen",
+                false,
+                "port_in_use",
+                "Port already in use. Stop the other listener or change --listen",
+            ),
+            Err(_) => Check::new(
+                "listen",
+                false,
+                "bind_failed",
+                "Cannot bind the requested address",
+            ),
+        });
+        checks.insert(0, port);
         for (tool, name) in [
             (Tool::Git, "git"),
             (Tool::Lode, "lode"),
@@ -294,12 +375,25 @@ impl Options {
             );
         } else {
             for c in checks {
-                println!(
+                print!(
                     "{}  {}  {}",
                     if c.ok { "OK" } else { "FAIL" },
                     c.name,
                     c.message
                 );
+                if let Some(mode) = c.mode {
+                    print!("  mode={mode}");
+                }
+                if let Some(schema) = c.schema {
+                    print!("  schema={schema}");
+                }
+                if let Some(base) = c.base_schema {
+                    print!("  base_schema={base}");
+                }
+                if let Some(allowed) = c.maintenance_allowed {
+                    print!("  maintenance_allowed={allowed}");
+                }
+                println!();
             }
         }
         ensure!(ok, "server preflight failed");

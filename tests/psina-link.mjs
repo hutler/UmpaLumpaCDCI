@@ -1,7 +1,9 @@
 // Deterministic F14 session double. No network, authority, real artifacts or identities.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {readFileSync} from 'node:fs';
+import {appendFileSync,mkdtempSync,readFileSync,readdirSync,rmSync,unlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {bindSmelterReader} from '../scripts/psina-link.mjs';
 
 const fixture = file => JSON.parse(readFileSync(new URL('../docs/integrations/'+file+'.json',import.meta.url)));
@@ -45,6 +47,55 @@ function scenario(bytes=Buffer.from('abc')) {
     }
   };
   return {reader:bindSmelterReader({...site,session}),request,session,calls,state};
+}
+
+// Mimic runs ORDER BY rowid DESC with inserts at the head. No new F14
+// operation or token is used, including the second scan before committing.
+function changingHistory(count,insert) {
+  const {request,session,state}=scenario();
+  const history=Array(count-1).fill({...row,run:'other'}).concat(state.row);
+  const offsets=[];
+  const reader=bindSmelterReader({...site,session:{
+    run(op,args) {
+      if (op!=='runs') return session.run(op,args);
+      offsets.push(args.offset);
+      const n=insert(offsets);
+      if (state.denied===op) throw Error('revoked');
+      history.unshift(...Array(n).fill({...row,run:'new'}));
+      return {total:history.length,items:history.slice(args.offset,args.offset+args.limit)};
+    }
+  }});
+  return {reader,request,state,offsets};
+}
+
+for (const count of [100,101,200,201]) {
+  for (const added of [1,101,400]) {
+    const {reader,offsets}=changingHistory(count,seen=>seen.length===2?added:0);
+    assert.deepEqual(await reader.card(card),{status:'succeeded'});
+    assert(offsets.length<=Math.ceil(count/100)+2);
+    if (count===200 && added===1) assert.deepEqual(offsets,[0,100,200]);
+  }
+}
+{
+  const {reader,request,offsets}=changingHistory(200,seen=>seen.length===4?1:0);
+  assert.deepEqual(await reader.download(request,discard),{size:3,sha256:hash('abc')});
+  assert.deepEqual(offsets,[0,100,0,100,200]);
+}
+{
+  const {reader,offsets}=changingHistory(200,seen=>seen.length===1?0:100);
+  await assert.rejects(reader.card(card),{code:'unavailable'});
+  assert.deepEqual(offsets,[0,100,200,300]);
+}
+for(const change of ['denied','attempt','pipeline']) {
+  const {reader,state,offsets}=changingHistory(200,seen=>{
+    if(seen.length===3) {
+      if(change==='denied') state.denied='runs';
+      else state.row[change]='different';
+    }
+    return seen.length===2?1:0;
+  });
+  await assert.rejects(reader.card(card),{code:'unavailable'});
+  assert.deepEqual(offsets,[0,100,200]);
 }
 
 {
@@ -101,12 +152,25 @@ for (const denied of ['runs','head','package']) {
 }
 {
   const {reader,state,request}=scenario(Buffer.alloc(9000));
-  let written=0;
-  await assert.rejects(reader.download(request,b=>{
-    written+=b.length;
-    state.denied='package';
-  }),{code:'unavailable'});
-  assert.equal(written,8192);
+  const dir=mkdtempSync(join(tmpdir(),'smelter-sink-'));
+  const partial=join(dir,'package.part');
+  try {
+    // The host owns the private sink. A rejected download has no receipt.
+    const staged=async()=>{
+      try {
+        return await reader.download(request,b=>{
+          appendFileSync(partial,b,{mode:0o600});
+          state.denied='package';
+        });
+      } catch(error) {
+        assert.equal(readFileSync(partial).length,8192);
+        unlinkSync(partial);
+        throw error;
+      }
+    };
+    await assert.rejects(staged(),{code:'unavailable'});
+    assert.deepEqual(readdirSync(dir),[]);
+  } finally {rmSync(dir,{recursive:true,force:true});}
 }
 {
   const {reader,state}=scenario();

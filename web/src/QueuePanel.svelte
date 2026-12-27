@@ -1,11 +1,11 @@
 <script lang="ts">
-  import type {client, Queue, Run} from './api.ts';
+  import {ForbiddenError, type client, type Queue, type Run} from './api.ts';
   import {poll} from './poll.ts';
   import ModulePin from './ModulePin.svelte';
 
   let {api, run}: {api: ReturnType<typeof client>; run?: Run} = $props();
   let snapshot = $state<Queue>();
-  let unavailable = $state(false);
+  let unavailable = $state('');
   const entry = $derived(snapshot?.waiting.find(item => item.run_id === run?.run_id));
   const offline = $derived(snapshot?.offline_agents ?? []);
   const noAgents = $derived(entry?.reasons.includes('no_agents'));
@@ -62,10 +62,10 @@
     // Queue diagnostics are optional and must never hold up the live log.
     const monitor = poll(2000, api.queue, result => {
       snapshot = result;
-      unavailable = false;
-    }, () => {
+      unavailable = '';
+    }, e => {
       snapshot = undefined;
-      unavailable = true;
+      unavailable = e instanceof ForbiddenError ? e.message : 'Check your connection and access. Retrying…';
     });
     return monitor.stop;
   });
@@ -73,7 +73,7 @@
 
 <div class="queue-panel">
   {#if unavailable}
-    <p role="status">Queue details unavailable. Check your connection and access. Retrying…</p>
+    <p role="status">Queue details unavailable. {unavailable}</p>
   {:else if snapshot}
     {#if run && entry}
       <div class="wait" data-testid="queue-wait">

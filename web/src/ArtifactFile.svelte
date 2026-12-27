@@ -24,9 +24,8 @@
       const blob=await verifyArtifact(file,response,signal,n=>received=n);
       signal.throwIfAborted();
       const a=document.createElement('a');
-      a.href=URL.createObjectURL(blob);
+      a.href=api.downloadUrl(blob);
       a.download=file.path.split(/[\\/]/).pop() || 'artifact.bin';
-      setTimeout(()=>URL.revokeObjectURL(a.href),60000);
       a.click();
       status='Browser verified size and SHA-256. Save requested.';
     } catch (e) {

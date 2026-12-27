@@ -196,6 +196,7 @@ export function commandText(run: Run) {
 
 export class MigrationConfirmation extends Error {}
 export class ConflictError extends Error {}
+export class ForbiddenError extends Error {}
 export class LimitError extends Error {}
 export const limitMessage = 'Three submissions reached for this snapshot or retry chain. Use a changed revision or plan, or contact the administrator.';
 export const tokenMessage = 'Token invalid or expired. Sign in with a valid token.';
@@ -204,12 +205,19 @@ export function staleReview(change: Change, head: Delivery | undefined, conflict
   return conflict || change.expected_id !== (head?.id ?? null);
 }
 
-export function client(token: string) {
+export function client(token: string, session?: {signal: AbortSignal; expired: () => void}) {
   // The list may need to resolve the same disappearing active run as the
   // detail pane. A pending point read is shared, never a cached status.
   const statuses = new Map<string,Promise<Run>>();
-  async function request<T>(path: string, method = 'GET', body?: string, signal?: AbortSignal): Promise<T> {
-    const timeout = AbortSignal.timeout(path.endsWith('/ask') ? 100000 : 30000);
+  function deadline(ms:number, cancel?:AbortSignal) {
+    const signals=[AbortSignal.timeout(ms)];
+    if (cancel) signals.push(cancel);
+    if (session) signals.push(session.signal);
+    return AbortSignal.any(signals);
+  }
+  // All reads and writes, including streamed files, share the login lifetime.
+  async function send(path:string, signal:AbortSignal, method='GET', body?:string) {
+    signal.throwIfAborted();
     const response = await fetch('/api/v1/' + path, {
       method,
       body,
@@ -219,14 +227,22 @@ export function client(token: string) {
       },
       cache: 'no-store',
       redirect: 'error',
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal,
     });
+    signal.throwIfAborted();
+    if (response.status === 401) {
+      session?.expired();
+      throw Error(tokenMessage);
+    }
     if (response.status === 403 && path.includes('/start')) {
       const reason = await response.text();
       if (reason.startsWith('project publication policy mismatch.')) throw Error(reason);
     }
-    if (response.status === 401) throw Error(tokenMessage);
-    if (response.status === 403) throw Error('Your role does not allow this action.');
+    if (response.status === 403) throw new ForbiddenError('Your role does not allow this action.');
+    return response;
+  }
+  async function request<T>(path: string, method = 'GET', body?: string, signal?: AbortSignal): Promise<T> {
+    const response = await send(path,deadline(path.endsWith('/ask') ? 100000 : 30000,signal),method,body);
     if (response.status === 429 && /\/(start|retry)(\?|$)/.test(path)) throw new LimitError(limitMessage);
     if (response.status >= 500) throw Error('Server error. Check server availability and recent runs.');
     if (response.status === 412 && path.includes('/start?')) throw new MigrationConfirmation(await response.text());
@@ -236,6 +252,19 @@ export function client(token: string) {
   }
 
   return {
+    downloadUrl(blob:Blob) {
+      const signal=session?.signal;
+      signal?.throwIfAborted();
+      const url=URL.createObjectURL(blob);
+      function release() {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort',release);
+        URL.revokeObjectURL(url);
+      }
+      const timer=setTimeout(release,60000);
+      signal?.addEventListener('abort',release,{once:true});
+      return url;
+    },
     access: () => request<Access>('access'),
     deliveries: (project: string, signal?: AbortSignal) =>
       request<Delivery[]>('channels?project=' + encodeURIComponent(project), 'GET', undefined, signal),
@@ -261,13 +290,8 @@ export function client(token: string) {
     queue: (signal?: AbortSignal) => request<Queue>('queue', 'GET', undefined, signal),
     change: (change: Change) => request<Delivery>('channels','POST',JSON.stringify(change)),
     channelFile: async (item: Delivery, cancel?:AbortSignal, progress?:(bytes:number)=>void) => {
-      const timeout=AbortSignal.timeout(7200000);
-      const signal=cancel ? AbortSignal.any([cancel,timeout]) : timeout;
-      signal.throwIfAborted();
-      const res = await fetch('/api/v1/channels/' + encodeURIComponent(item.id) + '/download', {
-        headers: {Authorization:'Bearer ' + token}, redirect:'error', cache:'no-store',
-        signal,
-      });
+      const signal=deadline(7200000,cancel);
+      const res = await send('channels/' + encodeURIComponent(item.id) + '/download',signal);
       if (!res.ok || !res.body || res.headers.get('x-smelter-sha256') !== item.sha256 ||
           res.headers.get('content-length') !== String(item.size)) {
         await res.body?.cancel().catch(()=>{});
@@ -299,18 +323,12 @@ export function client(token: string) {
     build: (name: string, publish=false, confirmMigration=false) => request<Pipeline>('projects/' + encodeURIComponent(name) + '/start?confirm_migration=' + confirmMigration + (publish ? '&confirm_publish=true' : ''), 'POST'),
     retry: (id:string, publish:boolean) => request<Pipeline>('pipelines/' + id + '/retry' + (publish ? '?confirm_publish=true' : ''), 'POST'),
     actions: (id:string, signal:AbortSignal) => request<Actions>('runs/' + id + '/actions','GET',undefined,signal),
-    artifact: (file:RunFile, signal:AbortSignal) => fetch('/api/v1/runs/' + encodeURIComponent(file.run_id) + '/artifact?path=' + encodeURIComponent(file.path),{
-      headers:{Authorization:'Bearer ' + token}, redirect:'error', cache:'no-store',
-      signal:AbortSignal.any([signal,AbortSignal.timeout(7200000)]),
-    }),
+    artifact: (file:RunFile, signal:AbortSignal) => send('runs/' + encodeURIComponent(file.run_id) + '/artifact?path=' + encodeURIComponent(file.path),deadline(7200000,signal)),
     report: (id: string) => request<Report>('runs/' + id + '/diagnostics'),
     game: (id: string) => request<GameReport>('runs/' + id + '/game'),
     screenshot: async (id: string, file: Artifact) => {
       if (file.path !== 'screen.png' || file.size > 64*1024*1024) throw Error('Invalid screenshot');
-      const res = await fetch('/api/v1/runs/' + encodeURIComponent(id) + '/artifact?path=screen.png', {
-        headers: {Authorization:'Bearer ' + token}, redirect:'error', cache:'no-store',
-        signal: AbortSignal.timeout(30000),
-      });
+      const res = await send('runs/' + encodeURIComponent(id) + '/artifact?path=screen.png',deadline(30000));
       if (!res.ok || res.headers.get('x-smelter-sha256') !== file.sha256 ||
           Number(res.headers.get('content-length')) !== file.size) throw Error('Screenshot unavailable or changed');
       const bytes = await res.arrayBuffer();

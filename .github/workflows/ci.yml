@@ -35,6 +35,14 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --workspace
+      - name: Identify tested sources and binaries
+        shell: pwsh
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          foreach ($program in 'smelter','smelter-agent','smelter-setup','smelter-game') {
+            if ($IsWindows) { $program += '.exe' }
+            Write-Host "SHA256 $program $((Get-FileHash "target/debug/$program" -Algorithm SHA256).Hash)"
+          }
       - run: node tests/psina-profile.mjs
       - name: Verify the previous Windows or Linux release for compatibility tests
         shell: pwsh
@@ -120,7 +128,7 @@ jobs:
           tar -xf $archive -C $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
           "SMELTER_V130=$dir" | Out-File $env:GITHUB_ENV -Append
-      - name: Verify 1.3.1 for the previous release upgrade
+      - name: Verify 1.3.1 for upgrade compatibility
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -139,6 +147,25 @@ jobs:
           tar -xf $archive -C $dir
           if ($LASTEXITCODE) { throw 'Extraction failed' }
           "SMELTER_V131=$dir" | Out-File $env:GITHUB_ENV -Append
+      - name: Verify 1.4.0 for the previous release upgrade
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($IsWindows) {
+            $file = 'Smelter-1.4.0-windows-x64.zip'
+            $hash = 'e01ad856ce758f337d9b34dcbcb9523f7b324d74160223dafa7f14ba714f2146'
+          } else {
+            $file = 'Smelter-1.4.0-linux-x64.tar.gz'
+            $hash = '62ae6b1556c1a59bff910ce383c252ce8ed95b9b6fd355708466a17674496b6c'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'smelter-140'
+          $archive = Join-Path $env:RUNNER_TEMP $file
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Invoke-WebRequest "https://github.com/hutler/UmpaLumpaCDCI/releases/download/v1.4.0/$file" -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected 1.4.0 archive' }
+          tar -xf $archive -C $dir
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          "SMELTER_V140=$dir" | Out-File $env:GITHUB_ENV -Append
       - run: node tests/extensions.mjs
       - run: node tests/sdk-author.mjs
       - run: node tests/m8-refresh.mjs
@@ -163,6 +190,8 @@ jobs:
           }
           node tests/browser-stabilization.mjs
           if ($LASTEXITCODE) { throw 'Queue browser test failed' }
+          node tests/browser-session.mjs
+          if ($LASTEXITCODE) { throw 'Session browser test failed' }
           node tests/m9.mjs
           if ($LASTEXITCODE) { throw 'Accelerator test failed' }
           node tests/migration.mjs
@@ -177,6 +206,7 @@ jobs:
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
       - run: node tests/doctor.mjs
+      - run: node tests/psina-maintenance.mjs
       - run: node tests/agent-ops.mjs
       - name: Test QA delivery and offline SteamPipe publisher
         run: node tests/m5.mjs
@@ -233,3 +263,10 @@ jobs:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
           SMELTER_TEST_IMAGE: ''
           SMELTER_UPGRADE_FROM: ${{ env.SMELTER_V131 }}
+          SMELTER_UPGRADE_VERSION: '1.3.1'
+      - name: Verify three installed roles through 1.4.0 upgrade and rollback
+        run: node tests/m6.mjs
+        env:
+          CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
+          SMELTER_TEST_IMAGE: ''
+          SMELTER_UPGRADE_FROM: ${{ env.SMELTER_V140 }}

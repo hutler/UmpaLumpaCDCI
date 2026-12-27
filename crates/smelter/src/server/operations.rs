@@ -324,9 +324,15 @@ async fn validate(data: &Path, files: &Inventory) -> Result<()> {
     Ok(())
 }
 
+async fn preflight(data: &Path) -> Result<()> {
+    smelter_db::switchable_schema(&data.join("smelter.db"), &data.join("smelter.db-wal")).await?;
+    Ok(())
+}
+
 pub(crate) async fn backup(data: &Path, out: &Path, limit: Option<u64>) -> Result<Value> {
     let _lock = lock_data(data)?;
     rotation_complete(data)?;
+    preflight(data).await?;
     let tmp = stage(data, out)?;
     let copy = tmp.path().join("data");
     fs::create_dir(&copy)?;
@@ -369,6 +375,19 @@ pub(crate) async fn backup(data: &Path, out: &Path, limit: Option<u64>) -> Resul
 }
 
 // Revoke agent identities without deleting history or breaking run FK links.
+pub(super) async fn revoke_workers(db: &mut SqliteConnection) -> Result<(u64, u64)> {
+    let enrollments = sqlx::query("DELETE FROM enrollments")
+        .execute(&mut *db)
+        .await?
+        .rows_affected();
+    let agents =
+        sqlx::query("UPDATE agents SET digest='revoked:' || id WHERE digest NOT LIKE 'revoked:%'")
+            .execute(db)
+            .await?
+            .rows_affected();
+    Ok((agents, enrollments))
+}
+
 // Role files are replaced individually, never truncated in place.
 async fn revoke(data: &Path, restoring: bool) -> Result<Value> {
     let mut db = database(data).await?;
@@ -410,15 +429,7 @@ async fn revoke(data: &Path, restoring: bool) -> Result<Value> {
             .rows_affected();
         }
     }
-    let enrollments = sqlx::query("DELETE FROM enrollments")
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    let agents =
-        sqlx::query("UPDATE agents SET digest='revoked:' || id WHERE digest NOT LIKE 'revoked:%'")
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+    let (agents, enrollments) = revoke_workers(&mut tx).await?;
     let mut staged = vec![];
     for name in ROLE_TOKENS {
         let mut token = NamedTempFile::new_in(data).map_err(temp_error)?;
@@ -450,10 +461,7 @@ async fn revoke(data: &Path, restoring: bool) -> Result<Value> {
 
 pub(crate) async fn rotate(data: &Path) -> Result<Value> {
     let _lock = lock_data(data)?;
-    ensure!(
-        !smelter_db::check_directory(data, false).await?,
-        "PSina data requires coordinated token rotation"
-    );
+    preflight(data).await?;
     revoke(data, false).await
 }
 

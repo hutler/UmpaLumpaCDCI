@@ -1,4 +1,4 @@
-# Приёмка Smelter 1.4.0
+# Приёмка Smelter 1.4.1
 
 Проверяйте [ускорители сборки](uba.md) на отдельном стенде после проверки штатного обновления и отката. При проверке M9 команда `node tests/m9.mjs` с переменной `SMELTER_M9_FROM` проверяет совместимость с 1.2.2 на одноразовых данных. Реальная удалённая компиляция требует второго узла и авторизованного Horde.
 
@@ -38,15 +38,15 @@ $env:SMELTER_TEST_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe'
 node tests/m6.mjs --bin-dir C:\SmelterRelease
 ```
 
-Для проверки обновления с 1.3.1 и отката распакуйте оба проверенных
+Для проверки обновления с 1.4.0 и отката распакуйте оба проверенных
 архива одного издателя в отдельные каталоги. В том же сеансе PowerShell
-оставьте ключ и хеш установщика 1.4.0, добавьте путь к пакету 1.3.1 и хеш
+оставьте ключ и хеш установщика 1.4.1, добавьте путь к пакету 1.4.0 и хеш
 его установщика. Запускайте без `SMELTER_TEST_IMAGE`. Тест создаёт
 временные установки сервера, агента и издателя.
 
 ```powershell
 $env:SMELTER_UPGRADE_FROM = 'C:\SmelterPrevious'
-$env:SMELTER_PREVIOUS_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe 1.3.1'
+$env:SMELTER_PREVIOUS_SETUP_SHA256 = Read-Host 'SHA-256 smelter-setup.exe 1.4.0'
 try { node tests/m6.mjs --bin-dir C:\SmelterRelease }
 finally { Remove-Item Env:SMELTER_UPGRADE_FROM, Env:SMELTER_PREVIOUS_SETUP_SHA256 }
 ```

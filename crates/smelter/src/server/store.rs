@@ -107,7 +107,8 @@ impl Store {
     }
 
     pub(super) async fn open_psina(dir: &Path) -> Result<Self> {
-        smelter_db::check_directory(dir, true).await?;
+        // psina::serve has already inspected the cold WAL before loading
+        // credentials. Recheck the live transaction in open_inner.
         Self::open_inner(dir, true).await
     }
 
@@ -123,10 +124,13 @@ impl Store {
             .connect_with(options)
             .await?;
         let mut tx = pool.begin().await?;
-        smelter_db::check_open(&mut tx, bridge).await?;
+        let linked = smelter_db::check_open(&mut tx, bridge).await?;
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
+        if linked && matches!(version, 9 | 10) {
+            super::psina::return_to_local(&mut tx, false).await?;
+        }
         if version == 0 {
             sqlx::raw_sql(include_str!("001_initial.sql"))
                 .execute(&mut *tx)

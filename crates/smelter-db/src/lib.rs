@@ -4,7 +4,10 @@ use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{fs, path::Path};
 
 mod psina;
-pub use psina::{check_directory, check_open, ensure_unlinked, init_psina, switch_mode};
+pub use psina::{
+    Catalogue, LegacyPsina, MaintenanceDenied, Mode, check_directory, check_open, ensure_unlinked,
+    init_psina, inspect_directory, switch_mode,
+};
 
 /// Caller holds the maintenance lock. Close the connection before dropping
 /// the returned staging guard, particularly on Windows.
@@ -58,21 +61,28 @@ pub async fn switchable_schema(path: &Path, wal: &Path) -> Result<i64> {
 
 async fn inspect(path: &Path, wal: &Path, switching: bool) -> Result<i64> {
     let (mut db, _stage) = snapshot(path, wal).await?;
-    if switching {
-        ensure_unlinked(&mut db).await?;
-    } else {
+    let result = async {
+        if switching {
+            ensure_unlinked(&mut db).await?;
+        }
         check_open(&mut db, false).await?;
+        let version = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await?;
+        ensure!((1..=10).contains(&version), "unsupported schema");
+        Ok(version)
     }
-    let version = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&mut db)
-        .await?;
-    ensure!((1..=10).contains(&version), "unsupported schema");
+    .await;
+    db.close().await?;
+    result
+}
+
+async fn check_core(db: &mut SqliteConnection) -> Result<()> {
     sqlx::query("SELECT run_id,status FROM runs LIMIT 0")
-        .execute(&mut db)
+        .execute(&mut *db)
         .await?;
     sqlx::query("SELECT id,digest FROM agents LIMIT 0")
-        .execute(&mut db)
+        .execute(db)
         .await?;
-    db.close().await?;
-    Ok(version)
+    Ok(())
 }

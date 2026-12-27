@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {type client,type Deployments,type Delivery,type TargetState} from './api.ts';
+  import {ForbiddenError,type client,type Deployments,type Delivery,type TargetState} from './api.ts';
   import {poll} from './poll.ts';
   import {command,describe,eligible,reasons} from './deploy.ts';
   import DeploymentHistory from './DeploymentHistory.svelte';
@@ -30,7 +30,13 @@
       now=Date.now();
       snapshot=data;
       offline=false;
-    },()=>offline=true);
+    },e=>{
+      if (e instanceof ForbiddenError) {
+        pending=snapshot=undefined;
+        selected=[];
+      }
+      offline=true;
+    });
     return monitor.stop;
   });
   async function approve(){

@@ -61,6 +61,19 @@ pub(super) struct Access {
 struct Registry {
     projects: Vec<Project>,
 }
+
+/// Read the registry without loading or creating any role credentials.
+/// YAML and source resolution remain the job of check-projects.
+pub(crate) fn registry_names(bytes: &[u8]) -> Option<std::collections::HashSet<String>> {
+    let registry: Registry = serde_json::from_slice(bytes).ok()?;
+    let mut names = std::collections::HashSet::new();
+    for p in registry.projects {
+        if !crate::config::identifier(&p.name) || !names.insert(p.name) {
+            return None;
+        }
+    }
+    Some(names)
+}
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Project {
