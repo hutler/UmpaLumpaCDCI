@@ -18,7 +18,7 @@ async function read(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 const actions=new Set(['head','package','runs','log','diagnostics','report','retry','start','cancel','publish']);
-export async function portal({site,redirectUri,cert,key,listen='127.0.0.1',accounts}) {
+export async function portal({site,redirectUri,cert,key,listen='127.0.0.1',accounts,routes}) {
   const redirect=new URL(redirectUri);
   const {origin}=redirect;
   check(redirect.protocol==='https:' && redirect.href===origin+'/callback');
@@ -93,7 +93,7 @@ export async function portal({site,redirectUri,cert,key,listen='127.0.0.1',accou
     if(url.pathname==='/select') {
       const current=await user.select(input.project);
       session.current=current;
-        return json({...current,local_project:projects.get(current.project)});
+      return json({...current,local_project:projects.get(current.project)});
     }
     const {epoch,op,args}=input;
     check(url.pathname==='/action' && epoch && epoch===session.current?.epoch);
@@ -101,7 +101,9 @@ export async function portal({site,redirectUri,cert,key,listen='127.0.0.1',accou
       const projectId=session.current.project;
       const reader=bindSmelterReader({installationId:site.installation,projectId,localProject:projects.get(projectId),
         session:{run:(op,args)=>user.run(epoch,op,args)}});
-      return json(await reader.card(args));
+      const card=await reader.card(args);
+      check(epoch===session.current?.epoch && user.active());
+      return json({...card,source:routes?.sourceURL(args)});
     }
     check(actions.has(op));
     const data=await user.run(epoch,op,args);
@@ -134,22 +136,23 @@ body{background:#121621;color:#f7f3e7;font:16px system-ui;max-width:70rem;margin
 h1{color:#ffbd61}button,select,a{font:inherit;padding:.6rem;margin:.25rem;color:#79e0ce;background:#232c3d;border:1px solid #495769;border-radius:.3rem}
 button,a{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}button:hover{border-color:#ffbd61}
 </style><h1>Smelter · PSina</h1><a href="/login">Войти через PSina</a>
-<main hidden><select aria-label="Проект"></select><button id="refresh">Сборки</button><button id="qa">Канал QA</button>
-<button id="start">Запустить</button><button id="logout">Выйти</button><section></section><pre></pre></main>
+<main hidden><p id="role"></p><select aria-label="Проект"></select><button id="refresh">Сборки</button><button id="qa" hidden>Канал QA</button>
+<button id="start" hidden>Запустить</button><button id="logout">Выйти</button><section></section><aside></aside><pre></pre></main>
 <script nonce="${nonce}">(${browser.toString()})()</script></html>`;
 }
 
 async function browser() {
   const $=q=>document.querySelector(q);
   const output=$('pre'),rows=$('section'),project=$('select');
-  let session,epoch,revision=0,preview,localProject;
+  let session,epoch,revision=0,preview,localProject,actions=[];
   const fragment=location.hash.slice(1);
   if(fragment) history.replaceState(null,'','/');
   if(fragment.startsWith('build=') && fragment.length<2048)
     sessionStorage.setItem('smelter-ref',fragment.slice(6));
-  function clear(){revision++;preview=null;output.textContent='';rows.replaceChildren();}
+  function clear(){revision++;preview=null;output.textContent='';rows.replaceChildren();$('aside').replaceChildren();}
   function reset(){
     clear();epoch=null;session=null;project.replaceChildren();$('main').hidden=true;$('a').hidden=false;
+    $('#role').textContent='';$('#start').hidden=$('#qa').hidden=true;
   }
   window.onpagehide=()=>{if(session) sessionStorage.removeItem('smelter-ref');reset();};
   window.onpageshow=e=>{if(e.persisted) location.reload();};
@@ -170,6 +173,7 @@ async function browser() {
     const b=document.createElement('button');
     b.textContent=label;b.onclick=async()=>{
       const active=++revision;
+      $('aside').replaceChildren();
       if(!keep) preview=null;
       output.textContent='';b.disabled=true;
       try{await fn();}catch{if(active===revision) reset();}finally{b.disabled=false;}
@@ -194,7 +198,7 @@ async function browser() {
         link.target='_blank';link.rel='noopener noreferrer';
         rows.append(link);
         button('Отчёт',async()=>show(await action('report',{run,attempt})));
-        button('Журнал',async()=>{
+        if(actions.includes('logs.read')) button('Журнал',async()=>{
           preview={op:'log',args:{run,attempt,offset:0}};
           output.textContent='';
           const decoder=new TextDecoder();
@@ -214,8 +218,14 @@ async function browser() {
     if(offset+items.length<total) button('Дальше',()=>list(offset+30));
   }
   async function card(ref) {
-    const result=await action('card',ref);
+    const {source,...result}=await action('card',ref);
     const times=await action('diagnostics',{run:ref.run_id,attempt:ref.attempt_id});
+    preview={op:'card',args:ref};
+    if(source) {
+      const a=document.createElement('a');
+      a.textContent='Открыть ревизию в Lode';a.rel='noopener noreferrer';a.href=source;
+      $('aside').replaceChildren(a);
+    }
     show({...ref,...result,...times});
   }
   async function download(head) {
@@ -238,9 +248,14 @@ async function browser() {
   }
   async function select() {
     clear();epoch=null;
+    $('#start').hidden=$('#qa').hidden=true;$('#role').textContent='';
     const selected=await fetchJSON('/select',{project:project.value});
     if(selected.project!==project.value) throw Error();
     epoch=selected.epoch;
+    actions=selected.actions;
+    $('#role').textContent=selected.mode+' · '+(selected.role==='operator'?'Оператор':'Читатель');
+    $('#start').hidden=!actions.includes('build.start');
+    $('#qa').hidden=!actions.includes('channel.package');
     localProject=selected.local_project;
     await list();
   }
@@ -268,6 +283,7 @@ async function browser() {
       }catch{if(active===revision) reset();}
     };
     $('#start').onclick=async e=>{
+      clear();
       e.target.disabled=true;
       try{show(await action('start',{request_id:crypto.randomUUID()}));}
       catch{reset();}finally{e.target.disabled=false;}

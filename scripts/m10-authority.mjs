@@ -166,7 +166,10 @@ export function createAuthority({installation,call,rp,client,bridge,post,policy,
       s.member=member;
       s.verify=verify;
       sessionsByOrigin.set(id,s);
-      return {project,epoch:id};
+      const actions=[...new Set(scoped.state().assignments.filter(a=>a.project_id===project &&
+        (a.operation!=='channel.package' || a.object_id==='qa') &&
+        Date.parse(a.expires_at)>Date.now()).map(a=>a.operation))];
+      return {project,epoch:id,mode:'managed',role:actions.includes('build.start')?'operator':'reader',actions};
     }
     function run(epoch,op,args) {
       current(s);

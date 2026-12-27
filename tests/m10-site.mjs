@@ -29,7 +29,10 @@ const {exchange}=await load('scripts/account-lab.mjs');
 const {createClient}=await load('examples/oidc/client.mjs');
 const {Adapter,createTransport}=await load('examples/adapter/client.mjs');
 const {bridge}=await load('adapters/smelter/bridge.mjs');
-await withProduct(async({lab,db,owner,artists,product})=>{
+const joint=!baseline && process.env.SMELTER_M10_JOINT==='1';
+// Restart the disposable issuer at its original HTTPS and mTLS addresses.
+if(joint) process.env.PSINA_MAINTENANCE='1';
+await withProduct(async({lab,db,owner,artists,product,connect})=>{
   const root=join(db.root,'installed'),setup=bin('smelter-setup');
   const pkg=mkdtempSync(join(db.root,'package-'));
   for(const name of ['smelter','smelter-agent','smelter-game','smelter-setup'])
@@ -60,6 +63,8 @@ await withProduct(async({lab,db,owner,artists,product})=>{
   const rp=await createClient({issuer:lab.base,clientId,clientSecret,redirectUri,ca:lab.ca});
   const accounts=[{subject,local_id,memberships:['tide','other'].map(project_id=>({
     project_id,local_project:project_id,rights:matrix.human,channels:['qa','release-candidate']}))}];
+  if(joint) accounts.push({subject:artists.b.id,local_id:'viewer',memberships:[
+    {project_id:'tide',local_project:'tide',rights:['runs.read'],channels:[]}]});
   const config=join(db.root,'operator.json'),secret=join(db.root,'secret');
   const pem=k=>join(db.root,'tls',k+'.pem');
   writeFileSync(secret,clientSecret,{mode:0o600});
@@ -87,11 +92,11 @@ await withProduct(async({lab,db,owner,artists,product})=>{
   const log={...read,operation:'logs.read'};
   const publish={...read,operation:'build.publish'};
   const candidate={...qa,object_id:'release-candidate'};
-  async function grant(project,target) {
+  async function grant(project,target,principal=subject) {
     const profile=randomUUID(),rules=[{...target,product:'smelter',installation_id:installation,days:2}];
     const {version}=await access(owner,'publish',{project,profile,expected:0,rules});
     const expires=new Date(Date.now()+86400000).toISOString();
-    const batch=await access(owner,'draft',{project,profile,version,subject,teams:[],expires});
+    const batch=await access(owner,'draft',{project,profile,version,subject:principal,teams:[],expires});
     let [row]=batch.requests;
     for(const [actor,action] of [[owner,'submit'],[owner,'lead'],[product,'owner']])
       row=await access(actor,action,{id:row.id,expected:row.version});
@@ -137,6 +142,13 @@ await withProduct(async({lab,db,owner,artists,product})=>{
     linkHost({...link,action:'prove',challenge});
     await admin('consent',{id,local_id,accept:true},artists.a);
     linkHost({...link,action:'activate',receipt_id:randomUUID()});
+    if(joint) {
+      const {id,challenge}=await admin('begin-link',{},artists.b);
+      const viewer={id,local_id:'viewer',subject:artists.b.id,confirmed:true};
+      linkHost({...viewer,action:'prove',challenge});
+      await admin('consent',{id,local_id:'viewer',accept:true},artists.b);
+      linkHost({...viewer,action:'activate',receipt_id:randomUUID()});
+    }
     const checkHost=()=>JSON.parse(run(process.execPath,cli,config,'status'));
     if(!baseline) assert.equal(checkHost().result.ready,false);
     await open();
@@ -161,6 +173,13 @@ await withProduct(async({lab,db,owner,artists,product})=>{
     await grant('tide',publish);
     await grant('other',{...read,object_id:'other'});
     await assert.rejects(login(artists.b));
+    const viewerId=joint && await grant('tide',read,artists.b.id);
+    async function revokeViewer() {
+      const {requests}=await access(owner,'matrix',{project:'tide',subject:artists.b.id});
+      const row=requests.find(r=>r.id===viewerId);
+      assert.equal(row.status,'confirmed');
+      await access(owner,'revoke',{id:viewerId,expected:row.version});
+    }
     const a=await site.authority.start();
     const other=lab.command('oidc-client','web',redirectUri,new URL('/other',redirectUri).href);
     const foreign=await createClient({issuer:lab.base,redirectUri,ca:lab.ca,
@@ -194,9 +213,10 @@ await withProduct(async({lab,db,owner,artists,product})=>{
     await assert.rejects(session.run(epoch,'package',{channel:'qa',run:old.run,attempt:old.attempt,
       event:old.event,sha256:old.sha256,offset:0}));
     assert.ok(runs.items.some(i=>i.run===head.run));
+    let built;
     if(!baseline) {
       const {signerFromKey}=await load('examples/adapter/proof.mjs');
-      await grants({site,tide,call:host.call,owner,signerFromKey,session,epoch,binary:bin('smelter'),data,root:db.root,head,
+      built=await grants({site,tide,call:host.call,owner,signerFromKey,session,epoch,binary:bin('smelter'),data,root:db.root,head,
         pipeline_id:runs.items.find(i=>i.run===head.run).pipeline});
     }
     await assert.rejects(session.run(epoch,'head',{channel:'unregistered'}));
@@ -227,6 +247,15 @@ await withProduct(async({lab,db,owner,artists,product})=>{
     assert.equal(live.active(),false);
     offline=false;
     await site.sync();
+    if(joint) {
+      assert.ok(tide && built && process.env.SMELTER_PLAYWRIGHT);
+      const {jointCheck}=await import('./m10-joint.mjs');
+      const poll=setInterval(()=>site.sync().catch(()=>{}),1500);
+      try {
+        await jointCheck({connect,lab,db,artists,psina,site,accounts,binding,tls,built,revokeViewer});
+      } finally {clearInterval(poll);}
+      await site.sync();
+    }
     const fresh=await login();
     const next=await fresh.select('tide');
     const row=(await access(owner,'matrix',{project:'tide',subject})).requests.find(r=>r.id===readId);

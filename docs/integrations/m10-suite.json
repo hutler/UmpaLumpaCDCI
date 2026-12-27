@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "issuer": "https://accounts.example.org",
+  "installations": [
+    {
+      "product": "smelter",
+      "instance": "smelter",
+      "installation_id": "smelter",
+      "origin": "https://smelter.example.org",
+      "client_id": "sample-smelter",
+      "adapter_version": "1.0",
+      "product_version": "1.4.1",
+      "contract_version": 1,
+      "capability_version": 1,
+      "capabilities": [
+        "runs.read"
+      ],
+      "projects": [
+        {
+          "project_id": "tide",
+          "local_project": "tide"
+        }
+      ]
+    },
+    {
+      "product": "shnir",
+      "instance": "shnir",
+      "installation_id": "shnir-tide",
+      "origin": "https://shnir.example.org",
+      "client_id": "sample-shnir",
+      "adapter_version": "1.0",
+      "product_version": "1.0.0-rc.2",
+      "contract_version": 1,
+      "capability_version": 1,
+      "capabilities": [
+        "detail.read"
+      ],
+      "projects": [
+        {
+          "project_id": "tide",
+          "local_project": "tide"
+        }
+      ]
+    },
+    {
+      "product": "lode",
+      "instance": "lode",
+      "installation_id": "lode-sq",
+      "origin": "https://lode.example.org",
+      "client_id": "sample-lode",
+      "adapter_version": "1.0+psina.740450a4",
+      "product_version": "0.5.4",
+      "contract_version": 1,
+      "capability_version": 1,
+      "capabilities": [
+        "revision.read"
+      ],
+      "projects": [
+        {
+          "project_id": "tide",
+          "local_project": "game",
+          "depot": "game",
+          "depot_id": 17
+        }
+      ]
+    }
+  ]
+}

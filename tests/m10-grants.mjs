@@ -120,4 +120,5 @@ export async function grants({site,call,owner,signerFromKey,session,epoch,binary
     assert.equal(readdirSync(directory).length,2);
     console.log('delivery.send: successful, ambiguous, restart, reconciliation and duplicate OK');
   } finally {publisher.close();}
+  return built;
 }

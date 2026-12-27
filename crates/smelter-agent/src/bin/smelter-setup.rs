@@ -112,6 +112,10 @@ const REQUIRED_HOST: &[&str] = &[
     "m10-worker.mjs",
     "m10-publisher.mjs",
     "m10-machine.mjs",
+    "m10-navigation.mjs",
+    "m10-peer.mjs",
+    "m10-lode.mjs",
+    "m10-shnir.mjs",
 ];
 
 impl Manifest {

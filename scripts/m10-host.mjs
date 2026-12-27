@@ -7,6 +7,7 @@ import {createInterface} from 'node:readline';
 import {openSmelterHost} from './psina-host.mjs';
 import {connectSite} from './m10-site.mjs';
 import {portal} from './m10-portal.mjs';
+import {navigation} from './m10-navigation.mjs';
 import {requireAccess as check} from './m10-authority.mjs';
 import {machine,reconcile} from './m10-machine.mjs';
 import {openPublisher} from './m10-publisher.mjs';
@@ -37,6 +38,7 @@ async function main() {
     const status=await site.sync();
     check(status.ready);
     http=await portal({site,redirectUri,accounts,listen:config.listen,
+      routes:config.navigation && navigation(config.navigation,config),
       key:readFileSync(config.webKey),cert:readFileSync(config.webCert)});
     timer=setInterval(()=>site.sync().catch(error),1500);
     emit({ok:true,status});

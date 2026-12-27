@@ -95,7 +95,8 @@ function seal(key, root) {
   }
   if(existsSync(scripts)) {
     if(!lstatSync(scripts).isDirectory()) throw Error('Expected scripts directory');
-    const names=new Set(['psina-host.mjs','psina-link.mjs','m10-mode.mjs','m10-authority.mjs','m10-site.mjs','m10-portal.mjs','m10-host.mjs','m10-worker.mjs','m10-publisher.mjs','m10-machine.mjs']);
+    const names=new Set(['psina-host.mjs','psina-link.mjs','m10-mode.mjs','m10-authority.mjs','m10-site.mjs','m10-portal.mjs','m10-host.mjs','m10-worker.mjs','m10-publisher.mjs','m10-machine.mjs',
+      'm10-navigation.mjs','m10-peer.mjs','m10-lode.mjs','m10-shnir.mjs']);
     for (const name of readdirSync(scripts)) if(/^m10-[a-z-]+\.mjs$/.test(name)) names.add(name);
     for (const name of names) {
       const path=join(scripts,name);
