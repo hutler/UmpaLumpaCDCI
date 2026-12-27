@@ -3,12 +3,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
 use smelter_protocol::{Capabilities, Registered, Run, Token};
 mod contacts;
 mod pipelines;
+#[cfg(test)]
+mod psina_tests;
 pub(super) use pipelines::{
     Dispatch, MigrationDenied, accelerator_match, compatible, extension_support, supports,
 };
@@ -101,6 +103,15 @@ fn run(row: SqliteRow, project: Option<String>) -> Result<Run> {
 
 impl Store {
     pub(super) async fn open(dir: &Path) -> Result<Self> {
+        Self::open_inner(dir, false).await
+    }
+
+    pub(super) async fn open_psina(dir: &Path) -> Result<Self> {
+        smelter_db::check_directory(dir, true).await?;
+        Self::open_inner(dir, true).await
+    }
+
+    async fn open_inner(dir: &Path, bridge: bool) -> Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(dir.join("smelter.db"))
             .create_if_missing(true)
@@ -112,10 +123,10 @@ impl Store {
             .connect_with(options)
             .await?;
         let mut tx = pool.begin().await?;
+        smelter_db::check_open(&mut tx, bridge).await?;
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        ensure!(version <= 10, "unsupported server schema {version}");
         if version == 0 {
             sqlx::raw_sql(include_str!("001_initial.sql"))
                 .execute(&mut *tx)

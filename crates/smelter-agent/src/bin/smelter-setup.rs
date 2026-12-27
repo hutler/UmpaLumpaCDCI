@@ -305,7 +305,7 @@ fn check_server(data: &Path, target: &Manifest) -> Result<()> {
     let version = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(smelter_db::schema(&path, &wal))
+        .block_on(smelter_db::switchable_schema(&path, &wal))
         .context("cannot verify stopped server database; run doctor before switching")?;
     if version == 10 {
         ensure!(

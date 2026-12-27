@@ -23,6 +23,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
       - run: node tests/fixtures/check.mjs
+      - run: node tests/psina-link.mjs
       - run: npm --prefix sdk ci --ignore-scripts
       - run: npm --prefix sdk test
       - run: node docs/extensions/v1/check.mjs
@@ -34,6 +35,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --workspace
+      - run: node tests/psina-profile.mjs
       - name: Verify the previous Windows or Linux release for compatibility tests
         shell: pwsh
         run: |
@@ -166,33 +168,7 @@ jobs:
         env:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
       - run: node tests/m1.mjs
-      - name: Fetch and verify isolated Lode binaries
-        shell: pwsh
-        run: |
-          $version = '0.5.4'
-          if ($IsWindows) {
-            $base = "lode-$version-x86_64-pc-windows-msvc"
-            $file = "$base.zip"
-            $hash = '8b281c24cdfb442818572a5b3ce84c5e3a39cb5497ca5dbc81c3700ec038242d'
-            $suffix = '.exe'
-          } else {
-            $base = "lode-$version-x86_64-unknown-linux-musl"
-            $file = "$base.tar.gz"
-            $hash = '3561b8c013731856e018b83fc24d43f92b2c57bdcfd31fe0e779aefe68ac5968'
-            $suffix = ''
-          }
-          $archive = Join-Path $env:RUNNER_TEMP $file
-          Invoke-WebRequest "https://github.com/hutler/Lode/releases/download/lode-v$version/$file" -OutFile $archive -MaximumRetryCount 3
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Lode checksum mismatch' }
-          tar -xf $archive -C $env:RUNNER_TEMP "$base/lode$suffix" "$base/loded$suffix"
-          if ($LASTEXITCODE) { throw 'Lode extraction failed' }
-          $bin = Join-Path $env:RUNNER_TEMP $base
-          foreach ($tool in 'lode', 'loded') {
-            $actual = & (Join-Path $bin "$tool$suffix") --version
-            if ($LASTEXITCODE -or $actual -ne "$tool $version") { throw "Unexpected $tool version" }
-            Write-Output $actual
-          }
-          $bin | Out-File $env:GITHUB_PATH -Append
+      - uses: ./.github/actions/lode
       - run: node tests/agent-package.mjs --bin-dir target/debug --previous-dir "${{ env.SMELTER_V130 }}"
       - name: Exercise Windows source and install tests with a deep TEMP
         if: runner.os == 'Windows'

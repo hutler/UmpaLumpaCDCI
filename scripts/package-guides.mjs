@@ -15,7 +15,7 @@ const windows = release.platform === 'windows-x86_64'
 const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean)
 const template = 'docs/agents/AGENTS.md'
 const destination = file => file === template ? 'AGENTS.md' : file
-const bundled = file => /^(README\.md$|LICENSE$|docs\/|examples\/|scripts\/sign-release\.mjs$|sdk\/)/.test(file)
+const bundled = file => /^(README\.md$|LICENSE$|docs\/|examples\/|scripts\/(sign-release|psina-host|psina-link)\.mjs$|sdk\/)/.test(file)
 const contains = path => file => file === path || file.startsWith(path + '/')
 const write = (name, text) => writeFileSync(join(out, name), text, { flag: 'wx' })
 
@@ -57,6 +57,7 @@ write('START.txt', `Smelter ${version} • ${windows ? 'Windows x64 • PowerShe
 Руководство пользователя находится в docs/user-guide.md.
 Диагностика, роли и MCP описаны в docs/diagnostics.md и docs/automation.md.
 
+Для пилота PSina сначала прочтите docs/integrations/psina.md. Не открывайте старый каталог PSina штатным сервером.
 Перед обновлением остановите роли и сохраните данные по docs/agents/administration.md.
 Для восстановления используйте docs/agents/disaster-recovery.md.
 Перед первым планом с расширениями сохраните копию для возврата к 1.0.6.

@@ -1,0 +1,59 @@
+name: Smelter PSina and Tide
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: smelt
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hutler/PSina
+          ref: 6d813f77055237942dd6a4f6346d32f5f1a4780e
+          path: psina
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hutler/Shnir
+          ref: 3053f8f852f09fd8af3afb7329cdc748fbb478cc
+          path: shnir
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: ./smelt/.github/actions/lode
+      - name: Build pinned peers and Smelter
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          git -C psina rev-parse HEAD
+          git -C shnir rev-parse HEAD
+          git -C smelt rev-parse HEAD
+          (cd psina && npm ci --no-audit --no-fund --ignore-scripts && cargo build --locked --example lab-cert --bin psina)
+          (cd smelt && npm --prefix web ci && npm --prefix web run build && cargo build --locked --workspace)
+          (cd shnir && npm --prefix web ci && npm --prefix web run build && cargo build --locked -p shnir)
+      - name: PSina A14 on original schemas 9 and 10
+        run: node smelt/tests/psina-a14.mjs psina
+      - name: Verify the exact Tide attempt with PSina after Lode HEAD advances
+        env:
+          SHNIR_ROOT: ${{ github.workspace }}/shnir
+        run: node smelt/tests/psina-suite.mjs psina

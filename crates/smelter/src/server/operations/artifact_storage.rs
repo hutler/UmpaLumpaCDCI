@@ -35,6 +35,7 @@ pub(crate) async fn artifact_storage(
     }
     let (mut db, _staging) = smelter_db::snapshot(&path, &wal).await?;
     let rows = async {
+        smelter_db::ensure_unlinked(&mut db).await?;
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut db)
             .await?;

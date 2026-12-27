@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "installation_id": "ci-a",
+  "project_id": "tide",
+  "local_project": "Tide",
+  "pipeline_id": "22222222-2222-4222-8222-222222222222",
+  "run_id": "33333333-3333-4333-8333-333333333333",
+  "attempt_id": "44444444-4444-4444-8444-444444444444",
+  "artifact": {
+    "path": "Tide.zip",
+    "size": 3,
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  },
+  "channel": {
+    "name": "qa",
+    "assignment_id": "55555555-5555-4555-8555-555555555555"
+  }
+}

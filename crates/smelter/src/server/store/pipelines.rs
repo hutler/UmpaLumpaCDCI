@@ -305,20 +305,23 @@ impl Store {
             // database it can no longer read, even after this attempt finishes.
             // Check the resolved plan and the schema on the single writer in
             // this transaction. A project may have changed since validation.
-            if sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
                 .fetch_one(&mut *tx)
-                .await?
-                < 10
-            {
+                .await?;
+            if matches!(version, 9 | 1009) {
                 if self.block_accelerator_migration {
                     return Err(MigrationDenied::Blocked.into());
                 }
                 if !allow_migration {
                     return Err(MigrationDenied::Confirm.into());
                 }
-                sqlx::query("PRAGMA user_version=10")
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(if version == 1009 {
+                    "PRAGMA user_version=1010"
+                } else {
+                    "PRAGMA user_version=10"
+                })
+                .execute(&mut *tx)
+                .await?;
             }
         }
         sqlx::query("INSERT INTO pipelines(pipeline_id,plan,created_at,project) VALUES (?,?,?,?)")

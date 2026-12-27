@@ -14,6 +14,7 @@ mod log_timing;
 mod maintenance;
 pub(crate) mod operations;
 pub(crate) mod projects;
+pub(crate) mod psina;
 mod session;
 mod store;
 
@@ -139,6 +140,12 @@ pub async fn serve(dir: &Path, addr: SocketAddr, block_accelerator_migration: bo
     // Take the maintenance lock before reading any potentially rotated credentials.
     let _lock = lock_data(dir)?;
     operations::rotation_complete(dir)?;
+    if smelter_db::check_directory(dir, false).await? {
+        ensure!(
+            addr.ip().is_loopback(),
+            "linked standalone requires loopback"
+        );
+    }
     let token = fs::read_to_string(dir.join("admin.token")).context("run smelter init first")?;
     ensure!(token.trim().len() >= 32, "invalid administrator token");
     let tls = RustlsConfig::from_pem_file(dir.join("cert.pem"), dir.join("key.pem")).await?;

@@ -208,10 +208,14 @@ async fn current_schema(dir: &Path) -> Option<i64> {
     use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
     let settings = SqliteConnectOptions::new().filename(path).read_only(true);
     let mut db = SqliteConnection::connect_with(&settings).await.ok()?;
-    let version = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&mut db)
-        .await
-        .ok();
+    let version = if smelter_db::check_open(&mut db, false).await.is_ok() {
+        sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await
+            .ok()
+    } else {
+        None
+    };
     db.close().await.ok()?;
     version
 }
