@@ -60,6 +60,12 @@ pub struct Worker {
 }
 
 impl Worker {
+    pub fn assigned(&self, token: &str) -> Self {
+        let mut worker = self.clone();
+        Arc::make_mut(&mut worker.transfers).token = token.into();
+        worker
+    }
+
     pub fn new(options: &Options, transfers: Arc<Transfers>) -> Result<Self> {
         let work = std::path::absolute(options.data_dir.join("work"))?;
         fs::create_dir_all(&work)?;

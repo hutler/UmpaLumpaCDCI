@@ -1,0 +1,169 @@
+{
+  "draft": "smelter-m10/1-draft.1",
+  "extension": "smelter.m10.v1",
+  "example_only": true,
+  "context": {
+    "mode": "managed",
+    "installation_id": "ci-a",
+    "client_id": "sample-lab",
+    "project_id": "tide",
+    "local_project": "Tide"
+  },
+  "operation_matrix": {
+    "human": [
+      "runs.read",
+      "logs.read",
+      "build.start",
+      "build.cancel",
+      "build.retry",
+      "build.publish",
+      "channel.package"
+    ],
+    "agent": [
+      "runs.read"
+    ],
+    "service": [
+      "runs.read",
+      "build.start"
+    ],
+    "builder": [
+      "channel.package"
+    ],
+    "worker": [
+      "worker.claim",
+      "worker.submit"
+    ],
+    "publisher": [
+      "delivery.send"
+    ],
+    "installer": []
+  },
+  "worker_issue": {
+    "action": "issue",
+    "executor_id": "demo-worker",
+    "version": 1,
+    "idempotency_key": "0000000a-aaaa-4bbb-8ccc-000000000001",
+    "confirm": true,
+    "targets": [
+      {
+        "installation": "ci-a",
+        "project_id": "tide",
+        "object_type": "project",
+        "object_id": "Tide",
+        "operation": "worker.claim",
+        "params": {
+          "isolation": "isolated"
+        },
+        "seconds": 900,
+        "max_uses": 1
+      },
+      {
+        "installation": "ci-a",
+        "project_id": "tide",
+        "object_type": "project",
+        "object_id": "Tide",
+        "operation": "worker.submit",
+        "params": {
+          "isolation": "isolated"
+        },
+        "seconds": 900,
+        "max_uses": 1
+      }
+    ]
+  },
+  "worker_binding": {
+    "installation": "ci-a",
+    "project_id": "tide",
+    "local_project": "Tide",
+    "executor_id": "demo-worker",
+    "version": 1,
+    "job_id": "00000014-aaaa-4bbb-8ccc-000000000001",
+    "pipeline_id": "00000015-aaaa-4bbb-8ccc-000000000001",
+    "run_id": "00000016-aaaa-4bbb-8ccc-000000000001",
+    "attempt_id": "00000017-aaaa-4bbb-8ccc-000000000001",
+    "lease_id": "00000018-aaaa-4bbb-8ccc-000000000001",
+    "claim": {
+      "grant_id": "0000001e-aaaa-4bbb-8ccc-000000000001",
+      "generation": 1,
+      "request_id": "0000001f-aaaa-4bbb-8ccc-000000000001",
+      "decision_id": "00000020-aaaa-4bbb-8ccc-000000000001"
+    },
+    "submit": {
+      "grant_id": "00000028-aaaa-4bbb-8ccc-000000000001",
+      "generation": 1,
+      "request_id": "00000029-aaaa-4bbb-8ccc-000000000001",
+      "decision_id": "0000002a-aaaa-4bbb-8ccc-000000000001"
+    }
+  },
+  "publisher_issue": {
+    "action": "issue",
+    "executor_id": "demo-publisher",
+    "version": 1,
+    "idempotency_key": "0000000b-aaaa-4bbb-8ccc-000000000001",
+    "confirm": true,
+    "targets": [
+      {
+        "installation": "ci-a",
+        "project_id": "tide",
+        "object_type": "project",
+        "object_id": "Tide",
+        "operation": "delivery.send",
+        "params": {
+          "pipeline_id": "22222222-2222-4222-8222-222222222222",
+          "run_id": "33333333-3333-4333-8333-333333333333",
+          "attempt_id": "44444444-4444-4444-8444-444444444444",
+          "channel": "qa",
+          "assignment_id": "55555555-5555-4555-8555-555555555555",
+          "path": "Tide.zip",
+          "size": 3,
+          "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "target": "qa-sink",
+          "revision": "3333333333333333333333333333333333333333333333333333333333333333",
+          "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "seconds": 900,
+        "max_uses": 1
+      }
+    ]
+  },
+  "origin_check": {
+    "action": "origin-check",
+    "installation": "ci-a",
+    "project_id": "tide",
+    "executor_id": "demo-service",
+    "grant_id": "00000032-aaaa-4bbb-8ccc-000000000001",
+    "request_id": "00000033-aaaa-4bbb-8ccc-000000000001",
+    "decision_id": "00000034-aaaa-4bbb-8ccc-000000000001",
+    "receipt_id": "00000015-aaaa-4bbb-8ccc-000000000001"
+  },
+  "cases": [
+    {"kind":"human","operation":"runs.read","condition":"active_membership_and_local_acl","expect":"allow"},
+    {"kind":"human","operation":"runs.read","condition":"same_subject_other_client","expect":"deny"},
+    {"kind":"human","operation":"logs.read","condition":"project_switched_old_stream","expect":"deny"},
+    {"kind":"human","operation":"build.publish","condition":"wrong_expected_id","expect":"deny"},
+    {"kind":"human","operation":"build.publish","condition":"confirmed_current_qa_assignment","expect":"allow"},
+    {"kind":"human","operation":"delivery.send","condition":"owns_build_publish","expect":"deny"},
+    {"kind":"agent","operation":"runs.read","condition":"valid_parent_and_job","expect":"allow"},
+    {"kind":"agent","operation":"build.start","condition":"human_owner_may_start","expect":"deny"},
+    {"kind":"service","operation":"build.start","condition":"registered_plan_and_valid_job","expect":"allow"},
+    {"kind":"service","operation":"build.start","condition":"unknown_after_commit","expect":"hold"},
+    {"kind":"builder","operation":"channel.package","condition":"exact_qa_chunk","expect":"allow"},
+    {"kind":"builder","operation":"channel.package","condition":"head_without_exact_assignment","expect":"deny"},
+    {"kind":"worker","operation":"worker.claim","condition":"matched_pair_valid_origin","expect":"allow"},
+    {"kind":"worker","operation":"worker.claim","condition":"missing_submit","expect":"deny"},
+    {"kind":"worker","operation":"worker.claim","condition":"different_job_ids","expect":"deny"},
+    {"kind":"worker","operation":"worker.claim","condition":"service_origin_check_unsupported","expect":"deny"},
+    {"kind":"worker","operation":"worker.claim","condition":"pre_m10_host","expect":"deny"},
+    {"kind":"worker","operation":"worker.submit","condition":"current_attempt_and_valid_lease","expect":"allow"},
+    {"kind":"worker","operation":"worker.submit","condition":"revoked_key","expect":"deny"},
+    {"kind":"worker","operation":"worker.submit","condition":"foreign_attempt","expect":"deny"},
+    {"kind":"worker","operation":"worker.submit","condition":"expired_lease","expect":"deny"},
+    {"kind":"worker","operation":"worker.submit","condition":"lost_issuer","expect":"deny"},
+    {"kind":"publisher","operation":"delivery.send","condition":"approved_exact_package_and_target","expect":"allow"},
+    {"kind":"publisher","operation":"delivery.send","condition":"target_changed_back_new_revision","expect":"deny"},
+    {"kind":"publisher","operation":"delivery.send","condition":"qa_reassigned","expect":"deny"},
+    {"kind":"publisher","operation":"delivery.send","condition":"provider_ack_lost","expect":"hold"},
+    {"kind":"service","operation":"delivery.send","condition":"same_project","expect":"deny"},
+    {"kind":"installer","operation":"worker.claim","condition":"owns_local_installation","expect":"deny"}
+  ]
+}

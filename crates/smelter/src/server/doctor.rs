@@ -213,6 +213,20 @@ async fn database(dir: &Path, listen: SocketAddr) -> (Check, Option<Check>) {
             )
         }
     };
+    if state.m10() && !state.settled {
+        blocked = Some(Check::new(
+            "listen",
+            false,
+            "psina_host_required",
+            "PSina mode is unconfirmed. Reconcile through psina-stdio",
+        ));
+        check = Check::new(
+            "database",
+            false,
+            "psina_reconciliation_required",
+            "PSina transition, restart or recovery awaits confirmation",
+        );
+    }
     check.mode = Some(mode);
     check.schema = Some(state.schema);
     check.base_schema = Some(state.base_schema());

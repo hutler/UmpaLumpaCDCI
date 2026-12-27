@@ -8,6 +8,59 @@ permissions:
   contents: read
 
 jobs:
+  managed:
+    name: M10 managed / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      SMELTER_M10_TIDE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: smelt
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hutler/PSina
+          ref: ccb3e6372ab0e0a936139588649ee8385984e5bf
+          path: psina
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: ./smelt/.github/actions/lode
+      - name: Build isolated PSina issuer and M10 binaries
+        shell: bash
+        run: |
+          set -e
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          git -C psina rev-parse HEAD
+          git -C smelt rev-parse HEAD
+          (cd psina && npm ci --no-audit --no-fund --ignore-scripts && cargo build --locked --example lab-cert --bin psina)
+          (cd smelt && npm --prefix web ci && npm --prefix web run build && cargo build --locked --workspace)
+      - name: Real OIDC, worker pair, pinned Git and Lode, QA and local delivery
+        working-directory: smelt
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'm10-browser'
+          npm install --prefix $tools --no-save --ignore-scripts playwright-core@1.65.2
+          if ($LASTEXITCODE) { throw 'Browser dependency installation failed' }
+          $env:SMELTER_PLAYWRIGHT = Join-Path $tools 'node_modules/playwright-core'
+          $env:SMELTER_CHROME = if ($IsWindows) {
+            Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+          } else {
+            (Get-Command google-chrome).Source
+          }
+          node tests/m10-site.mjs ../psina
+
   integration:
     strategy:
       fail-fast: false
@@ -53,6 +106,9 @@ jobs:
           (cd shnir && npm --prefix web ci && npm --prefix web run build && cargo build --locked -p shnir)
       - name: PSina A14 on original schemas 9 and 10
         run: node smelt/tests/psina-a14.mjs psina
+      - name: Signed M10 host and OIDC with baseline PSina (extension simulated)
+        working-directory: smelt
+        run: node tests/m10-site.mjs ../psina --baseline
       - name: Verify the exact Tide attempt with PSina after Lode HEAD advances
         env:
           SHNIR_ROOT: ${{ github.workspace }}/shnir

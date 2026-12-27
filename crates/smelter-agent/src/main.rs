@@ -33,6 +33,12 @@ struct Options {
     /// Print local accelerator capabilities as JSON, without connecting or building.
     #[arg(long)]
     probe_accelerators: bool,
+    /// Use the M10 worker listener. Read a temporary session from --token-file.
+    #[arg(long, requires = "token_file")]
+    managed: bool,
+    /// PSina worker Ed25519 key, PKCS#8 DER, outside all workspaces.
+    #[arg(long, requires = "managed", required_if_eq("managed", "true"))]
+    worker_key: Option<PathBuf>,
     /// File containing a one-time registration token. Required on first startup.
     #[arg(long)]
     token_file: Option<PathBuf>,

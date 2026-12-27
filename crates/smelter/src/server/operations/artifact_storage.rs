@@ -19,10 +19,11 @@ fn verified(path: &Path, hash: &str) -> Result<u64> {
     Ok(bytes)
 }
 
-pub(crate) async fn artifact_storage(
+pub(crate) async fn audit_artifacts(
     data: &Path,
     apply: bool,
     expected: Option<&str>,
+    linked: bool,
 ) -> Result<Value> {
     ensure!(regular(data)?.is_dir(), "expected server directory");
     let _guard = lock_data(data)?;
@@ -35,11 +36,32 @@ pub(crate) async fn artifact_storage(
     }
     let (mut db, _staging) = smelter_db::snapshot(&path, &wal).await?;
     let rows = async {
-        smelter_db::ensure_unlinked(&mut db).await?;
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut db)
-            .await?;
-        ensure!((9..=10).contains(&version), "unsupported server schema");
+        if linked {
+            let state = smelter_db::catalogue(&mut db).await?;
+            ensure!(state.m10() && state.settled, "PSina reconciliation required");
+            if apply {
+                let pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM deployment_log WHERE status IN ('queued','pending')
+                     AND seq IN (SELECT max(seq) FROM deployment_events GROUP BY project,target))"
+                ).fetch_one(&mut db).await?;
+                ensure!(!pending, "delivery in progress");
+                let managed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='m10_delivery')"
+                ).fetch_one(&mut db).await?;
+                if managed {
+                    let pending: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM m10_delivery WHERE phase IN ('preparing','sending','uncertain'))"
+                    ).fetch_one(&mut db).await?;
+                    ensure!(!pending, "delivery reconciliation required");
+                }
+            }
+        } else {
+            smelter_db::ensure_unlinked(&mut db).await?;
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut db)
+                .await?;
+            ensure!((9..=10).contains(&version), "unsupported server schema");
+        }
         ensure!(
             sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
                 .fetch_one(&mut db)
@@ -140,6 +162,18 @@ pub(crate) async fn artifact_storage(
             expected == Some(plan.as_str()),
             "artifact storage plan changed; preview again"
         );
+        let mut writer = if linked {
+            let mut db = super::database(data, true).await?;
+            super::journal(
+                &mut db,
+                "artifact-cleanup-start",
+                json!({"plan_id":plan,"candidates":candidates.len()}),
+            )
+            .await?;
+            Some(db)
+        } else {
+            None
+        };
         for (hash, size) in &candidates {
             let path = dir.join(hash);
             ensure!(
@@ -148,6 +182,15 @@ pub(crate) async fn artifact_storage(
             );
             fs::remove_file(path)?;
             removed += 1;
+        }
+        if let Some(mut db) = writer.take() {
+            super::journal(
+                &mut db,
+                "artifact-cleanup-finish",
+                json!({"plan_id":plan,"removed":removed}),
+            )
+            .await?;
+            db.close().await?;
         }
     }
     Ok(json!({
@@ -189,7 +232,7 @@ mod tests {
         let hash = hex::encode(Sha256::digest("manual"));
         let file = dir.join(&hash);
         fs::write(&file, "manual")?;
-        let err = artifact_storage(data, false, None).await.unwrap_err();
+        let err = audit_artifacts(data, false, None, false).await.unwrap_err();
         assert!(
             err.to_string()
                 .contains("missing channel artifact reference")
@@ -201,10 +244,10 @@ mod tests {
         db.close().await?;
         fs::write(&file, "damaged")?;
         fs::write(dir.join("notes"), "private")?;
-        let plan = artifact_storage(data, false, None).await?;
+        let plan = audit_artifacts(data, false, None, false).await?;
         assert_eq!(plan["skipped_files"], 2);
         assert_eq!(plan["candidate_bytes"], 0);
-        let report = artifact_storage(data, true, plan["plan_id"].as_str()).await?;
+        let report = audit_artifacts(data, true, plan["plan_id"].as_str(), false).await?;
         assert_eq!(report["removed_files"], 0);
         assert!(file.is_file() && dir.join("notes").is_file());
         Ok(())

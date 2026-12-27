@@ -16,19 +16,28 @@ pub enum Mode {
 pub struct Catalogue {
     pub schema: i64,
     pub mode: Mode,
+    /// False while a coordinated transition or restored installation needs a snapshot.
+    pub settled: bool,
 }
 
 impl Catalogue {
     pub fn base_schema(&self) -> i64 {
+        if self.m10() {
+            return self.schema - 2000;
+        }
         match self.mode {
             Mode::Pilot | Mode::Managed => self.schema - 1000,
             _ => self.schema,
         }
     }
 
+    pub fn m10(&self) -> bool {
+        matches!(self.schema, 2009 | 2010)
+    }
+
     fn allow_open(&self, bridge: bool) -> Result<bool> {
         ensure!(
-            bridge || !matches!(self.mode, Mode::Pilot | Mode::Managed),
+            bridge || (self.settled && !matches!(self.mode, Mode::Pilot | Mode::Managed)),
             "PSina managed data requires psina-stdio"
         );
         Ok(self.mode != Mode::Standalone)
@@ -73,7 +82,7 @@ pub async fn check_open(db: &mut SqliteConnection, bridge: bool) -> Result<bool>
     catalogue(db).await?.allow_open(bridge)
 }
 
-async fn catalogue(db: &mut SqliteConnection) -> Result<Catalogue> {
+pub async fn catalogue(db: &mut SqliteConnection) -> Result<Catalogue> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *db)
         .await?;
@@ -81,14 +90,64 @@ async fn catalogue(db: &mut SqliteConnection) -> Result<Catalogue> {
     if version != 0 {
         super::check_core(db).await?;
     }
+    let settled = if matches!(version, 2009 | 2010) {
+        type Control = (i64, String, i64, i64, i64, Option<String>, String);
+        let rows: Vec<Control> = sqlx::query_as(
+            "SELECT id,phase,ready,generation,sequence,recovery_id,target FROM psina_control LIMIT 2"
+        ).fetch_all(&mut *db).await?;
+        let [(1, phase, ready, generation, sequence, recovery, target)] = rows.as_slice() else {
+            anyhow::bail!("invalid PSina transition record")
+        };
+        ensure!(
+            matches!(
+                phase.as_str(),
+                "prepared" | "committed" | "applied" | "recovery"
+            ) && matches!(*ready, 0 | 1)
+                && (*ready == 0 || phase == "applied")
+                && *generation >= 0
+                && *sequence >= 0
+                && (phase == "recovery") == recovery.is_some()
+                && matches!(target.as_str(), "standalone" | "pilot" | "managed"),
+            "inconsistent PSina transition"
+        );
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM psina_control c JOIN psina_state s USING(id)
+              JOIN m10_mode_log l ON l.inventory_id=coalesce(c.recovery_id,c.inventory_id) AND l.phase=c.phase
+              WHERE l.operation=(SELECT max(operation) FROM m10_mode_log)
+              AND length(s.installation)>0 AND (c.phase='prepared' OR c.target=s.mode)
+              AND json_valid(l.report) AND c.sequence>=l.sequence AND c.generation>=l.generation
+              AND (c.phase='recovery' OR (length(c.inventory_id)>0 AND length(c.proof_hash)=64 AND length(c.report_hash)=64)))"
+        ).fetch_one(&mut *db).await?;
+        ensure!(valid, "inconsistent PSina transition metadata");
+        sqlx::query("SELECT inventory_id,generation,sequence,phase,proof_hash,report FROM m10_mode_log LIMIT 0")
+            .execute(&mut *db).await?;
+        sqlx::query("SELECT id,action,evidence,recorded_at FROM m10_maintenance LIMIT 0")
+            .execute(&mut *db)
+            .await?;
+        phase == "applied" && *ready == 1
+    } else {
+        true
+    };
     Ok(Catalogue {
         schema: version,
         mode,
+        settled,
     })
 }
 
 async fn mode(db: &mut SqliteConnection, version: i64) -> Result<Mode> {
     let names = markers(db).await?;
+    let m10 = matches!(version, 2009 | 2010);
+    if !m10 {
+        ensure!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='m10_mode_log')"
+            )
+            .fetch_one(&mut *db)
+            .await?,
+            "inconsistent PSina journal and physical schema"
+        );
+    }
     if names.is_empty() {
         ensure!(
             (0..=10).contains(&version),
@@ -99,14 +158,25 @@ async fn mode(db: &mut SqliteConnection, version: i64) -> Result<Mode> {
     if matches!(version, 9 | 10) && names == ["psina_jobs", "psina_links", "psina_state"] {
         return Err(LegacyPsina(version).into());
     }
+    let expected: &[&str] = if m10 {
+        &[
+            "psina_control",
+            "psina_jobs",
+            "psina_links",
+            "psina_meta",
+            "psina_state",
+        ]
+    } else {
+        &["psina_jobs", "psina_links", "psina_meta", "psina_state"]
+    };
     ensure!(
-        names == ["psina_jobs", "psina_links", "psina_meta", "psina_state"]
+        names == expected
             && sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name GLOB 'psina_*'"
             )
             .fetch_one(&mut *db)
             .await?
-                == 4,
+                == expected.len() as i64,
         "unsupported PSina catalogue; legacy or incomplete adapter data"
     );
     let valid: bool = sqlx::query_scalar(
@@ -134,8 +204,8 @@ async fn mode(db: &mut SqliteConnection, version: i64) -> Result<Mode> {
         anyhow::bail!("invalid PSina state");
     };
     match (mode.as_str(), version) {
-        ("standalone", 9 | 10) => Ok(Mode::LinkedStandalone),
-        ("pilot" | "managed", 1009 | 1010) => {
+        ("standalone", 9 | 10 | 2009 | 2010) => Ok(Mode::LinkedStandalone),
+        ("pilot" | "managed", 1009 | 1010 | 2009 | 2010) => {
             ensure!(
                 site.as_deref().is_some_and(|s| !s.is_empty()),
                 "missing PSina installation"
@@ -196,6 +266,7 @@ pub async fn switch_mode(db: &mut SqliteConnection, managed: bool) -> Result<()>
         (10 | 1010, false) => "PRAGMA user_version=10",
         (9 | 1009, true) => "PRAGMA user_version=1009",
         (10 | 1010, true) => "PRAGMA user_version=1010",
+        (2009 | 2010, _) => return check_open(db, true).await.map(|_| ()),
         _ => anyhow::bail!("unsupported PSina schema {version}"),
     };
     sqlx::query(pragma).execute(&mut *db).await?;

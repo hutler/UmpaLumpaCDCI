@@ -1,6 +1,8 @@
 //! Adapted from hutler/PSina adapters/smelter/server.patch (MIT, 6d813f7).
 //! Private inherited pipes. The host checks OIDC, mTLS and local assignments.
 //! No route on the HTTP listener accepts caller-supplied identity headers.
+mod managed;
+pub(super) mod mode_control;
 mod packages;
 use super::{Access, App, Role, Shared, Store, artifacts, channels, digest, projects};
 use anyhow::{Context, Result, ensure};
@@ -27,6 +29,7 @@ pub(super) struct Ticket {
     fingerprint: String,
     actor: String,
     deadline: i64,
+    origin: Option<Value>,
 }
 
 impl Ticket {
@@ -36,8 +39,11 @@ impl Ticket {
             .bind(&self.fingerprint)
             .bind(&self.actor)
             .bind(pipeline)
-            .execute(db)
+            .execute(&mut *db)
             .await?;
+        if let Some(origin) = &self.origin {
+            managed::record(db, pipeline, origin).await?;
+        }
         fresh(self.deadline)
     }
 }
@@ -109,6 +115,14 @@ async fn mode(app: &mut Shared, dir: &Path, q: &Value) -> Result<Value> {
         sqlx::query_as("SELECT mode,installation FROM psina_state WHERE id=1")
             .fetch_one(&mut *tx)
             .await?;
+    if q["op"] == "m10-commit" {
+        mode_control::commit(&mut tx, q).await?;
+    } else {
+        ensure!(
+            !mode_control::enabled(&mut tx).await?,
+            "PSina M10 transition required"
+        );
+    }
     ensure!(
         installation.as_deref().is_none_or(|x| x == site),
         "installation"
@@ -154,7 +168,20 @@ async fn mode(app: &mut Shared, dir: &Path, q: &Value) -> Result<Value> {
         state.reader = reader;
         state.access = access;
     }
-    Ok(json!({"ok":true}))
+    Ok(if q["op"] == "m10-commit" {
+        json!({"ok":true,"phase":"committed","ready":false})
+    } else {
+        json!({"ok":true})
+    })
+}
+
+pub(super) async fn m10_ready(pool: &sqlx::SqlitePool, installation: &str) -> Result<()> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM psina_control c JOIN psina_state s USING(id)
+         WHERE s.id=1 AND s.installation=? AND s.mode='managed' AND c.ready=1 AND c.phase='applied')",
+    ).bind(installation).fetch_one(pool).await?;
+    ensure!(active, "PSina M10 snapshot required");
+    Ok(())
 }
 
 async fn chunk(mut file: tokio::fs::File, q: &Value, until: i64) -> Result<Value> {
@@ -173,11 +200,25 @@ async fn handle(app: &mut Shared, packages: &mut Packages, dir: &Path, q: &Value
     if op == "protocol" {
         return Ok(json!({"protocol":1,"format":1,"version":env!("CARGO_PKG_VERSION")}));
     }
-    if op == "mode" {
+    if matches!(op, "mode" | "m10-commit") {
         packages.clear();
         return mode(app, dir, q).await;
     }
     let pool = &app.store.pool;
+    if matches!(op, "m10-inspect" | "m10-prepare" | "m10-ack" | "m10-ready") {
+        return mode_control::handle(pool, q).await;
+    }
+    let m10 = mode_control::enabled(&mut *pool.acquire().await?).await?;
+    if m10 {
+        let ready: bool =
+            sqlx::query_scalar("SELECT ready=1 AND phase='applied' FROM psina_control WHERE id=1")
+                .fetch_one(pool)
+                .await?;
+        ensure!(
+            ready && op != "register-worker",
+            "PSina M10 snapshot required"
+        );
+    }
     // Opening the private pipe for protocol discovery does not enroll a server.
     let linked: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='psina_state')")
@@ -216,6 +257,19 @@ async fn handle(app: &mut Shared, packages: &mut Packages, dir: &Path, q: &Value
     }
     let inst = field(q, "installation")?;
     ensure!(site.as_deref().is_none_or(|x| x == inst), "site");
+    if matches!(
+        op,
+        "m10-origin"
+            | "m10-membership"
+            | "m10-receipt"
+            | "m10-ack-result"
+            | "delivery-intent"
+            | "delivery-sending"
+            | "delivery-result"
+            | "delivery-status"
+    ) {
+        return managed::handle(app, q, op, inst).await;
+    }
     if op == "link" {
         let id = field(q, "local_id")?;
         let subject = field(q, "subject")?;
@@ -274,15 +328,19 @@ async fn handle(app: &mut Shared, packages: &mut Packages, dir: &Path, q: &Value
     match kind {
         "human" => {
             let id = field(q, "local_id")?;
-            let _: String = sqlx::query_scalar(
-                "SELECT subject FROM psina_links WHERE installation=? AND local_id=? AND subject=? AND project=?",
-            )
-            .bind(inst)
-            .bind(id)
-            .bind(actor)
-            .bind(project)
-            .fetch_one(pool)
-            .await?;
+            if q.get("membership").is_some() {
+                managed::membership(pool, q, inst, project, id, actor).await?;
+            } else {
+                let _: String = sqlx::query_scalar(
+                    "SELECT subject FROM psina_links WHERE installation=? AND local_id=? AND subject=? AND project=?",
+                )
+                .bind(inst)
+                .bind(id)
+                .bind(actor)
+                .bind(project)
+                .fetch_one(pool)
+                .await?;
+            }
             ensure!(
                 mode == "managed"
                     || serde_json::from_str::<Vec<String>>(&pilot)?
@@ -296,6 +354,10 @@ async fn handle(app: &mut Shared, packages: &mut Packages, dir: &Path, q: &Value
             "service"
         ),
         "builder" => ensure!(mode == "managed" && op == "package", "builder"),
+        "publisher" => {
+            ensure!(mode == "managed" && op == "package", "publisher");
+            managed::publisher(pool, q, inst, project, actor).await?;
+        }
         "agent" => ensure!(mode == "managed" && op == "runs", "agent"),
         _ => anyhow::bail!("kind"),
     }
@@ -401,13 +463,17 @@ async fn handle(app: &mut Shared, packages: &mut Packages, dir: &Path, q: &Value
             } else {
                 None
             };
+            let origin = managed::origin(pool, q, inst, project, &actor).await?;
+            let mut identity = json!([inst, actor, project, op, prior, q["decision_id"]]);
+            if let Some(o) = &origin {
+                identity.as_array_mut().context("identity")?.push(o.clone());
+            }
             let ticket = Ticket {
                 id: uuid(q, "request_id")?.into(),
-                fingerprint: digest(
-                    &json!([inst, actor, project, op, prior, q["decision_id"]]).to_string(),
-                ),
+                fingerprint: digest(&identity.to_string()),
                 actor,
                 deadline,
+                origin,
             };
             let pipeline = if let Some((id, fp)) = sqlx::query_as::<_, (String, String)>(
                 "SELECT pipeline_id,fingerprint FROM psina_jobs WHERE request_id=?",
@@ -449,6 +515,7 @@ async fn handle(app: &mut Shared, packages: &mut Packages, dir: &Path, q: &Value
                 .map_err(|_| anyhow::anyhow!("cancel"))?;
             fresh(deadline)?;
             let result = app.store.cancel(run).await?.context("run")?;
+            app.changes.send_replace(());
             Ok(json!({"run":result.run_id,"status":result.status}))
         }
         _ => anyhow::bail!("operation"),
@@ -461,6 +528,7 @@ pub(crate) async fn serve(dir: &Path) -> Result<()> {
     smelter_db::check_directory(dir, true).await?;
     let (admin, reader, access) = credentials(dir)?;
     let store = Store::open_psina(dir).await?;
+    mode_control::restart(&store.pool).await?;
     let mut app: Shared = App {
         store,
         admin,
@@ -472,6 +540,7 @@ pub(crate) async fn serve(dir: &Path) -> Result<()> {
     }
     .into();
     let mut packages = Packages::default();
+    let mut workers = super::managed_worker::Host::default();
     let mut stdin = io::stdin().lock();
     loop {
         let mut line = String::new();
@@ -481,14 +550,22 @@ pub(crate) async fn serve(dir: &Path) -> Result<()> {
         }
         ensure!(line.len() <= 32768 && line.ends_with('\n'), "invalid frame");
         let q: Value = serde_json::from_str(&line)?;
-        let result = Box::pin(handle(&mut app, &mut packages, dir, &q))
-            .await
-            .and_then(|data| {
-                if let Some(deadline) = q["deadline"].as_i64() {
-                    fresh(deadline)?;
-                }
-                Ok(data)
-            });
+        let operation = q["op"].as_str().unwrap_or_default();
+        if matches!(operation, "mode" | "m10-prepare" | "m10-commit") {
+            workers.stop().await;
+            packages.clear();
+        }
+        let result = if operation.starts_with("worker-") {
+            workers.call(&app, dir, &q).await
+        } else {
+            Box::pin(handle(&mut app, &mut packages, dir, &q)).await
+        }
+        .and_then(|data| {
+            if let Some(deadline) = q["deadline"].as_i64() {
+                fresh(deadline)?;
+            }
+            Ok(data)
+        });
         let reply = match result {
             Ok(data) => json!({"ok":true,"data":data}),
             Err(_) => json!({"ok":false}),
@@ -496,6 +573,7 @@ pub(crate) async fn serve(dir: &Path) -> Result<()> {
         println!("{reply}");
         io::stdout().flush()?;
     }
+    workers.stop().await;
     app.store.pool.close().await;
     Ok(())
 }

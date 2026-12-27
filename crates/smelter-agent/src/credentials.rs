@@ -17,12 +17,14 @@ struct Identity {
 }
 
 pub struct Agent {
+    pub managed: Option<Signer>,
     pub endpoint: String,
     pub credentials: Registered,
     pub tls: Arc<ClientConfig>,
     pub transfers: Arc<Transfers>,
 }
 
+#[derive(Clone)]
 pub struct Transfers {
     pub client: reqwest::Client,
     pub server: String,
@@ -62,7 +64,49 @@ impl Agent {
             .timeout(Duration::from_secs(120))
             .build()?;
         let path = options.data_dir.join("agent.json");
-        let identity: Identity = if path.try_exists()? {
+        let mut managed = None;
+        let identity: Identity = if options.managed {
+            ensure!(
+                !path.try_exists()?,
+                "managed agents require an independent private directory"
+            );
+            let file = options
+                .token_file
+                .as_ref()
+                .context("missing managed session")?;
+            let session: serde_json::Value = serde_json::from_slice(&fs::read(file)?)?;
+            let credentials: Registered = serde_json::from_value(session.clone())?;
+            let key = options
+                .worker_key
+                .as_ref()
+                .context("missing --worker-key")?;
+            for path in [key, file] {
+                ensure!(
+                    !path
+                        .canonicalize()?
+                        .starts_with(options.data_dir.canonicalize()?),
+                    "keep worker credentials outside the data directory"
+                );
+            }
+            let isolation = if options.isolation_image.is_some() {
+                "isolated"
+            } else {
+                "trusted"
+            };
+            managed = Some(Signer::new(
+                &fs::read(key)?,
+                session["scope"].clone(),
+                isolation,
+            )?);
+            ensure!(
+                !credentials.agent_id.is_empty() && credentials.token.len() >= 32,
+                "bad managed session"
+            );
+            Identity {
+                server,
+                credentials,
+            }
+        } else if path.try_exists()? {
             let stored: Identity = serde_json::from_slice(&fs::read(path)?)?;
             ensure!(
                 stored.server == server,
@@ -102,6 +146,7 @@ impl Agent {
             identity
         };
         Ok(Self {
+            managed,
             transfers: Arc::new(Transfers {
                 client,
                 server: identity.server.clone(),
@@ -114,5 +159,58 @@ impl Agent {
             credentials: identity.credentials,
             tls: Arc::new(tls),
         })
+    }
+}
+
+pub struct Signer {
+    key: ring::signature::Ed25519KeyPair,
+    scope: serde_json::Value,
+}
+impl Signer {
+    fn new(raw: &[u8], scope: serde_json::Value, isolation: &str) -> Result<Self> {
+        use ring::signature::KeyPair;
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(raw)
+            .map_err(|_| anyhow::anyhow!("invalid worker key"))?;
+        let public = key
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        ensure!(
+            scope["public_key"] == public && scope["isolation"] == isolation,
+            "worker key or isolation mismatch"
+        );
+        Ok(Self { key, scope })
+    }
+    // Sign only the two exact M07 operations pinned in the private enrollment.
+    pub fn proof(&self, raw: &str) -> Result<Vec<u8>> {
+        ensure!(raw.len() <= 16384, "oversized worker request");
+        let p: serde_json::Value = serde_json::from_str(raw)?;
+        let name = match p["operation"].as_str() {
+            Some("worker.claim") => "claim",
+            Some("worker.submit") => "submit",
+            _ => anyhow::bail!("unexpected operation"),
+        };
+        let request = p["request_id"].as_str().context("request id")?;
+        ensure!(
+            request.len() == 36
+                && request.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                && matches!(p["action"].as_str(), Some("reserve" | "continue")),
+            "worker proof"
+        );
+        let s = &self.scope;
+        ensure!(
+            p == serde_json::json!({
+              "installation":s["installation"],"project_id":s["project_id"],"object_type":"project",
+              "object_id":s["object_id"],"executor_id":s["executor_id"],"version":s["version"],
+              "operation":p["operation"],"params":{"isolation":s["isolation"]},"public_key":s["public_key"],
+              "grant_id":s[name]["grant_id"],"generation":s[name]["generation"],"request_id":request,
+              "action":p["action"]
+            }),
+            "worker proof mismatch"
+        );
+        let bytes = [b"PSina/machine/v1\0".as_slice(), raw.as_bytes()].concat();
+        Ok(self.key.sign(&bytes).as_ref().to_vec())
     }
 }

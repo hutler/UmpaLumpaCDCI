@@ -12,6 +12,7 @@ mod log_tail;
 #[cfg(feature = "log-timing")]
 mod log_timing;
 mod maintenance;
+mod managed_worker;
 pub(crate) mod operations;
 pub(crate) mod projects;
 pub(crate) mod psina;
@@ -140,7 +141,8 @@ pub async fn serve(dir: &Path, addr: SocketAddr, block_accelerator_migration: bo
     // Take the maintenance lock before reading any potentially rotated credentials.
     let _lock = lock_data(dir)?;
     operations::rotation_complete(dir)?;
-    if smelter_db::check_directory(dir, false).await? {
+    let linked = smelter_db::check_directory(dir, false).await?;
+    if linked {
         ensure!(
             addr.ip().is_loopback(),
             "linked standalone requires loopback"
@@ -167,6 +169,15 @@ pub async fn serve(dir: &Path, addr: SocketAddr, block_accelerator_migration: bo
     );
     let access = Access::load(dir, token.trim(), reader.trim())?;
     let mut store = Store::open(dir).await?;
+    // A confirmed M10 return authorizes the reviewed local queue only.
+    // Never implicitly resume an old delivery, webhook or check outbox.
+    let restricted = if linked {
+        smelter_db::catalogue(&mut *store.pool.acquire().await?)
+            .await?
+            .m10()
+    } else {
+        false
+    };
     store.block_accelerator_migration = block_accelerator_migration;
     let app = Arc::new(App {
         model: ai::Model::load(dir, store.pool.clone()).await,
@@ -183,8 +194,11 @@ pub async fn serve(dir: &Path, addr: SocketAddr, block_accelerator_migration: bo
         .route("/runs", post(start))
         .route("/pipelines", post(submit))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_admin));
-    let protected = Router::new()
-        .merge(deployments::routes(dir, &app.store).await?)
+    let mut protected = Router::new();
+    if !restricted {
+        protected = protected.merge(deployments::routes(dir, &app.store).await?);
+    }
+    let protected = protected
         .merge(channels::routes())
         .merge(projects::routes())
         .route("/queue", get(queue_snapshot))
@@ -198,10 +212,12 @@ pub async fn serve(dir: &Path, addr: SocketAddr, block_accelerator_migration: bo
         .route("/pipelines/{id}", get(details))
         .route("/pipelines/{id}/retry", post(retry))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
-    checks::spawn(app.store.pool.clone(), dir).await?;
-    let api = admin
-        .merge(protected)
-        .merge(events::start(app.clone(), dir).await?)
+    let mut api = admin.merge(protected);
+    if !restricted {
+        checks::spawn(app.store.pool.clone(), dir).await?;
+        api = api.merge(events::start(app.clone(), dir).await?);
+    }
+    let api = api
         .merge(artifacts::routes())
         .route("/register", post(register))
         .route("/agent", get(connect));

@@ -465,12 +465,25 @@ impl Store {
         self.finish_attempt(attempt, code, reason, None).await
     }
 
+    #[cfg(test)]
     pub(super) async fn finish_attempt(
         &self,
         attempt: &str,
         code: Option<i32>,
         reason: Option<&str>,
         acceleration: Option<&smelter_protocol::Acceleration>,
+    ) -> Result<()> {
+        self.finish_attempt_bound(attempt, code, reason, acceleration, None)
+            .await
+    }
+
+    pub(super) async fn finish_attempt_bound(
+        &self,
+        attempt: &str,
+        code: Option<i32>,
+        reason: Option<&str>,
+        acceleration: Option<&smelter_protocol::Acceleration>,
+        worker: Option<&super::managed_worker::Binding>,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -491,6 +504,9 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         pipelines::propagate(&mut tx).await?;
+        if let Some(binding) = worker {
+            binding.live(attempt)?;
+        }
         tx.commit().await?;
         Ok(())
     }

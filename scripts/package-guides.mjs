@@ -1,5 +1,6 @@
 // Populate an otherwise staged release. No access to the release signing key.
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, posix, resolve } from 'node:path'
@@ -16,6 +17,7 @@ const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'ut
 const template = 'docs/agents/AGENTS.md'
 const destination = file => file === template ? 'AGENTS.md' : file
 const bundled = file => /^(README\.md$|LICENSE$|docs\/|examples\/|scripts\/(sign-release|psina-host|psina-link)\.mjs$|sdk\/)/.test(file)
+  || (release.format===2 && /^scripts\/m10-[a-z-]+\.mjs$/.test(file))
 const contains = path => file => file === path || file.startsWith(path + '/')
 const write = (name, text) => writeFileSync(join(out, name), text, { flag: 'wx' })
 
@@ -38,6 +40,11 @@ for (const name of files.filter(f => bundled(f) && !f.startsWith('sdk/'))) {
   const dst = join(out, destination(name))
   const src = join(root, name)
   assert(lstatSync(src).isFile(), name)
+  if (release.format===2 && /^scripts\/(m10-|psina-)/.test(name)) {
+    assert(lstatSync(dst).isFile(),name)
+    for (const file of [src,dst]) assert.equal(createHash('sha256').update(readFileSync(file)).digest('hex'),release.files[name],name)
+    continue
+  }
   mkdirSync(dirname(dst), { recursive: true })
   if (!name.endsWith('.md')) copyFileSync(src, dst, constants.COPYFILE_EXCL)
   else write(destination(name), readFileSync(src, 'utf8').replace(/\[([^\]\n]*)\]\(([^)\s]+)\)/g, link.bind(null, name)))
@@ -57,7 +64,9 @@ write('START.txt', `Smelter ${version} • ${windows ? 'Windows x64 • PowerShe
 Руководство пользователя находится в docs/user-guide.md.
 Диагностика, роли и MCP описаны в docs/diagnostics.md и docs/automation.md.
 
-Для пилота PSina сначала прочтите docs/integrations/psina.md. После link остановите исполнителей. Не обновляйте связанную 1.4.0 на месте даже в standalone. Используйте копию до привязки в новом каталоге.
+${release.format===2
+  ? 'Для PSina используйте только подписанные скрипты активного слота. Перенос связанных 1.4.x описан в docs/agents/disaster-recovery.md.'
+  : 'Для пилота PSina сначала прочтите docs/integrations/psina.md. После link остановите исполнителей. Не обновляйте связанную 1.4.0 на месте даже в standalone. Используйте копию до привязки в новом каталоге.'}
 Перед обновлением остановите роли и сохраните данные по docs/agents/administration.md.
 Для восстановления используйте docs/agents/disaster-recovery.md.
 Перед первым планом с расширениями сохраните копию для возврата к 1.0.6.

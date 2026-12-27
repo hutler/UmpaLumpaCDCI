@@ -24,6 +24,7 @@ jobs:
       - run: rustup default stable
       - run: node tests/fixtures/check.mjs
       - run: node tests/psina-link.mjs
+      - run: node tests/m10-policy.mjs
       - run: npm --prefix sdk ci --ignore-scripts
       - run: npm --prefix sdk test
       - run: node docs/extensions/v1/check.mjs
@@ -207,6 +208,7 @@ jobs:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
       - run: node tests/doctor.mjs
       - run: node tests/psina-maintenance.mjs
+      - run: node tests/m10-operations.mjs
       - run: node tests/agent-ops.mjs
       - name: Test QA delivery and offline SteamPipe publisher
         run: node tests/m5.mjs
@@ -218,6 +220,8 @@ jobs:
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
       - run: node tests/m1.mjs
       - uses: ./.github/actions/lode
+      - run: node tests/m10-worker.mjs
+      - run: node tests/m10-worker.mjs --vcs lode
       - run: node tests/agent-package.mjs --bin-dir target/debug --previous-dir "${{ env.SMELTER_V130 }}"
       - name: Exercise Windows source and install tests with a deep TEMP
         if: runner.os == 'Windows'
