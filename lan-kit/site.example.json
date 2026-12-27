@@ -1,0 +1,18 @@
+{
+  "installation": "smelter",
+  "clientId": "REPLACE_WITH_PSINA_CLIENT_ID",
+  "accounts": [
+    {
+      "subject": "REPLACE_WITH_PSINA_SUBJECT",
+      "local_id": "artist",
+      "memberships": [
+        {
+          "project_id": "tide",
+          "local_project": "tide",
+          "rights": ["runs.read"],
+          "channels": []
+        }
+      ]
+    }
+  ]
+}
