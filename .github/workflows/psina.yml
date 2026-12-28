@@ -8,6 +8,82 @@ permissions:
   contents: read
 
 jobs:
+  managed:
+    name: M10 managed / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      SMELTER_M10_TIDE: '1'
+      SMELTER_M10_JOINT: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: smelt
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hutler/PSina
+          ref: ccb3e6372ab0e0a936139588649ee8385984e5bf
+          path: psina
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hutler/Shnir
+          ref: dc815ba8eaefd327f9bc2a848ccef600636e7abe
+          path: shnir
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hutler/Lode
+          ref: f9e07d24a84d315b7ebf0764eb3251c6c48a9d75
+          path: lode-joint
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: ./smelt/.github/actions/lode
+      - name: Check client and profile pins and build all four products
+        shell: bash
+        run: |
+          set -e
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          git -C psina rev-parse HEAD
+          git -C smelt rev-parse HEAD
+          git -C shnir rev-parse HEAD
+          git -C lode-joint rev-parse HEAD
+          test "$(git -C psina rev-parse HEAD:adapters)" = 40d54a48d248abc1dff27d97dcfa4c915708a1a2
+          test "$(git -C shnir rev-parse HEAD:suite)" = 88b586d9ba574b44f3d3d1188b1491baaed959aa
+          test "$(git -C lode-joint rev-parse HEAD:lode)" = 95840353e6ab09772f710d556fcb90d2082fd1d7
+          test "$(git -C smelt rev-parse HEAD:docs/integrations/m10-suite.json)" = 4e2ee18fd4ca96cc1495bb4d6d7a6f07ec8209d7
+          (cd psina && npm ci --no-audit --no-fund --ignore-scripts && cargo build --locked --example lab-cert --bin psina)
+          (cd shnir && npm --prefix web ci && npm --prefix web run build && cargo build --locked -p shnir)
+          (cd lode-joint/lode && cargo build --locked --bin lode --bin loded)
+          (cd smelt && npm --prefix web ci && npm --prefix web run build && cargo build --locked --workspace)
+      - name: Real OIDC, managed Tide, QA, local delivery and Shnir to Smelter to Lode
+        working-directory: smelt
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'm10-browser'
+          npm install --prefix $tools --no-save --ignore-scripts playwright-core@1.65.2
+          if ($LASTEXITCODE) { throw 'Browser dependency installation failed' }
+          $env:SMELTER_PLAYWRIGHT = Join-Path $tools 'node_modules/playwright-core'
+          $env:SHNIR_ROOT = (Resolve-Path ../shnir).Path
+          $env:LODE_BIN = (Resolve-Path ../lode-joint/lode/target/debug).Path
+          $env:SMELTER_CHROME = if ($IsWindows) {
+            Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+          } else {
+            (Get-Command google-chrome).Source
+          }
+          node tests/m10-site.mjs ../psina
+
   integration:
     strategy:
       fail-fast: false
@@ -53,6 +129,9 @@ jobs:
           (cd shnir && npm --prefix web ci && npm --prefix web run build && cargo build --locked -p shnir)
       - name: PSina A14 on original schemas 9 and 10
         run: node smelt/tests/psina-a14.mjs psina
+      - name: Signed M10 host and OIDC with baseline PSina (extension simulated)
+        working-directory: smelt
+        run: node tests/m10-site.mjs ../psina --baseline
       - name: Verify the exact Tide attempt with PSina after Lode HEAD advances
         env:
           SHNIR_ROOT: ${{ github.workspace }}/shnir

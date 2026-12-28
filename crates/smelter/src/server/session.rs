@@ -9,7 +9,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use super::{App, Shared, artifacts, store::Dispatch};
+use super::{App, Shared, artifacts, managed_worker::Binding, store::Dispatch};
 
 const LEASE: Duration = Duration::from_secs(15);
 
@@ -38,18 +38,29 @@ impl Attempt {
     }
 }
 
-pub(super) async fn handle(mut socket: WebSocket, app: Shared, agent: String) {
+pub(super) async fn handle(socket: WebSocket, app: Shared, agent: String) {
+    run(socket, app, agent, None).await
+}
+
+pub(super) async fn managed(socket: WebSocket, app: Shared, binding: Binding) {
+    run(socket, app, binding.agent().to_owned(), Some(binding)).await
+}
+
+async fn run(mut socket: WebSocket, app: Shared, agent: String, worker: Option<Binding>) {
     if !app.online.lock().await.insert(agent.clone()) {
         return;
     }
     let mut active = None;
-    if let Err(error) = session(&mut socket, &app, &agent, &mut active).await {
+    if let Err(error) = session(&mut socket, &app, &agent, &mut active, worker.as_ref()).await {
         eprintln!("agent {agent} disconnected: {error:#}");
     }
     if let Some(attempt) = active
         && let Err(error) = app.store.lost(&attempt.id).await
     {
         eprintln!("cannot mark attempt {} lost: {error:#}", attempt.id);
+    }
+    if let Some(worker) = worker {
+        worker.revoke();
     }
     if let Err(error) = app.store.report(&agent, None).await {
         eprintln!("cannot clear capabilities for agent {agent}: {error:#}");
@@ -59,8 +70,25 @@ pub(super) async fn handle(mut socket: WebSocket, app: Shared, agent: String) {
     app.changes.send_replace(());
 }
 
-async fn send(socket: &mut WebSocket, message: ServerMessage) -> Result<()> {
-    let text = serde_json::to_string(&message)?;
+async fn send(
+    socket: &mut WebSocket,
+    message: ServerMessage,
+    permit: Option<(&Binding, &str)>,
+) -> Result<()> {
+    let text = if let Some((worker, attempt)) = permit {
+        let (lease, until) = worker.live(attempt)?;
+        let assign = matches!(message, ServerMessage::Assign { .. });
+        let mut frame = serde_json::to_value(message)?;
+        if assign {
+            frame["m10_transfer"] = worker.transfer(attempt)?.into();
+        }
+        frame["m10_lease_id"] = lease.into();
+        frame["m10_deadline_ms"] = until.into();
+        frame["m10_ttl_ms"] = worker.remaining()?.into();
+        serde_json::to_string(&frame)?
+    } else {
+        serde_json::to_string(&message)?
+    };
     timeout(LEASE, socket.send(Message::Text(text.into()))).await??;
     Ok(())
 }
@@ -70,16 +98,28 @@ async fn session(
     app: &App,
     agent: &str,
     active: &mut Option<Attempt>,
+    worker: Option<&Binding>,
 ) -> Result<()> {
     let mut changes = app.changes.subscribe();
     let mut deadline = Instant::now() + LEASE;
     // Until the first frame a dedicated review worker is indistinguishable
     // from an M0 worker. Never hand it a trusted command during registration.
+    let mut last_chunk: Option<String> = None;
     let mut ready = false;
     let mut refresh = false;
     let mut awaiting = false;
     let mut fresh = false;
     loop {
+        if let Some(w) = worker {
+            w.ready()?;
+            if let Some(frame) = w.challenge() {
+                timeout(
+                    Duration::from_secs(2),
+                    socket.send(Message::Text(frame.into())),
+                )
+                .await??;
+            }
+        }
         if ready && refresh && !awaiting {
             refresh = false;
             if let Some(job) = active {
@@ -97,6 +137,7 @@ async fn session(
                         ServerMessage::Cancel {
                             attempt_id: job.id.clone(),
                         },
+                        None,
                     )
                     .await?;
                     job.cancelling = true;
@@ -104,15 +145,19 @@ async fn session(
                 }
             } else {
                 let held = std::mem::take(&mut fresh);
-                let run = match app.store.dispatch(agent, held).await? {
+                let dispatch = match worker {
+                    Some(w) => app.store.dispatch_for(agent, held, Some(w)).await?,
+                    None => app.store.dispatch(agent, held).await?,
+                };
+                let run = match dispatch {
                     Dispatch::Refresh => {
                         awaiting = true;
-                        send(socket, ServerMessage::RefreshExtensions).await?;
+                        send(socket, ServerMessage::RefreshExtensions, None).await?;
                         continue;
                     }
                     Dispatch::Idle => {
                         if held {
-                            send(socket, ServerMessage::ReleaseExtensions).await?;
+                            send(socket, ServerMessage::ReleaseExtensions, None).await?;
                             app.changes.send_replace(());
                         }
                         continue;
@@ -130,6 +175,7 @@ async fn session(
                     cancelling: false,
                     deadline: None,
                 });
+                last_chunk = None;
                 let assignment = app.store.assignment(&run.run_id).await?;
                 job.deadline = assignment
                     .as_ref()
@@ -145,6 +191,7 @@ async fn session(
                         lease_secs: LEASE.as_secs(),
                         job: assignment,
                     },
+                    worker.map(|w| (w, job.id.as_str())),
                 )
                 .await?;
                 // Other agents may have deferred work to this now-busy slot.
@@ -155,6 +202,7 @@ async fn session(
         let frame = tokio::select! {
             biased;
             _ = sleep_until(deadline) => bail!("heartbeat expired"),
+            _ = tokio::time::sleep(Duration::from_millis(100)), if worker.is_some() => continue,
             _ = sleep_until(job_deadline.unwrap_or(deadline)), if job_deadline.is_some() => {
                 let job=active.as_mut().context("missing active job")?;
                 ensure!(!job.cancelling,"agent ignored cancellation");
@@ -175,7 +223,32 @@ async fn session(
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Binary(_) => bail!("expected a text frame"),
         };
-        match serde_json::from_str(&text)? {
+        if let Some(w) = worker {
+            let frame: serde_json::Value = serde_json::from_str(&text)?;
+            if frame.get("m10_signature").is_some() {
+                w.signature(&frame)?;
+                continue;
+            }
+        }
+        let message = serde_json::from_str(&text)?;
+        if let Some(w) = worker {
+            w.ready()?;
+            match &message {
+                AgentMessage::Hello { capabilities } | AgentMessage::Ready { capabilities } => {
+                    w.check_worker(capabilities)?;
+                }
+                AgentMessage::Log { attempt_id, .. }
+                | AgentMessage::Finished { attempt_id, .. } => {
+                    let (lease, _) = w.live(attempt_id)?;
+                    ensure!(
+                        serde_json::from_str::<serde_json::Value>(&text)?["m10_lease_id"] == lease,
+                        "worker lease"
+                    );
+                }
+                AgentMessage::Heartbeat => ensure!(ready, "hello required"),
+            }
+        }
+        match message {
             AgentMessage::Hello { capabilities } => {
                 app.store.report(agent, Some(&capabilities)).await?;
                 app.store.contact_received(agent).await;
@@ -203,7 +276,12 @@ async fn session(
                 if !awaiting {
                     deadline = Instant::now() + LEASE;
                 }
-                send(socket, ServerMessage::Heartbeat).await?;
+                send(
+                    socket,
+                    ServerMessage::Heartbeat,
+                    worker.zip(active.as_ref().map(|a| a.id.as_str())),
+                )
+                .await?;
                 app.store.contact_received(agent).await;
             }
             AgentMessage::Log {
@@ -214,6 +292,26 @@ async fn session(
                 if let Some(job) = active.as_mut().filter(|job| job.id == attempt_id) {
                     #[cfg(feature = "log-timing")]
                     let start = std::time::Instant::now();
+                    if let Some(w) = worker {
+                        let hash = super::digest(&text);
+                        if seq < job.next {
+                            ensure!(
+                                seq + 1 == job.next && last_chunk.as_ref() == Some(&hash),
+                                "conflicting log"
+                            );
+                            continue;
+                        }
+                        if seq == 0 {
+                            sqlx::query(
+                                "UPDATE m10_worker_leases SET data_received=1 WHERE attempt_id=?",
+                            )
+                            .bind(&job.id)
+                            .execute(&app.store.pool)
+                            .await?;
+                        }
+                        w.live(&job.id)?;
+                        last_chunk = Some(hash);
+                    }
                     if !job.append(seq, &text).await? {
                         continue;
                     }
@@ -247,9 +345,22 @@ async fn session(
                         .await?;
                         reason = reason.or(gate);
                     }
+                    if let Some(w) = worker {
+                        w.live(&job.id)?;
+                        ensure!(acceleration.is_none(), "unexpected accelerator");
+                    }
                     app.store
-                        .finish_attempt(&attempt_id, exit_code, reason, acceleration.as_ref())
+                        .finish_attempt_bound(
+                            &attempt_id,
+                            exit_code,
+                            reason,
+                            acceleration.as_ref(),
+                            worker,
+                        )
                         .await?;
+                    if let Some(w) = worker {
+                        w.finished();
+                    }
                     *active = None;
                     refresh = true;
                     app.changes.send_replace(());

@@ -41,6 +41,10 @@ pub async fn run(agent: &Agent, worker: &Worker) -> Result<()> {
     let mut retry = Backoff::default();
     loop {
         let err = session::connect(agent, worker, &mut retry).await.err();
+        ensure!(
+            agent.managed.is_none(),
+            "Managed session closed. Enroll again with current PSina grants."
+        );
         // Never print arbitrary HTTP response bodies or headers, including
         // reflected bearer tokens. Only handshake rejections count as denial.
         let denied = matches!(err.as_ref().and_then(|e|e.downcast_ref::<WsError>()),

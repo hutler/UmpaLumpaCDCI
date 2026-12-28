@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+unset NODE_OPTIONS NODE_PATH NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS
+here="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
+if [[ $EUID -eq 0 ]]; then echo 'Use a dedicated non-root account.' >&2; exit 1; fi
+export PATH="$here/runtime:/usr/bin:/bin"
+(cd "$here" && sha256sum --quiet --strict -c SHA256SUMS)
+exec "$here/runtime/node" "$here/lan.mjs" "$@"

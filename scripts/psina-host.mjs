@@ -7,7 +7,7 @@ import {createInterface} from 'node:readline';
 export async function openSmelterHost(binary,data) {
   if (!isAbsolute(binary) || !isAbsolute(data)) throw Error('Expected absolute Smelter paths');
   const env=Object.fromEntries(Object.entries(process.env)
-    .filter(([name])=>/^(home|userprofile|systemroot|windir|temp|tmp|tmpdir|localappdata)$/i.test(name)));
+    .filter(([name])=>/^(home|userprofile|systemroot|windir|temp|tmp|tmpdir|localappdata|path|lode_config_dir|lode_server|lode_token_file)$/i.test(name)));
   const child=spawn(binary,['psina-stdio',data],{
     env,windowsHide:true,stdio:['pipe','pipe','ignore']
   });

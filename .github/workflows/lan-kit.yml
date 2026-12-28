@@ -1,0 +1,51 @@
+name: Smelter M10 Ubuntu LAN kit
+on:
+  pull_request:
+    paths: ['lan-kit/**', 'lan-tests/**', '.github/workflows/lan-kit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: smelt
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: hutler/PSina
+          ref: ccb3e6372ab0e0a936139588649ee8385984e5bf
+          path: psina
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Pin application sources and isolate test hostnames
+        run: |
+          set -euo pipefail
+          git -C smelt diff --exit-code d032ffc1b9bbb43c33848447c5c98f19676bfa7c -- crates scripts web Cargo.toml Cargo.lock
+          ip=$(node -e 'const ip=Object.values(require("os").networkInterfaces()).flat().find(a=>a.family==="IPv4"&&!a.internal&&/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(a.address)); if(!ip)process.exit(1); console.log(ip.address)')
+          echo "LAN_IP=$ip" >> "$GITHUB_ENV"
+          echo "CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          echo "$ip psina.studio.test smelter.studio.test" | sudo tee -a /etc/hosts >/dev/null
+          LAN_IP="$ip" node smelt/lan-tests/fixture.mjs psina
+          git -C psina diff --exit-code -- src adapters migrations Cargo.lock
+      - name: Build exact product and disposable issuer
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          (cd smelt && npm --prefix web ci && npm --prefix web run build && cargo build --locked --workspace)
+          (cd psina && npm ci --no-audit --no-fund --ignore-scripts && cargo build --locked --example lab-cert --bin psina)
+      - name: Package signed slot and offline runtime
+        working-directory: smelt
+        run: bash lan-tests/package.sh
+      - name: Verify the extracted kit on an empty installation
+        run: node smelt/lan-tests/accept.mjs "$RUNNER_TEMP/extracted/smelter-lan" psina

@@ -108,6 +108,9 @@ enum Action {
     ExtensionOverview,
     /// Audit a stopped server's artifact files. Only unreferenced verified blobs can be removed.
     ArtifactStorage {
+        /// Explicitly audit a stopped M10 installation after synchronization.
+        #[arg(long)]
+        psina: bool,
         /// Remove candidates from a previously reviewed plan.
         #[arg(long, requires = "expect_plan")]
         apply: bool,
@@ -117,6 +120,9 @@ enum Action {
     },
     /// Make a verified offline backup of a stopped server.
     Backup {
+        /// Take a fenced, offline snapshot of a linked installation.
+        #[arg(long)]
+        psina: bool,
         #[arg(long)]
         out: PathBuf,
         /// Abort if the copied files exceed this budget.
@@ -125,6 +131,9 @@ enum Action {
     },
     /// Restore into a new data directory, revoke credentials and stop pending work.
     Restore {
+        /// Restore linked history into quarantine. Requires PSina recovery acknowledgement.
+        #[arg(long)]
+        psina: bool,
         #[arg(long)]
         from: PathBuf,
         /// Trusted manifest digest reported by backup.
@@ -133,6 +142,9 @@ enum Action {
     },
     /// Replace all server role tokens and revoke agent and enrollment tokens offline.
     RotateTokens {
+        /// Rotate local credentials on a synchronized M10 installation.
+        #[arg(long)]
+        psina: bool,
         #[arg(long)]
         confirm: bool,
     },
@@ -405,38 +417,63 @@ async fn execute_command(args: Cli) -> Result<()> {
             return crate::server::projects::check_projects(&args.data_dir, *resolve, args.json)
                 .await;
         }
-        Action::ArtifactStorage { apply, expect_plan } => {
+        Action::ArtifactStorage {
+            apply,
+            expect_plan,
+            psina,
+        } => {
             println!(
                 "{}",
-                Box::pin(operations::artifact_storage(
+                Box::pin(operations::audit_artifacts(
                     &args.data_dir,
                     *apply,
                     expect_plan.as_deref(),
+                    *psina,
                 ))
                 .await?
             );
             return Ok(());
         }
-        Action::Backup { out, max_bytes } => {
+        Action::Backup {
+            out,
+            max_bytes,
+            psina,
+        } => {
             println!(
                 "{}",
-                operations::backup(&args.data_dir, out, *max_bytes).await?
+                Box::pin(operations::create_backup(
+                    &args.data_dir,
+                    out,
+                    *max_bytes,
+                    *psina
+                ))
+                .await?
             );
             return Ok(());
         }
-        Action::Restore { from, sha256 } => {
+        Action::Restore {
+            from,
+            sha256,
+            psina,
+        } => {
             println!(
                 "{}",
-                Box::pin(operations::restore(&args.data_dir, from, sha256)).await?
+                Box::pin(operations::restore_backup(
+                    &args.data_dir,
+                    from,
+                    sha256,
+                    *psina
+                ))
+                .await?
             );
             return Ok(());
         }
-        Action::RotateTokens { confirm } => {
+        Action::RotateTokens { confirm, psina } => {
             ensure!(
                 *confirm,
                 "rotate-tokens revokes all access and requires --confirm"
             );
-            println!("{}", operations::rotate(&args.data_dir).await?);
+            println!("{}", operations::rotate(&args.data_dir, *psina).await?);
             return Ok(());
         }
         Action::Init { host } => {

@@ -15,7 +15,7 @@ use std::{
 use tempfile::{NamedTempFile, TempDir};
 
 mod artifact_storage;
-pub(crate) use artifact_storage::artifact_storage;
+pub(crate) use artifact_storage::audit_artifacts;
 
 const ROTATING: &str = ".rotation-pending";
 
@@ -216,19 +216,26 @@ fn manifest(files: &Inventory) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(1, files))?)
 }
 
-async fn database(data: &Path) -> Result<SqliteConnection> {
+async fn database(data: &Path, linked: bool) -> Result<SqliteConnection> {
     let path = data.join("smelter.db");
     ensure!(regular(&path)?.is_file(), "missing database");
     let mut db =
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path)).await?;
-    smelter_db::ensure_unlinked(&mut db).await?;
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&mut db)
-        .await?;
-    ensure!(
-        (1..=10).contains(&version),
-        "unsupported server schema {version}"
-    );
+    if linked {
+        ensure!(
+            smelter_db::check_open(&mut db, true).await?,
+            "PSina linked catalogue required"
+        );
+    } else {
+        smelter_db::ensure_unlinked(&mut db).await?;
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(
+            (1..=10).contains(&version),
+            "unsupported server schema {version}"
+        );
+    }
     ensure!(
         sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
             .fetch_one(&mut db)
@@ -280,7 +287,7 @@ fn quarantine_plan(data: &Path) -> Result<Vec<(&'static str, String)>> {
     Ok(moves)
 }
 
-async fn validate(data: &Path, files: &Inventory) -> Result<()> {
+async fn validate(data: &Path, files: &Inventory, linked: bool) -> Result<()> {
     for name in ["admin.token", "key.pem", "cert.pem", "smelter.db"] {
         ensure!(files.contains_key(name), "incomplete server data: {name}");
     }
@@ -291,7 +298,7 @@ async fn validate(data: &Path, files: &Inventory) -> Result<()> {
             "expected token file: {name}"
         );
     }
-    let mut db = database(data).await?;
+    let mut db = database(data, linked).await?;
     let logs: Vec<String> =
         sqlx::query_scalar("SELECT run_id FROM runs WHERE status IN ('succeeded','failed')")
             .fetch_all(&mut db)
@@ -329,10 +336,36 @@ async fn preflight(data: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn journal(db: &mut SqliteConnection, action: &str, evidence: Value) -> Result<()> {
+    sqlx::query("INSERT INTO m10_maintenance(action,evidence) VALUES(?,?)")
+        .bind(action)
+        .bind(evidence.to_string())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) async fn backup(data: &Path, out: &Path, limit: Option<u64>) -> Result<Value> {
+    create_backup(data, out, limit, false).await
+}
+
+pub(crate) async fn create_backup(
+    data: &Path,
+    out: &Path,
+    limit: Option<u64>,
+    linked: bool,
+) -> Result<Value> {
     let _lock = lock_data(data)?;
     rotation_complete(data)?;
-    preflight(data).await?;
+    if linked {
+        ensure!(
+            smelter_db::check_directory(data, true).await?,
+            "PSina linked catalogue required"
+        );
+    } else {
+        preflight(data).await?;
+    }
     let tmp = stage(data, out)?;
     let copy = tmp.path().join("data");
     fs::create_dir(&copy)?;
@@ -340,12 +373,22 @@ pub(crate) async fn backup(data: &Path, out: &Path, limit: Option<u64>) -> Resul
     // have been stopped by a crash and must not be changed by this command.
     let budget = limit.unwrap_or(u64::MAX);
     walk(data, Some(&copy), budget, true)?;
-    let mut db = database(&copy).await?;
+    let mut db = database(&copy, linked).await?;
     let schema: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut db)
         .await?;
     // Drop only interrupted uploads in the private copy, never in the source.
     super::artifacts::ingest::recover(&mut db, &copy.join("artifacts"), None).await?;
+    if linked {
+        // A raw copy of the snapshot must never start as a second installation.
+        let mut tx = db.begin().await?;
+        let state = smelter_db::catalogue(&mut tx).await?;
+        ensure!(state.settled, "PSina reconciliation required before backup");
+        let id = super::psina::mode_control::recover(&mut tx).await?;
+        revoke_workers(&mut tx).await?;
+        journal(&mut tx, "backup", json!({"snapshot_id":id,"schema":schema})).await?;
+        tx.commit().await?;
+    }
     let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
         .fetch_one(&mut db)
         .await?;
@@ -356,7 +399,7 @@ pub(crate) async fn backup(data: &Path, out: &Path, limit: Option<u64>) -> Resul
         .open(copy.join("smelter.db"))?
         .sync_all()?;
     let files = walk(&copy, None, budget, false)?;
-    validate(&copy, &files).await?;
+    validate(&copy, &files, linked).await?;
     quarantine_plan(&copy).context("backup: check configuration layout")?;
     let body = manifest(&files)?;
     let sha256 = hex::encode(Sha256::digest(&body));
@@ -389,8 +432,8 @@ pub(super) async fn revoke_workers(db: &mut SqliteConnection) -> Result<(u64, u6
 }
 
 // Role files are replaced individually, never truncated in place.
-async fn revoke(data: &Path, restoring: bool) -> Result<Value> {
-    let mut db = database(data).await?;
+async fn revoke(data: &Path, restoring: bool, linked: bool) -> Result<Value> {
+    let mut db = database(data, linked).await?;
     let mut tx = db.begin().await?;
     let mut stopped = 0;
     let mut checks = 0;
@@ -430,6 +473,39 @@ async fn revoke(data: &Path, restoring: bool) -> Result<Value> {
         }
     }
     let (agents, enrollments) = revoke_workers(&mut tx).await?;
+    let recovery_id = if restoring && linked {
+        let state = smelter_db::catalogue(&mut tx).await?;
+        ensure!(
+            state.m10()
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT phase='recovery' FROM psina_control WHERE id=1"
+                )
+                .fetch_one(&mut *tx)
+                .await?,
+            "require a fenced PSina snapshot"
+        );
+        let snapshot_id: String = sqlx::query_scalar("SELECT recovery_id FROM psina_control")
+            .fetch_one(&mut *tx)
+            .await?;
+        let id = super::psina::mode_control::recover(&mut tx).await?;
+        journal(
+            &mut tx,
+            "restore",
+            json!({"snapshot_id":snapshot_id,"recovery_id":id,"stopped":stopped}),
+        )
+        .await?;
+        Some(id)
+    } else {
+        None
+    };
+    if linked {
+        journal(
+            &mut tx,
+            "revoke-access",
+            json!({"roles":ROLE_TOKENS.len(),"agents":agents,"invitations":enrollments}),
+        )
+        .await?;
+    }
     let mut staged = vec![];
     for name in ROLE_TOKENS {
         let mut token = NamedTempFile::new_in(data).map_err(temp_error)?;
@@ -453,19 +529,42 @@ async fn revoke(data: &Path, restoring: bool) -> Result<Value> {
     sync_dir(data)?;
     fs::remove_file(marker)?;
     sync_dir(data)?;
-    Ok(
-        json!({"roles":ROLE_TOKENS.len(),"agents":agents,"enrollments":enrollments,
-        "stopped":stopped,"checks":checks,"events":events}),
-    )
+    let mut report = json!({"roles":ROLE_TOKENS.len(),"agents":agents,"enrollments":enrollments,
+        "stopped":stopped,"checks":checks,"events":events});
+    if let Some(id) = recovery_id {
+        report["recovery_id"] = json!(id);
+        report["ready"] = json!(false);
+    }
+    Ok(report)
 }
 
-pub(crate) async fn rotate(data: &Path) -> Result<Value> {
+pub(crate) async fn rotate(data: &Path, linked: bool) -> Result<Value> {
     let _lock = lock_data(data)?;
-    preflight(data).await?;
-    revoke(data, false).await
+    if linked {
+        let state = smelter_db::inspect_directory(data)
+            .await?
+            .context("missing PSina database")?;
+        ensure!(
+            state.m10() && state.settled,
+            "PSina reconciliation required"
+        );
+    } else {
+        preflight(data).await?;
+    }
+    revoke(data, false, linked).await
 }
 
+#[cfg(test)]
 pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Value> {
+    restore_backup(data, from, sha256, false).await
+}
+
+pub(crate) async fn restore_backup(
+    data: &Path,
+    from: &Path,
+    sha256: &str,
+    linked: bool,
+) -> Result<Value> {
     let tmp = stage(from, data).context("restore: prepare destination")?;
     let input = from.join("data");
     ensure!(
@@ -495,7 +594,7 @@ pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Va
         hex::encode(Sha256::digest(manifest(&files)?)).eq_ignore_ascii_case(sha256),
         "restore: backup files differ from manifest"
     );
-    validate(tmp.path(), &files)
+    validate(tmp.path(), &files, linked)
         .await
         .context("restore: validate database and inventory")?;
     let moves = quarantine_plan(tmp.path()).context("restore: inspect configuration")?;
@@ -507,14 +606,31 @@ pub(crate) async fn restore(data: &Path, from: &Path, sha256: &str) -> Result<Va
         disabled.push(name);
         disabled_files.insert(name, target);
     }
-    let mut report = revoke(tmp.path(), true)
+    let mut report = revoke(tmp.path(), true, linked)
         .await
         .context("restore: revoke access and pending work")?;
     // Exercise the real migrations before publishing the directory. All
     // pending attempts have already been stopped, so this cannot retry work.
-    let store = Store::open(tmp.path())
-        .await
-        .context("restore: migrate database")?;
+    let store = if linked {
+        // Never install the snapshot's server identity on another machine.
+        let tls = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+        ])?;
+        for (name, pem) in [
+            ("key.pem", tls.signing_key.serialize_pem()),
+            ("cert.pem", tls.cert.pem()),
+        ] {
+            let mut file = NamedTempFile::new_in(tmp.path())?;
+            file.write_all(pem.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist(tmp.path().join(name))?;
+        }
+        Store::open_psina(tmp.path()).await
+    } else {
+        Store::open(tmp.path()).await
+    }
+    .context("restore: migrate database")?;
     // Re-enabling a catalog must never resurrect permission from a backup.
     // Store::open installs the journal even for backups predating deployments.
     let revoked = super::deployments::restore(&store).await;
@@ -578,7 +694,7 @@ mod tests {
         assert!(!restored.join("extensions.lock").exists());
         assert_eq!(fs::read(restored.join("extensions.json.disabled"))?, b"{}");
         for (dir, version, state) in [(&data, 1, "queued"), (&restored, 9, "cancelled")] {
-            let mut db = database(dir).await?;
+            let mut db = database(dir, false).await?;
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("PRAGMA user_version")
                     .fetch_one(&mut db)
@@ -605,10 +721,10 @@ mod tests {
         let reader = dir.join("reader.token");
         fs::remove_file(&reader)?;
         fs::create_dir(&reader)?;
-        assert!(rotate(dir).await.is_err());
+        assert!(rotate(dir, false).await.is_err());
         assert!(rotation_complete(dir).is_err());
         fs::remove_dir(reader)?;
-        rotate(dir).await?;
+        rotate(dir, false).await?;
         rotation_complete(dir)?;
         Ok(())
     }
@@ -628,10 +744,10 @@ mod tests {
             VALUES('p','test','hash','local','{}','test','pending','success');")
             .execute(&store.pool).await?;
         store.pool.close().await;
-        let report = revoke(dir, true).await?;
+        let report = revoke(dir, true, false).await?;
         assert_eq!(report["checks"], 1);
         assert_eq!(report["events"], 1);
-        let mut db = database(dir).await?;
+        let mut db = database(dir, false).await?;
         assert!(
             sqlx::query_scalar::<_, bool>("SELECT skipped FROM event_targets")
                 .fetch_one(&mut db)

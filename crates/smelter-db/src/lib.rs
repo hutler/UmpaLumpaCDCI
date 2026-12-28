@@ -5,8 +5,8 @@ use std::{fs, path::Path};
 
 mod psina;
 pub use psina::{
-    Catalogue, LegacyPsina, MaintenanceDenied, Mode, check_directory, check_open, ensure_unlinked,
-    init_psina, inspect_directory, switch_mode,
+    Catalogue, LegacyPsina, MaintenanceDenied, Mode, catalogue, check_directory, check_open,
+    ensure_unlinked, init_psina, inspect_directory, switch_mode,
 };
 
 /// Caller holds the maintenance lock. Close the connection before dropping

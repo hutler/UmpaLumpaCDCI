@@ -96,7 +96,51 @@ struct Manifest {
     version: [u32; 3],
     build: u64,
     schema: u32,
+    #[serde(default)]
+    compatibility: Option<serde_json::Value>,
     files: BTreeMap<String, String>,
+}
+
+const REQUIRED_HOST: &[&str] = &[
+    "psina-host.mjs",
+    "psina-link.mjs",
+    "m10-mode.mjs",
+    "m10-authority.mjs",
+    "m10-site.mjs",
+    "m10-portal.mjs",
+    "m10-host.mjs",
+    "m10-worker.mjs",
+    "m10-publisher.mjs",
+    "m10-machine.mjs",
+    "m10-navigation.mjs",
+    "m10-peer.mjs",
+    "m10-lode.mjs",
+    "m10-shnir.mjs",
+];
+
+impl Manifest {
+    fn validate(&self) -> Result<()> {
+        if self.format == 1 && self.compatibility.is_none() {
+            return Ok(());
+        }
+        let expected = serde_json::json!({
+            "setup":2,"capability":"smelter.m10.v1","host":1,"adapter":"F14",
+            "roles":["server","agent","publisher"],"metadata":1,"journal":1,
+            "linked":[[9,2009],[10,2010]],"modes":["standalone","pilot","managed"],
+            "offline_import":[[9,1009],[10,1010]],"update":"same-state","rollback":"same-state"
+        });
+        ensure!(
+            self.format == 2 && self.schema == 9 && self.compatibility.as_ref() == Some(&expected),
+            "missing or incompatible M10 manifest"
+        );
+        for name in REQUIRED_HOST {
+            ensure!(
+                self.files.contains_key(&format!("scripts/{name}")),
+                "missing host script {name}"
+            );
+        }
+        Ok(())
+    }
 }
 
 struct Release {
@@ -131,7 +175,7 @@ impl Release {
             .verify(&signed, &signature)
             .map_err(|_| anyhow::anyhow!("invalid release signature"))?;
         let manifest: Manifest = serde_json::from_slice(&signed)?;
-        ensure!(manifest.format == 1, "unsupported manifest format");
+        manifest.validate()?;
         ensure!(manifest.protocol == WIRE_VERSION, "incompatible protocol");
         ensure!(
             manifest.platform == format!("{}-{}", env::consts::OS, env::consts::ARCH),
@@ -179,11 +223,50 @@ impl Release {
         self.verify(dest, name)
     }
 
+    fn host(&self, component: Component, source: &Path, destination: Option<&Path>) -> Result<()> {
+        if self.manifest.format != 2 || component == Component::Agent {
+            return Ok(());
+        }
+        ensure!(
+            source.join("scripts").symlink_metadata()?.is_dir(),
+            "invalid host directory"
+        );
+        if let Some(dir) = destination {
+            fs::create_dir(dir.join("scripts"))?;
+        }
+        for (path, hash) in &self.manifest.files {
+            let Some(name) = path.strip_prefix("scripts/") else {
+                continue;
+            };
+            ensure!(
+                REQUIRED_HOST.contains(&name)
+                    || name
+                        .strip_prefix("m10-")
+                        .and_then(|s| s.strip_suffix(".mjs"))
+                        .is_some_and(|s| !s.is_empty()
+                            && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')),
+                "invalid host file"
+            );
+            let bytes = read_regular(&source.join(path), 1024 * 1024)?;
+            ensure!(
+                *hash == format!("{:x}", Sha256::digest(&bytes)),
+                "digest mismatch for {name}"
+            );
+            if let Some(dir) = destination {
+                let mut out = File::create_new(dir.join(path))?;
+                out.write_all(&bytes)?;
+                out.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
     fn stage(&self, source: &Path, root: &Path, component: Component) -> Result<()> {
         let stage = tempfile::tempdir_in(root)?;
         for name in component.names() {
             self.stage_binary(source, stage.path(), name)?;
         }
+        self.host(component, source, Some(stage.path()))?;
         fs::write(stage.path().join(MANIFEST), &self.signed)?;
         fs::write(stage.path().join(SIGNATURE), &self.signature)?;
         let target = root.join(self.id());
@@ -202,6 +285,7 @@ impl Release {
             for name in component.names() {
                 self.verify(&target, name)?;
             }
+            self.host(component, &target, None)?;
         } else {
             fs::rename(stage.path(), target)?;
         }
@@ -218,6 +302,9 @@ struct Installation {
     previous: Option<String>,
     highest: ([u32; 3], u64),
     schema: u32,
+    // Older launchers reject this field before attempting any switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup_format: Option<u32>,
 }
 
 impl Installation {
@@ -257,6 +344,7 @@ impl Installation {
         for name in self.component.names() {
             release.verify(&dir, name)?;
         }
+        release.host(self.component, &dir, None)?;
         Ok((dir, release.manifest))
     }
 }
@@ -287,6 +375,7 @@ fn install(root: &Path, component: Component, key: String, package: &Path) -> Re
         previous: None,
         highest: (release.manifest.version, release.manifest.build),
         schema: release.manifest.schema,
+        setup_format: (release.manifest.format == 2).then_some(2),
     }
     .save(dir)?;
     fs::rename(dir, root)?;
@@ -296,17 +385,35 @@ fn install(root: &Path, component: Component, key: String, package: &Path) -> Re
 // The signed schema field is the fresh-install baseline. Starting in 1.3.0
 // the same server also reads schema 10 after the first accelerated submission.
 // Check the actual data while the service lock is held, before changing slots.
-fn check_server(data: &Path, target: &Manifest) -> Result<()> {
+fn check_server(root: &Path, state: &Installation, data: &Path, target: &Manifest) -> Result<()> {
     let path = data.join("smelter.db");
     let wal = data.join("smelter.db-wal");
     if !path.try_exists()? && !wal.try_exists()? {
         return Ok(()); // A new installation may not have been started yet.
     }
-    let version = tokio::runtime::Builder::new_current_thread()
+    let catalogue = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(smelter_db::switchable_schema(&path, &wal))
-        .context("cannot verify stopped server database; run doctor before switching")?;
+        .block_on(smelter_db::inspect_directory(data))
+        .context("cannot verify stopped server database; run doctor before switching")?
+        .context("missing stopped server database")?;
+    if catalogue.mode != smelter_db::Mode::Standalone {
+        ensure!(
+            catalogue.m10()
+                && catalogue.settled
+                && target.format == 2
+                && state.setup_format == Some(2),
+            smelter_db::MaintenanceDenied
+        );
+        let (_, active) = state.verified_slot(root, &state.active)?;
+        ensure!(
+            active.format == 2 && active.compatibility == target.compatibility,
+            "incompatible PSina source"
+        );
+        return Ok(());
+    }
+    let version = catalogue.schema;
+    ensure!(version > 0, "unsupported server schema");
     if version == 10 {
         ensure!(
             target.version >= [1, 3, 0],
@@ -345,9 +452,12 @@ fn switch(root: &Path, package: Option<&Path>) -> Result<()> {
                 state.schema == release.manifest.schema,
                 "database schema change needs an offline backup and a fresh installation"
             );
-            check_server(&data, &release.manifest)?;
+            check_server(root, &state, &data, &release.manifest)?;
         }
         release.stage(package, root, state.component)?;
+        if release.manifest.format == 2 {
+            state.setup_format = Some(2);
+        }
         state.highest = version;
         state.previous = Some(state.active);
         state.active = release.id();
@@ -355,7 +465,7 @@ fn switch(root: &Path, package: Option<&Path>) -> Result<()> {
         let id = state.previous.take().context("no previous release")?;
         let (_, target) = state.verified_slot(root, &id)?;
         if state.component == Component::Server {
-            check_server(&data, &target)?;
+            check_server(root, &state, &data, &target)?;
         }
         state.previous = Some(state.active);
         state.active = id;

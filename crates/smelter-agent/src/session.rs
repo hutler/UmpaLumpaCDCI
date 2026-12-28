@@ -32,6 +32,12 @@ pub async fn connect(
     request
         .headers_mut()
         .insert(PROTOCOL_HEADER, HeaderValue::from_static(WIRE_VERSION));
+    if agent.managed.is_some() {
+        request.headers_mut().insert(
+            "x-smelter-worker",
+            HeaderValue::from_static("smelter.m10.v1"),
+        );
+    }
     let connector = Connector::Rustls(agent.tls.clone());
     let (ws, response) = timeout(
         LEASE,
@@ -48,8 +54,16 @@ pub async fn connect(
         ),
         "incompatible server protocol"
     );
+    ensure!(
+        agent.managed.is_none()
+            || response
+                .headers()
+                .get("x-smelter-worker")
+                .is_some_and(|v| v == "smelter.m10.v1"),
+        "managed listener required"
+    );
     eprintln!("Agent {} connected", agent.credentials.agent_id);
-    serve(ws, worker, retry).await
+    serve(ws, worker, retry, agent.managed.as_ref()).await
 }
 
 /// Session owns the attempt; losing the connection immediately drops its tree.
@@ -207,11 +221,14 @@ async fn serve<S>(
     mut ws: WebSocketStream<S>,
     worker: &Worker,
     retry: &mut crate::reconnect::Backoff,
+    signer: Option<&crate::credentials::Signer>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut beat = interval(Duration::from_secs(2));
+    let managed = signer.is_some();
+    let mut m10_lease: Option<String> = None;
+    let mut beat = interval(Duration::from_millis(if managed { 500 } else { 2000 }));
     beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut lease = LEASE;
     let mut deadline = Instant::now() + lease;
@@ -299,11 +316,30 @@ where
                     Message::Ping(_) | Message::Pong(_) => continue,
                     _ => bail!("unexpected WebSocket message"),
                 };
-                let message = serde_json::from_str(&text)?;
+                if let Some(signer)=signer {
+                    let frame:serde_json::Value=serde_json::from_str(&text)?;
+                    if let Some(raw)=frame["m10_sign"].as_str() {
+                        let response=serde_json::json!({"m10_signature":signer.proof(raw)?,"challenge":frame["challenge"]});
+                        timeout_at(deadline,ws.send(Message::Text(response.to_string().into()))).await??;
+                        continue;
+                    }
+                }
+                let message:ServerMessage = serde_json::from_str(&text)?;
+                if managed && (matches!(message,ServerMessage::Assign{..}) || (active.is_some() && matches!(message,ServerMessage::Heartbeat))) {
+                    let frame:serde_json::Value=serde_json::from_str(&text)?;
+                    let key=frame["m10_lease_id"].as_str().filter(|k|!k.is_empty()).context("no worker lease")?;
+                    ensure!(m10_lease.as_ref().is_none_or(|old|old==key),"lease changed");
+                    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+                    let expiry=frame["m10_deadline_ms"].as_u64().context("no grant expiry")?;
+                    ensure!(expiry>now && expiry-now<=5000 && Instant::now()<deadline,"expired worker decision");
+                    let ttl=frame["m10_ttl_ms"].as_u64().filter(|v| (1..=5000).contains(v)).context("invalid worker TTL")?;
+                    deadline=Instant::now()+Duration::from_millis(ttl.min(expiry-now));
+                    m10_lease=Some(key.to_owned());
+                }
                 retry.reset();
                 match message {
                     ServerMessage::Heartbeat => {
-                        if reservation.is_none() { deadline = Instant::now() + lease; }
+                        if reservation.is_none() && (!managed || active.is_none()) { deadline = Instant::now() + lease; }
                     }
                     ServerMessage::RefreshExtensions => {
                         ensure!(active.is_none() && reservation.is_none(), "unexpected registry refresh");
@@ -318,8 +354,14 @@ where
                         }
                         reservation = None;
                         lease = Duration::from_secs(lease_secs);
-                        deadline = Instant::now() + lease;
-                        active = Some(Attempt::start(worker, run_id, attempt_id, command, job)?);
+                        if !managed { deadline = Instant::now() + lease; }
+                        let assigned;
+                        let executor=if managed {
+                            let frame:serde_json::Value=serde_json::from_str(&text)?;
+                            assigned=worker.assigned(frame["m10_transfer"].as_str().filter(|v|v.len()>=32).context("no transfer credential")?);
+                            &assigned
+                        } else {worker};
+                        active = Some(Attempt::start(executor, run_id, attempt_id, command, job)?);
                     }
                     ServerMessage::Cancel {attempt_id} => {
                         if let Some(job) = active.as_mut().filter(|job| job.id == attempt_id) {
@@ -341,7 +383,20 @@ where
                 message
             }
         };
-        let text = serde_json::to_string(&reply)?;
+        let text = if managed
+            && matches!(
+                reply,
+                AgentMessage::Finished { .. } | AgentMessage::Log { .. }
+            ) {
+            let mut frame = serde_json::to_value(&reply)?;
+            frame["m10_lease_id"] = m10_lease.clone().context("missing worker lease")?.into();
+            if active.is_none() {
+                m10_lease = None;
+            }
+            serde_json::to_string(&frame)?
+        } else {
+            serde_json::to_string(&reply)?
+        };
         timeout_at(deadline, ws.send(Message::Text(text.into()))).await??;
     }
 }
@@ -487,7 +542,9 @@ mod tests {
         let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let agent =
-            tokio::spawn(async move { serve(client, &worker, &mut Default::default()).await });
+            tokio::spawn(
+                async move { serve(client, &worker, &mut Default::default(), None).await },
+            );
         timeout(Duration::from_secs(8), async {
             let frame = server.next().await.unwrap()?.into_data();
             assert!(matches!(
@@ -540,7 +597,7 @@ mod tests {
         let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let agent =
-            tokio::spawn(async move { serve(client, &work, &mut Default::default()).await });
+            tokio::spawn(async move { serve(client, &work, &mut Default::default(), None).await });
         timeout(Duration::from_secs(8), async {
             let assign = ServerMessage::Assign {
                 run_id: "r".into(),

@@ -308,14 +308,16 @@ impl Store {
             let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
                 .fetch_one(&mut *tx)
                 .await?;
-            if matches!(version, 9 | 1009) {
+            if matches!(version, 9 | 1009 | 2009) {
                 if self.block_accelerator_migration {
                     return Err(MigrationDenied::Blocked.into());
                 }
                 if !allow_migration {
                     return Err(MigrationDenied::Confirm.into());
                 }
-                sqlx::query(if version == 1009 {
+                sqlx::query(if version == 2009 {
+                    "PRAGMA user_version=2010"
+                } else if version == 1009 {
                     "PRAGMA user_version=1010"
                 } else {
                     "PRAGMA user_version=10"
@@ -506,6 +508,14 @@ impl Store {
     }
 
     pub(in crate::server) async fn dispatch(&self, agent: &str, fresh: bool) -> Result<Dispatch> {
+        self.dispatch_for(agent, fresh, None).await
+    }
+    pub(in crate::server) async fn dispatch_for(
+        &self,
+        agent: &str,
+        fresh: bool,
+        worker: Option<&crate::server::managed_worker::Binding>,
+    ) -> Result<Dispatch> {
         // One SQLite connection serializes selection and assignment. Each agent has one slot.
         let mut tx = self.pool.begin().await?;
         let choices = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
@@ -538,11 +548,16 @@ impl Store {
         for (key, pipeline, name) in choices {
             let mut accelerator = None;
             if let (Some(pipeline), Some(name)) = (pipeline, name) {
+                if let Some(worker) = worker
+                    && (worker.reserved(&key) || !worker.accepts(&mut tx, &pipeline).await?)
+                {
+                    continue;
+                }
                 // Older M0 agents do not send Hello and must never receive a checkout.
                 let Some(me) = available.get(agent) else {
                     continue;
                 };
-                let plan = match plans.entry(pipeline) {
+                let plan = match plans.entry(pipeline.clone()) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
                         let json = sqlx::query_scalar::<_, String>(
@@ -568,11 +583,15 @@ impl Store {
                 let Some(mine) = rank(me) else {
                     continue;
                 };
-                if available
-                    .values()
-                    .any(|other| rank(other).is_some_and(|r| r > mine))
+                if worker.is_none()
+                    && available
+                        .values()
+                        .any(|other| rank(other).is_some_and(|r| r > mine))
                 {
                     continue;
+                }
+                if worker.is_some_and(|w| w.pending(&key)) {
+                    return Ok(Dispatch::Idle);
                 }
                 // Refresh outside the transaction. Re-run the entire selection
                 // after the agent confirms its current pins under a read lock.
@@ -585,6 +604,18 @@ impl Store {
                     tx.commit().await?;
                     return Ok(Dispatch::Refresh);
                 }
+                if let Some(worker) = worker {
+                    if plan.isolated != worker.isolated()
+                        || job.publish
+                        || job.accelerator.is_some()
+                        || plan.engine.is_some()
+                    {
+                        continue;
+                    }
+                    if !worker.offer(&pipeline, &key)? {
+                        return Ok(Dispatch::Idle);
+                    }
+                }
                 if let Some(mut spec) = job.accelerator.clone() {
                     let profile = accelerator_match(me, plan, job, now)
                         .ok()
@@ -593,7 +624,7 @@ impl Store {
                     spec.pin = Some(profile.pin.clone());
                     accelerator = Some(serde_json::to_string(&spec)?);
                 }
-            } else if available.get(agent).is_some_and(|c| c.isolation) {
+            } else if worker.is_some() || available.get(agent).is_some_and(|c| c.isolation) {
                 continue;
             }
             let assigned = sqlx::query(
@@ -613,6 +644,10 @@ impl Store {
             .bind(key)
             .fetch_one(&mut *tx)
             .await?;
+            if let Some(b) = worker {
+                b.record(&mut tx, assigned.get("run_id"), assigned.get("attempt_id"))
+                    .await?;
+            }
             tx.commit().await?;
             // Project names are for history and the queue, not worker dispatch.
             return Ok(Dispatch::Assign(Box::new(run(assigned, None)?)));
@@ -658,7 +693,13 @@ pub(super) async fn lost(tx: &mut SqliteConnection, attempt: &str, reason: &str)
     if let (Some(name), Some(json)) = (name, json) {
         let plan: Plan = serde_json::from_str(&json)?;
         let job = &plan.jobs[&name];
-        retry = job.safe_retry
+        // A managed assignment cannot be retried under another attempt's grants.
+        let managed = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&mut *tx)
+            .await?
+            >= 1000;
+        retry = !managed
+            && job.safe_retry
             && job.accelerator.is_none()
             && !job.publish
             && job.step.is_none()

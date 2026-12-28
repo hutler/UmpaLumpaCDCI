@@ -1,7 +1,7 @@
 // Trusted release workstation only. Sign the four local executables after testing them.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const windows = process.platform === 'win32';
@@ -80,15 +80,45 @@ function seal(key, root) {
     version = number;
     files[binary] = hash(path);
   }
+  // Bare packages keep the autonomous format. Only an authenticated host
+  // running scripts shipped with this exact slot may operate M10.
+  const scripts=join(root,'scripts');
+  let compatibility;
+  if(action==='sign-m10') {
+    mkdirSync(scripts,{mode:0o700});
+    for (const name of readdirSync(import.meta.dirname)) {
+      if(!/^(m10-[a-z-]+|psina-host|psina-link)\.mjs$/.test(name)) continue;
+      const src=join(import.meta.dirname,name);
+      if(!lstatSync(src).isFile()) throw Error('Expected regular host script '+name);
+      writeFileSync(join(scripts,name),readFileSync(src),{flag:'wx'});
+    }
+  }
+  if(existsSync(scripts)) {
+    if(!lstatSync(scripts).isDirectory()) throw Error('Expected scripts directory');
+    const names=new Set(['psina-host.mjs','psina-link.mjs','m10-mode.mjs','m10-authority.mjs','m10-site.mjs','m10-portal.mjs','m10-host.mjs','m10-worker.mjs','m10-publisher.mjs','m10-machine.mjs',
+      'm10-navigation.mjs','m10-peer.mjs','m10-lode.mjs','m10-shnir.mjs']);
+    for (const name of readdirSync(scripts)) if(/^m10-[a-z-]+\.mjs$/.test(name)) names.add(name);
+    for (const name of names) {
+      const path=join(scripts,name);
+      if(!lstatSync(path).isFile()) throw Error('Expected regular host script '+name);
+      files['scripts/'+name]=hash(path);
+    }
+    compatibility={
+      setup:2, capability:'smelter.m10.v1', host:1, adapter:'F14', roles:['server','agent','publisher'],
+      metadata:1, journal:1, linked:[[9,2009],[10,2010]], modes:['standalone','pilot','managed'],
+      offline_import:[[9,1009],[10,1010]], update:'same-state', rollback:'same-state',
+    };
+  }
   const bytes = Buffer.from(
     JSON.stringify(
       {
-        format: 1,
+        format: compatibility?2:1,
         protocol: '1',
         platform: platform + '-' + arch,
         version: version.split('.').map(Number),
         build: Date.now(),
         schema: 9,
+        compatibility,
         files,
       },
       null,
@@ -101,8 +131,8 @@ function seal(key, root) {
 }
 
 const [action, file, dir, ...extra] = process.argv.slice(2);
-if (!file || extra.length || !['keygen', 'sign'].includes(action) || !!dir !== (action === 'sign')) {
-  throw Error('Usage: keygen KEY_PATH or sign KEY_PATH PACKAGE_DIRECTORY');
+if (!file || extra.length || !['keygen', 'sign','sign-m10'].includes(action) || !!dir !== (action !== 'keygen')) {
+  throw Error('Usage: keygen KEY_PATH or sign|sign-m10 KEY_PATH PACKAGE_DIRECTORY');
 }
 const location = keyLocation(file);
 if (dir) {

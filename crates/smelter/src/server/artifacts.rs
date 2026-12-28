@@ -1,4 +1,5 @@
 //! Attempt-scoped uploads into an immutable content-addressed store.
+use super::managed_worker::Binding;
 use super::{Error, Id, MISSING, Shared, Store, UNAUTHORIZED, bearer, can_read};
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -34,9 +35,12 @@ const FORBIDDEN: Error = Error(
 );
 
 pub(super) fn routes() -> Router<Shared> {
+    worker_routes().route("/runs/{id}/artifacts", get(list))
+}
+
+pub(super) fn worker_routes() -> Router<Shared> {
     Router::new()
         .route("/attempts/{attempt}/artifact", put(upload))
-        .route("/runs/{id}/artifacts", get(list))
         .route("/runs/{id}/artifact", get(download))
 }
 
@@ -103,8 +107,18 @@ pub(super) fn directory(store: &Store) -> PathBuf {
     store.logs.with_file_name("artifacts")
 }
 
-async fn attempt(store: &Store, headers: &HeaderMap, id: &str) -> Result<Box<Assignment>, Error> {
-    let agent = store.agent(bearer(headers)?).await?.ok_or(UNAUTHORIZED)?;
+async fn attempt(
+    store: &Store,
+    headers: &HeaderMap,
+    id: &str,
+    worker: Option<&Binding>,
+) -> Result<Box<Assignment>, Error> {
+    let agent = if let Some(w) = worker {
+        w.live(id).map_err(|_| FORBIDDEN)?;
+        w.agent().to_owned()
+    } else {
+        store.agent(bearer(headers)?).await?.ok_or(UNAUTHORIZED)?
+    };
     let run: Option<String> = sqlx::query_scalar(
         "SELECT run_id FROM runs WHERE agent_id=? AND attempt_id=? AND status='running'",
     )
@@ -124,10 +138,12 @@ async fn upload(
     Id(id): Id<String>,
     Query(q): Query<ArtifactQuery>,
     headers: HeaderMap,
+    binding: Option<axum::Extension<Binding>>,
     body: Body,
 ) -> Result<StatusCode, Error> {
     let store = &app.store;
-    let job = attempt(store, &headers, &id).await?;
+    let worker = binding.as_deref();
+    let job = attempt(store, &headers, &id, worker).await?;
     if !job.artifacts.contains(&q.path) {
         return Err(FORBIDDEN);
     }
@@ -144,8 +160,18 @@ async fn upload(
     let dir = directory(store);
     tokio::fs::create_dir_all(&dir).await?;
     let (name, file, stage) = ingest::begin(store, &dir).await?;
+    let body = if let Some(w) = worker.cloned() {
+        let id = id.clone();
+        Body::from_stream(body.into_data_stream().map(move |chunk| {
+            w.live(&id)
+                .map_err(|_| std::io::Error::other("expired worker lease"))?;
+            chunk.map_err(std::io::Error::other)
+        }))
+    } else {
+        body
+    };
     let result = match receive(file, stage, body, hash, size).await {
-        Ok(stage) => publish(store, stage, &name, hash, size, &id, &q.path).await,
+        Ok(stage) => publish(store, stage, &name, hash, size, &id, (&q.path, worker)).await,
         Err(err) => Err(err),
     };
     if result.is_err() {
@@ -164,7 +190,7 @@ async fn publish(
     hash: &str,
     size: i64,
     id: &str,
-    path: &str,
+    (path, worker): (&str, Option<&Binding>),
 ) -> Result<StatusCode, Error> {
     let dir = directory(store);
     // Receive over the network without a lock. From the moment the blob can
@@ -181,6 +207,9 @@ async fn publish(
     // Re-check the lease after streaming. A stale completion cannot publish
     // an artifact and an existing path never changes to a different digest.
     let mut tx = store.pool.begin().await?;
+    if let Some(w) = worker {
+        w.live(id).map_err(|_| FORBIDDEN)?;
+    }
     let rows = sqlx::query(
         "INSERT INTO artifacts (run_id,job_id,attempt_id,path,sha256,size)
         SELECT run_id,job_id,attempt_id,?,?,? FROM runs WHERE attempt_id=? AND status='running'
@@ -195,13 +224,16 @@ async fn publish(
     .await
     .map_err(anyhow::Error::from)?
     .rows_affected();
-    if rows != 1 {
+    if rows != 1 && (worker.is_none() || !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM artifacts WHERE attempt_id=? AND path=? AND sha256=? AND size=?)").bind(id).bind(path).bind(hash).bind(size).fetch_one(&mut *tx).await?) {
         return Err(Error(StatusCode::CONFLICT, "stale or duplicate artifact"));
     }
     sqlx::query("DELETE FROM artifact_uploads WHERE stage=?")
         .bind(name)
         .execute(&mut *tx)
         .await?;
+    if let Some(w) = worker {
+        w.live(id).map_err(|_| FORBIDDEN)?;
+    }
     tx.commit().await?;
     Ok(StatusCode::CREATED)
 }
@@ -328,11 +360,26 @@ async fn download(
     Id(id): Id<String>,
     Query(q): Query<ArtifactQuery>,
     headers: HeaderMap,
+    binding: Option<axum::Extension<Binding>>,
 ) -> Result<Response, Error> {
     let store = &app.store;
-    if !can_read(&app, &headers) {
+    let mut scoped = None;
+    if binding.is_some() || !can_read(&app, &headers) {
         let attempt_id = q.attempt_id.ok_or(UNAUTHORIZED)?;
-        let job = attempt(store, &headers, &attempt_id).await?;
+        let job = attempt(store, &headers, &attempt_id, binding.as_deref()).await?;
+        if let Some(axum::Extension(b)) = binding {
+            let input = job
+                .inputs
+                .iter()
+                .find(|a| a.run_id == id && a.path == q.path)
+                .ok_or(FORBIDDEN)?;
+            scoped = Some((
+                b,
+                attempt_id,
+                input.attempt_id.clone(),
+                input.sha256.clone(),
+            ));
+        }
         if store
             .get(&id)
             .await?
@@ -356,6 +403,32 @@ async fn download(
         item.size,
     )
     .await?;
+    if let Some((worker, attempt, source, hash)) = scoped {
+        worker.live(&attempt).map_err(|_| FORBIDDEN)?;
+        if (!source.is_empty() && source != item.attempt_id)
+            || (!hash.is_empty() && hash != item.sha256)
+        {
+            return Err(FORBIDDEN);
+        }
+        let s = ReaderStream::new(file).map(move |bytes| {
+            worker
+                .live(&attempt)
+                .map_err(|_| std::io::Error::other("expired worker lease"))?;
+            bytes
+        });
+        return Ok((
+            [
+                (
+                    header::CONTENT_TYPE.as_str(),
+                    "application/octet-stream".to_owned(),
+                ),
+                (header::CONTENT_LENGTH.as_str(), item.size.to_string()),
+                (HASH, item.sha256),
+            ],
+            Body::from_stream(s),
+        )
+            .into_response());
+    }
     Ok(stream(file, &item.sha256, item.size))
 }
 
